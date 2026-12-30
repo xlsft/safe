@@ -22,9 +22,12 @@
       "propertyNames": {"$ref": "#/definitions/name"},
       "additionalProperties": {
         "type": "object",
-        "required": ["s3"],
+        "required": ["s3", "repository"],
         "additionalProperties": false,
-        "properties": {"s3": {"$ref": "#/definitions/destination"}}
+        "properties": {
+          "s3": {"$ref": "#/definitions/destination"},
+          "repository": {"$ref": "#/definitions/repository"}
+        }
       }
     },
     "sources": {
@@ -59,6 +62,21 @@
         {"$ref": "#/definitions/s3"},
         {"type": "object", "not": {"anyOf": [{"required": ["include"]}, {"required": ["exclude"]}]}}
       ]
+    },
+    "repository": {
+      "type": "object",
+      "required": ["password"],
+      "additionalProperties": false,
+      "properties": {
+        "deduplication": {"enum": ["store", "source"], "default": "store"},
+        "compression": {"enum": ["off", "auto", "max"], "default": "auto"},
+        "password": {
+          "type": "object",
+          "required": ["file"],
+          "additionalProperties": false,
+          "properties": {"file": {"allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]}}
+        }
+      }
     },
     "command": {
       "type": "array",

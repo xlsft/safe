@@ -8,6 +8,10 @@ Schedule server file backups and S3 bucket snapshots in YAML. Keep the snapshots
 stores:
   archive:
     s3: {profile: offsite, bucket: example-backups}
+    repository:
+      deduplication: store
+      compression: auto
+      password: {file: /run/secrets/archive}
 
 sources:
   web:

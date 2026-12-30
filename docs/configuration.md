@@ -88,6 +88,20 @@ A source needs list and read permissions. Use separate credentials for the desti
 
 Each snapshot records the current keys, bytes and object metadata under the prefix. Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into a separate empty prefix by default.
 
+## Repository settings
+
+Each `stores.<name>` requires an S3 connection and a `repository` block. The connection supplies access to the bucket. The repository password unlocks encrypted snapshots independently of the S3 credentials.
+
+| Under `stores.<name>.repository` | Meaning |
+| --- | --- |
+| `deduplication` | `store` (default) shares one repository across sources. `source` creates a separate repository for each source. |
+| `compression` | `auto` (default), `off` or `max`. Changes apply to new writes. Existing data stays readable. |
+| `password.file` | Required absolute path to a mounted secret file on the coordinator. Reject empty or unreadable secrets before capture. |
+
+Deduplication is always active within a repository. Scope selects the repository layout. All sources sharing a repository share its access boundary. Use separate stores, credentials and passwords for independent trust domains. Encryption stays on even when compression is off. Keep a recovery copy of the password outside the coordinator.
+
+Choose scope at initialization. A scope change requires a new location and an explicit migration. Never initialize an empty history on mismatch. The proposed backend uses [restic repository deduplication](https://restic.readthedocs.io/en/stable/040_backup.html) and a subset of [format v2 compression options](https://restic.readthedocs.io/en/stable/047_tuning_parameters.html).
+
 ## Scheduling and storage
 
 Each `sources.<name>` entry has one destination and one schedule. To copy the same input to two destinations, define two sources with distinct names.
