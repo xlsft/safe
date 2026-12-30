@@ -28,6 +28,7 @@ type Entry struct {
 	Version  string            `json:",omitempty"`
 }
 type Root struct {
+	Prefix                         string
 	Version                        int
 	Source, Run, Kind, Selection   string
 	Started                        time.Time
@@ -303,3 +304,4 @@ func Split(ref string) (string, string, error) {
 	}
 	return a, b, nil
 }
+func (w *Writer) SetPrefix(p string) { w.root.Prefix = p }
