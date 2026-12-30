@@ -10,6 +10,17 @@ go test -race ./...
 go run ./cmd/safe validate -c examples/fleet/safe.yaml
 ```
 
+For the full CI suite, install OpenSSH and use an isolated Python environment. Leave port 15983 free. Tests start disposable S3 and SSH servers on loopback.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install 'moto[server,s3]==5.2.7'
+bash scripts/test-coverage.sh
+```
+
+CI requires 85% statement coverage overall and 95% in each Go package under `internal/`. The combined profile counts each statement once, including paths exercised through the CLI.
+
 Keep commits small. Use a conventional subject such as `fix(restore): preserve file mode`. Run `npm ci --prefix .github/commitlint --ignore-scripts`, then check your branch with `(cd .github/commitlint && npx --no-install commitlint --from origin/main --to HEAD)`. The PR title follows the same rules.
 
 Keep the schema and embedded copy in sync with `go generate ./config`. Include both success and failure cases for format changes. Verify that existing snapshots remain readable.

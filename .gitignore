@@ -5,3 +5,4 @@
 
 /dist/
 /.github/commitlint/node_modules/
+/.venv/

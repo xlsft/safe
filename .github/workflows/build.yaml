@@ -16,7 +16,12 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: SAFE_TEST_SSH=1 go test -race ./...
+      - name: Test with local S3 and SSH and enforce coverage
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moto"
+          . "$RUNNER_TEMP/moto/bin/activate"
+          pip install --quiet 'moto[server,s3]==5.2.7'
+          bash scripts/test-coverage.sh
       - run: go run ./cmd/safe validate -c examples/fleet/safe.yaml
   packages:
     runs-on: ubuntu-latest
