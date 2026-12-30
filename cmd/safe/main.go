@@ -29,6 +29,19 @@ var version = "dev"
 
 const help = `safe COMMAND [arguments] [-c safe.yaml]
 
+  network create NAME          create a network on a running listener
+  network identity             show this running node's public ID
+  network invite NODE --id ID  issue a device-bound invitation
+  network join [URL]           join from this running node using stdin
+  network admin                issue a new local administrator invitation
+  network ls | network use NAME  list or select a local client profile
+  login [URL]                  activate a user invitation from stdin
+  nodes | members | status     inspect the selected network
+  user invite NAME --on NODE/SOURCE --allow status,run [--ttl 15m --access 30d]
+  network revoke DEVICE_ID     revoke a device and its sessions
+  download NODE/SOURCE@TAG --all --into FILE  save a private tar archive
+  prune --remote RECEIVER      preview store maintenance through a receiver
+
   gateway --socket PATH         dedicated download frontend behind HTTPS
   share SOURCE@TAG --all        prepare a link (--path /dir for a subtree, --ttl 15m)
   shares | revoke ID            list or revoke local grants
@@ -88,6 +101,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	socket := fs.String("socket", "/var/lib/safe/gateway/safe.sock", "download socket")
 	listen := fs.String("listen", "127.0.0.1:8080", "gateway listener")
 	bundle := fs.String("bundle", "", "trusted recovery generation digest")
+	var nf netFlags
+	fs.StringVar(&nf.on, "on", "", "resource scope")
+	fs.StringVar(&nf.allow, "allow", "", "comma-separated permissions")
+	fs.StringVar(&nf.device, "id", "", "node fingerprint")
+	fs.StringVar(&nf.profile, "network", "", "network profile")
+	fs.StringVar(&nf.access, "access", "30d", "membership lifetime")
+	fs.BoolVar(&nf.remote, "remote", false, "use selected network")
 	var pos []string
 	for len(args) > 0 {
 		if e := fs.Parse(args); e != nil {
@@ -110,6 +130,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return e
 		}
 		return json.NewEncoder(out).Encode(v)
+	}
+	if nf.handles(command, arg(0)) {
+		return nf.execute(ctx, out, command, arg, *path, *ttl, *subtree, *into, *all, *apply)
 	}
 	if command == "keygen" {
 		if *outFile == "" {
