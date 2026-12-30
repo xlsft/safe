@@ -2,6 +2,8 @@
 
 **Proposed v1.** These are design decisions for review. The examples describe the intended behavior of Safe.
 
+The [editor schema](../safe.schema.json) checks the structure of each file, including partial files. The proposed Go loader would also resolve includes and references, validate cron ranges and check paths after normalization.
+
 ## Files
 
 Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The root accepts five keys.
@@ -9,7 +11,7 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | Key | Value | Default |
 | --- | --- | --- |
 | `version` | Integer `1`, root only | `1` |
-| `include` | List of relative files or Go `filepath.Glob` patterns | No includes |
+| `include` | Nonempty list of relative files or Go `filepath.Glob` patterns | No includes |
 | `targets` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 | `backups` | Named schedules | Required across the loaded files |
@@ -59,7 +61,7 @@ Each entry under `backups.<name>` defines one schedule. A target may appear in s
 | `targets` | Required nonempty list of unique target names |
 | `to` | Required store name |
 | `cron` | Five numeric cron fields in UTC, for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
-| `every` | Positive interval in minutes or hours, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
+| `every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
 | `keep` | Optional retention rules. Omit to retain every successful snapshot. |
 
 Choose exactly one of `cron` and `every`. A schedule with both fails validation. Keep the interval anchor across restarts. Coalesce missed ticks into one run and never overlap runs for the same backup and target.

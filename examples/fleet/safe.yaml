@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../../safe.schema.json
 include: [targets/*.yaml]
 
 stores:

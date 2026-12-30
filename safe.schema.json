@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Safe configuration or include (draft v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    {"required": ["include"]},
+    {"required": ["stores"]},
+    {"required": ["targets"]},
+    {"required": ["backups"]}
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "include": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))\\S.*$"}
+    },
+    "stores": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["s3"],
+        "additionalProperties": false,
+        "properties": {"s3": {"$ref": "#/definitions/s3"}}
+      }
+    },
+    "targets": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "server": {"$ref": "#/definitions/server"},
+          "s3": {"$ref": "#/definitions/s3"}
+        }
+      }
+    },
+    "backups": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {"$ref": "#/definitions/backup"}
+    }
+  },
+  "definitions": {
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
+    "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
+    "s3": {
+      "type": "object",
+      "required": ["profile", "bucket"],
+      "additionalProperties": false,
+      "properties": {
+        "profile": {"type": "string", "pattern": "\\S"},
+        "bucket": {"type": "string", "pattern": "^[^/:\\s]+$"},
+        "prefix": {"type": "string", "pattern": "^[^/].*/$"}
+      }
+    },
+    "server": {
+      "type": "object",
+      "required": ["host"],
+      "additionalProperties": false,
+      "properties": {
+        "host": {"type": "string", "pattern": "^[^\\s/@-][^\\s/@]*$"},
+        "user": {"type": "string", "pattern": "^[^\\s/@-][^\\s/@]*$"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "root": {"$ref": "#/definitions/path"},
+        "exclude": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]}
+        }
+      }
+    },
+    "backup": {
+      "type": "object",
+      "required": ["targets", "to"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["cron"]}, {"required": ["every"]}],
+      "properties": {
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/definitions/name"}
+        },
+        "to": {"$ref": "#/definitions/name"},
+        "cron": {"type": "string", "pattern": "^[0-9*,/-]+( +[0-9*,/-]+){4}$"},
+        "every": {"type": "string", "pattern": "^[1-9][0-9]*[mh]$"},
+        "keep": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"enum": ["last", "daily", "weekly", "monthly", "yearly"]},
+          "additionalProperties": {"type": "integer", "minimum": 1}
+        }
+      }
+    }
+  }
+}

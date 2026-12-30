@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=safe.schema.json
 stores:
   archive:
     s3: {profile: offsite, bucket: example-backups}

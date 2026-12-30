@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../../../safe.schema.json
 targets:
   web:
     server: {host: web.example.org}
