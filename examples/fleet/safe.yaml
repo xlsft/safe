@@ -13,10 +13,6 @@ limits:
   timeout: 3h
   retries: 3
 
-keychain:
-  file: /var/lib/safe/keychain.age
-  identity: /run/secrets/safe.agekey
-
 recovery:
   to: archive
   recipient: /etc/safe/recovery.pub

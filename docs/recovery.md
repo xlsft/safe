@@ -4,9 +4,9 @@
 
 ## Keychain
 
-`keychain.file` is the absolute path to an encrypted local secret bundle. `keychain.identity` points to a separate mounted age X25519 private identity. Both are required when enabled. Refuse matching paths, insecure permissions and private identities inside the state or cache directories. Never store this unlock key inside the bundle. Exclude both from self-capture. Provision and rotate them independently of the image.
+`keychain.file` is the absolute path to an encrypted local secret bundle. `keychain.identity` points to a separate mounted age X25519 private identity. Omit the whole section or either path. The bundle defaults to `<runtime.state>/keychain.age` and the private identity to `/run/secrets/safe.agekey`. Resolve paths after runtime defaults. Only unlock when needed by a key reference or a recovery export. Missing files never trigger silent key regeneration. Explicit `safe keychain init` may create a fresh pair and must refuse to overwrite existing material. Refuse matching paths, insecure permissions and private identities inside the state or cache directories. Never store this unlock key inside the bundle. Exclude both from self-capture. Provision and rotate them independently of the image.
 
-Every secret reference selects exactly one source, for example `{file: /run/secrets/archive.agekey}`, `{env: SAFE_TOKEN}` or `{key: ssh_gitlab}`. Files use absolute paths. Environment names and keychain entry names are references only. Embedded hosts can inject a resolver. A key reference requires an enabled keychain. Missing or malformed values fail the dependent operation. No fallback to a broader identity.
+Every secret reference selects exactly one source, for example `{file: /run/secrets/archive.agekey}`, `{env: SAFE_TOKEN}` or `{key: ssh_gitlab}`. Files use absolute paths. Environment names and keychain entry names are references only. Embedded hosts can inject a resolver. A key reference implicitly selects the keychain. Missing or malformed values fail the dependent operation. No fallback to a broader identity.
 
 - `server.identity` resolves to one SSH private key. Use a scoped, short-lived agent or protected descriptor. Verify host keys separately. Never forward the agent. An absent identity uses the configured SSH client.
 - `s3.credentials` resolves to a credential set with `access_key_id`, `secret_access_key` and optional `session_token`. Use distinct entries for source reads and destination writes. Retain the profile for region and endpoint configuration. Keep destructive maintenance credentials off the normal worker.
@@ -29,7 +29,7 @@ recovery:
 
 - `to` selects an existing store for the bootstrap bundle. Store it directly under `v1/recovery/<generation>.age`, outside the snapshot graph and normal pruning.
 - `recipient` is an absolute path to one **public** age recipient on the worker. Generate the pair independently. Keep the private identity off the worker and out of its backups. Seal every store's repository keyset to both its working identity and this recipient. Either can unlock it. No second copy of the payload is needed.
-- `keychain` defaults to false. True requires an enabled keychain and explicitly allows its entries, including any SSH, notification and S3 secrets, to be re-encrypted to the offline recipient. It never exports the worker's unlock key. Without this option reissue credentials to resume backups. File and environment secrets outside the keychain, external scripts, profile files and SSH agent identities are never copied automatically.
+- `keychain` defaults to false. True loads the keychain using explicit or default paths and explicitly allows its entries, including any SSH, notification and S3 secrets, to be re-encrypted to the offline recipient. It never exports the worker's unlock key. Without this option reissue credentials to resume backups. File and environment secrets outside the keychain, external scripts, profile files and SSH agent identities are never copied automatically.
 
 ### While the installation is healthy
 

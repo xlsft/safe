@@ -9,16 +9,6 @@
     {"required": ["stores"]},
     {"required": ["sources"]}
   ],
-  "if": {
-    "required": ["recovery"],
-    "properties": {
-      "recovery": {
-        "type": "object", "required": ["keychain"],
-        "properties": {"keychain": {"const": true}}
-      }
-    }
-  },
-  "then": {"required": ["keychain"]},
   "properties": {
     "version": {"const": 1},
     "include": {
@@ -126,7 +116,7 @@
       }
     },
     "keychain": {
-      "type": "object", "required": ["file", "identity"], "additionalProperties": false,
+      "type": "object", "additionalProperties": false,
       "properties": {
         "file": {"$ref": "#/definitions/absolutePath"},
         "identity": {"$ref": "#/definitions/absolutePath"}

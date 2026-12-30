@@ -15,7 +15,7 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `share` | Optional [download policy](sharing.md), root only | Disabled |
 | `runtime` | Optional [process settings](operations.md#runtime), root only | UTC and local defaults |
 | `limits` | [Resource budget](operations.md#limits), root only | One worker |
-| `keychain` | Optional [encrypted secrets](recovery.md#keychain), root only | File and environment references only |
+| `keychain` | Optional [encrypted secrets](recovery.md#keychain), root only | Use default paths on demand |
 | `recovery` | Optional [offline recovery](recovery.md#loss-of-the-coordinator), root only | Manual recovery material |
 | `integrations` | Named [independent integrations](integrations.md), may be split across includes | None |
 | `metrics` | [Private Prometheus endpoint](operations.md#metrics), root only | Disabled |
