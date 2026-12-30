@@ -1,0 +1,278 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/internal/bucket"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/server"
+	"golang.org/x/sys/unix"
+)
+
+var ErrHeld = errors.New("snapshot on hold")
+
+type Plan struct {
+	Source, Store, Repository string
+	Block                     int64
+	Hooks                     bool
+}
+
+func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
+	c := a.Config()
+	s, ok := c.Sources[name]
+	if !ok {
+		return Plan{}, errors.New("unknown source")
+	}
+	r, e := a.repository(ctx, c, s.To, nil)
+	if e != nil {
+		return Plan{}, e
+	}
+	if s.Server != nil && s.Server.Local {
+		if _, e = os.Stat(s.Server.Root); e != nil {
+			return Plan{}, e
+		}
+	}
+	return Plan{name, s.To, r.ID, config.Bytes(r.Config.Repository.Block), hooks(s)}, nil
+}
+func Disk(c *config.Config) error {
+	for _, d := range []string{c.Runtime.State, c.Runtime.Cache} {
+		if e := os.MkdirAll(d, 0700); e != nil {
+			return e
+		}
+		var fs unix.Statfs_t
+		if e := unix.Statfs(d, &fs); e != nil {
+			return e
+		}
+		if int64(fs.Bavail)*int64(fs.Bsize) < config.Bytes(c.Limits.Disk.Reserve) || fs.Files > 0 && fs.Ffree < 16 {
+			return errors.New("insufficient free space or inodes")
+		}
+	}
+	return nil
+}
+func selection(s config.Source) string {
+	var v any
+	if b := s.S3; b != nil {
+		v = []any{b.Profile, b.Bucket, b.Prefix, b.Include, b.Exclude}
+	} else {
+		b := s.Server
+		v = []any{b.Host, b.Port, b.Root, b.Include, b.Exclude}
+	}
+	raw, _ := json.Marshal(v)
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+func (a *App) Run(ctx context.Context, name string) (repo.Snapshot, error) {
+	return a.run(ctx, name, repo.Nonce())
+}
+func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, err error) {
+	c := a.Config()
+	s, ok := c.Sources[name]
+	if !ok {
+		return snap, errors.New("unknown source")
+	}
+	select {
+	case a.available <- struct{}{}:
+		defer func() { <-a.available }()
+	case <-ctx.Done():
+		return snap, ctx.Err()
+	case <-a.life.Done():
+		return snap, a.life.Err()
+	}
+	timeout, _ := time.ParseDuration(s.Limits.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(a.life, cancel)
+	defer stop()
+	defer func() {
+		kind := "completed"
+		if err != nil {
+			kind = "failed"
+		}
+		if errors.Is(err, ErrHeld) {
+			kind = "held"
+		}
+		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.Bytes, Reason: snap.Reason})
+	}()
+	if e := Disk(c); e != nil {
+		return snap, e
+	}
+	unlock, e := Lock(c.Runtime.State, "store-"+s.To, false)
+	if e != nil {
+		return snap, e
+	}
+	defer unlock()
+	release, e := Lock(c.Runtime.State, "run-"+name, true)
+	if e != nil {
+		return snap, e
+	}
+	defer release()
+	limit := limiter(s.Limits.Bandwidth)
+	r, e := a.repository(ctx, c, s.To, limit)
+	if e != nil {
+		return snap, e
+	}
+	rows, e := r.History(ctx, name, false)
+	if e != nil {
+		return snap, e
+	}
+	for _, row := range rows {
+		if row.Run == run {
+			return row, nil
+		}
+	}
+	held, e := r.History(ctx, name, true)
+	if e != nil {
+		return snap, e
+	}
+	if len(held) > 0 {
+		return held[0], ErrHeld
+	}
+	kind := "server"
+	if s.S3 != nil {
+		kind = "s3"
+	}
+	w := r.Begin(ctx, name, kind, selection(s), run)
+	last := time.Now()
+	add := func(v repo.Entry, rd io.Reader) error {
+		if time.Since(last) > time.Second {
+			if e := Disk(c); e != nil {
+				return e
+			}
+			last = time.Now()
+		}
+		if s.Server != nil && !s.Server.Local {
+			rd = bucket.Throttled{Ctx: ctx, R: rd, Wait: a.wait(limit)}
+		}
+		return w.Add(v, rd)
+	}
+	if s.S3 != nil {
+		w.SetPrefix(s.S3.Prefix)
+		src, e := bucket.New(ctx, *s.S3, a.resolver(c))
+		if e != nil {
+			return snap, e
+		}
+		src.Wait = a.wait(limit)
+		if e = src.Capture(ctx, add); e != nil {
+			return snap, e
+		}
+	} else if e = a.capture(ctx, c, name, s, add); e != nil {
+		return snap, e
+	}
+	if e = Disk(c); e != nil {
+		return snap, e
+	}
+	snap, e = w.Finish()
+	if e != nil {
+		return snap, e
+	}
+	reason, e := r.Guard(ctx, snap, s)
+	if e != nil {
+		return snap, e
+	}
+	snap, e = r.Commit(ctx, snap, reason)
+	if e != nil {
+		return snap, e
+	}
+	if reason != "" {
+		return snap, ErrHeld
+	}
+	return snap, nil
+}
+func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
+	v := *s.Server
+	if v.Local {
+		v.Exclude = append([]string(nil), v.Exclude...)
+		for _, d := range []string{c.Runtime.State, c.Runtime.Cache, c.Keychain.File, c.Keychain.Identity} {
+			if config.Inside(v.Root, d) {
+				return fmt.Errorf("refusing to capture private Safe path %s", v.Root)
+			}
+			if config.Inside(d, v.Root) {
+				v.Exclude = append(v.Exclude, "/"+strings.TrimPrefix(strings.TrimPrefix(d, v.Root), "/"))
+			}
+		}
+	}
+	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
+	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
+	if _, e := os.Stat(journal); !os.IsNotExist(e) {
+		return errors.New("outstanding cleanup: run safe cleanup before capture")
+	}
+	if len(v.Hooks.After) > 0 {
+		raw, _ := json.Marshal(v)
+		if e := secret.Atomic(journal, raw, true); e != nil {
+			return e
+		}
+		defer func() {
+			stop, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			e := access.Hook(stop, v.Hooks.After)
+			if e == nil {
+				e = os.Remove(journal)
+			}
+			if e != nil {
+				a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
+				err = errors.Join(err, fmt.Errorf("cleanup: %w", e))
+			}
+		}()
+	}
+	if e := access.Hook(ctx, v.Hooks.Before); e != nil {
+		return fmt.Errorf("before: %w", e)
+	}
+	return access.Capture(ctx, add)
+}
+func (a *App) Cleanup(ctx context.Context, name string) error {
+	c := a.Config()
+	s, ok := c.Sources[name]
+	if !ok || s.Server == nil || !a.opts.AllowHooks {
+		return errors.New("unknown source or hooks disabled")
+	}
+	unlock, e := Lock(c.Runtime.State, "run-"+name, true)
+	if e != nil {
+		return e
+	}
+	defer unlock()
+	path := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
+	data, e := secret.File(path, true)
+	if os.IsNotExist(e) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	var old config.Server
+	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || fmt.Sprint(old.Hooks.After) != fmt.Sprint(s.Server.Hooks.After) {
+		return errors.New("cleanup configuration changed: manual review required")
+	}
+	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
+	if e = access.Hook(ctx, s.Server.Hooks.After); e != nil {
+		return e
+	}
+	return os.Remove(path)
+}
+func (a *App) Review(ctx context.Context, source, id string, approve bool) error {
+	c := a.Config()
+	s, ok := c.Sources[source]
+	if !ok {
+		return errors.New("unknown source")
+	}
+	unlock, e := Lock(c.Runtime.State, "store-"+s.To, true)
+	if e != nil {
+		return e
+	}
+	defer unlock()
+	r, e := a.repository(ctx, c, s.To, nil)
+	if e != nil {
+		return e
+	}
+	return r.Review(ctx, source, id, approve)
+}
