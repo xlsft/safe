@@ -12,26 +12,19 @@ stores:
 sources:
   web:
     server: {host: web.example.org}
-  uploads:
-    s3: {profile: production, bucket: example-uploads}
-
-backups:
-  nightly:
-    sources: [web]
     to: archive
-    cron: "0 2 * * *"
+    schedule: {cron: "0 2 * * *"}
     keep: {daily: 14, weekly: 8, monthly: 12}
 
-  frequent:
-    sources: [uploads]
+  uploads:
+    s3: {profile: production, bucket: example-uploads}
     to: archive
-    every: 6h
+    schedule: {every: 6h}
     keep: {last: 8, daily: 30}
 ```
 
-- **Sources** describe what to read. A server starts at `/` over SSH. An S3 source covers a bucket or a prefix.
-- **Stores** describe where to write. Use a separate S3 account and keep credentials outside YAML.
-- **Backups** group sources that share a schedule, destination and retention policy. Each source has its own recovery history.
+- **Stores** name S3 destinations. Use a separate S3 account and keep credentials outside YAML.
+- **Sources** define what to read, where to send it (`to`), when to run (`schedule`) and which snapshots to retain (`keep`). Each source has its own history.
 
 The example runs at 02:00 UTC for the server and every six hours for uploads. Deleting a source object leaves earlier snapshots intact. A file walk of a running database needs extra care. See [consistency limits](docs/configuration.md#consistency-and-recovery).
 

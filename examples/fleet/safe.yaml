@@ -7,16 +7,3 @@ stores:
       profile: offsite
       bucket: example-backups
       prefix: safe/
-
-backups:
-  servers:
-    sources: [web, dev, proxy, gitlab]
-    to: archive
-    cron: "0 2 * * *"
-    keep: {daily: 14, weekly: 8, monthly: 12}
-
-  buckets:
-    sources: [registry, uploads]
-    to: archive
-    every: 6h
-    keep: {last: 8, daily: 30, monthly: 12}

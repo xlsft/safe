@@ -6,7 +6,7 @@ The [editor schema](../safe.schema.json) checks the structure of each file, incl
 
 ## Files
 
-Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The root accepts five keys.
+Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The root accepts four keys.
 
 | Key | Value | Default |
 | --- | --- | --- |
@@ -14,15 +14,14 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `include` | Nonempty list of relative files or Go `filepath.Glob` patterns | No includes |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
-| `backups` | Named schedules | Required across the loaded files |
 
 Resolve each pattern relative to its file, in sorted order. Reject absolute includes, parent traversal, empty matches, repeated files and cycles. Allow nested includes. Load one YAML document per file. Names match `^[a-z][a-z0-9_]{0,62}$` and are unique within their section across files. Never override duplicate definitions.
 
-Compile the entire configuration before opening connections. Reject unknown keys, duplicate keys, aliases, nulls, empty definitions and broken references. Report file, line, column and field path. For example, `backups.servers.sources[1]: unknown source "devv"`. Offline validation needs no credentials.
+Compile the entire configuration before opening connections. Reject unknown keys, duplicate keys, aliases, nulls, empty definitions and broken references. Report file, line, column and field path. For example, `sources.web.to: unknown store "archve"`. Offline validation needs no credentials.
 
 ## Sources
 
-Choose exactly one input for each source, either `server` or `s3`. A new source kind can reuse the same schedules and destinations.
+Choose exactly one input for each source, either `server` or `s3`. Set `to`, `schedule` and optional `keep` alongside the input. Each source runs independently.
 
 ### Server files
 
@@ -52,21 +51,20 @@ A source needs list and read permissions. Use separate credentials for the desti
 
 Each snapshot records the current keys, bytes and object metadata under the prefix. Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into a separate empty prefix by default.
 
-## Backups
+## Scheduling and storage
 
-Each entry under `backups.<name>` defines one schedule. A source may appear in separate entries for different destinations.
+Each `sources.<name>` entry has one destination and one schedule. To copy the same input to two destinations, define two sources with distinct names.
 
-| Field | Meaning |
+| Field under `sources.<name>` | Meaning |
 | --- | --- |
-| `sources` | Required nonempty list of unique source names |
-| `to` | Required store name |
-| `cron` | Five numeric cron fields in UTC, for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
-| `every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
+| `to` | Required reference to a named store |
+| `schedule.cron` | Five numeric cron fields in UTC, for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
+| `schedule.every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
 | `keep` | Optional retention rules. Omit to retain every successful snapshot. |
 
-Choose exactly one of `cron` and `every`. A schedule with both fails validation. Keep the interval anchor across restarts. Coalesce missed ticks into one run and never overlap runs for the same backup and source.
+Require exactly one of `schedule.cron` and `schedule.every`. Keep the interval anchor across restarts. Coalesce missed ticks into one run and never overlap runs for the same source.
 
-Snapshot history belongs to the store location, backup name and source name. Renaming a definition starts a new history and leaves the old one intact. Removing a definition never deletes data.
+The store location and source name identify a snapshot history. Changing the schedule or retention policy preserves that history. Renaming the source or moving to a different store location starts a new history. Removing a definition leaves existing data intact.
 
 ### Retention
 
@@ -88,6 +86,6 @@ A server snapshot is a file tree. It contains no partition table or boot sector.
 
 An S3 snapshot is a recoverable collection of objects observed during one scan. Concurrent writes prevent a guarantee of a single instant across all keys. Pin object versions where available or use conditional reads. Fail on detected changes that cannot be resolved safely.
 
-Publish a snapshot only after all referenced data and its integrity checks are complete. A failed source leaves its previous snapshots usable and does not cancel independent sources. Report partial failure for the run. Never assume that all sources in a backup share one recovery timestamp.
+Publish a snapshot only after all referenced data and its integrity checks are complete. Report failures per source. A failed run leaves earlier snapshots usable. Other sources continue on their own schedules.
 
 The archive format, encryption key management and restore commands remain open design decisions. Decide them and test recovery before using Safe with real data.

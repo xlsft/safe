@@ -2,5 +2,12 @@
 sources:
   registry:
     s3: {profile: production, bucket: example-services, prefix: registry/}
+    to: archive
+    schedule: {every: 6h}
+    keep: {last: 8, daily: 30, monthly: 12}
+
   uploads:
     s3: {profile: production, bucket: example-uploads}
+    to: archive
+    schedule: {every: 6h}
+    keep: {last: 8, daily: 30, monthly: 12}
