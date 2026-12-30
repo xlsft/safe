@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"regexp"
@@ -26,6 +27,7 @@ var version = "dev"
 
 const help = `safe COMMAND [arguments] [-c safe.yaml]
 
+  serve                         run scheduler and reload on SIGHUP
   validate                      compile YAML offline
   init STORE                    create a new encrypted repository
   plan SOURCE                   check source and repository settings
@@ -167,6 +169,39 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	switch command {
 	case "init":
 		return app.Init(ctx, arg(0))
+	case "serve":
+		var level slog.Level
+		if e := level.UnmarshalText([]byte(c.Runtime.Log.Level)); e != nil {
+			return e
+		}
+		opt := &slog.HandlerOptions{Level: level}
+		var logger slog.Handler = slog.NewJSONHandler(os.Stderr, opt)
+		if c.Runtime.Log.Format == "text" {
+			logger = slog.NewTextHandler(os.Stderr, opt)
+		}
+		slog.SetDefault(slog.New(logger))
+		reload := make(chan os.Signal, 1)
+		signal.Notify(reload, syscall.SIGHUP)
+		defer signal.Stop(reload)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-reload:
+					next, e := config.Load(*path)
+					if e == nil {
+						e = app.Reload(ctx, next)
+					}
+					if e != nil {
+						slog.Error("reload rejected")
+					} else {
+						slog.Info("plan reloaded")
+					}
+				}
+			}
+		}()
+		return app.Serve(ctx)
 	case "recovery-export":
 		return print(app.ExportRecovery(ctx))
 	case "plan":
