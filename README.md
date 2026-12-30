@@ -114,6 +114,16 @@ uploads:
 
 Each snapshot describes a complete selection. Safe reuses identical blocks in the archive. It can still read the whole source on each run. For live databases, use a consistent filesystem snapshot or [capture hooks](docs/configuration.md#capture-hooks).
 
+## Safe Network
+
+Already running Safe on several machines? [Join them in a private network](docs/network.md) and send snapshots to one receiver. Each host keeps its own YAML. Only the receiver needs access to the archive.
+
+```sh
+safe nodes
+safe run gitlab/system
+safe status gitlab/system
+```
+
 ## Commands
 
 | Task | Command |

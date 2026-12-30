@@ -9,4 +9,3 @@ receive:
     to: archive
     allow: [gitlab/system, web/system, dev/system, proxy/system]
     concurrency: 2
-
