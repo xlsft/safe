@@ -1,0 +1,152 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+type verification struct {
+	ID            string
+	Parts, Cursor int
+	Rows          []repo.Snapshot
+	Failed        bool
+}
+
+func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
+	c := a.Config()
+	v, ok := c.Stores[name]
+	if !ok {
+		return errors.New("unknown store")
+	}
+	release, e := Lock(c.Runtime.State, "store-"+name, true)
+	if e != nil {
+		return e
+	}
+	defer release()
+	r, e := a.repository(ctx, c, name, nil)
+	if e != nil {
+		return e
+	}
+	path := filepath.Join(c.Runtime.State, "verify-"+name+".json")
+	var state verification
+	if b, e := secret.File(path, true); e == nil {
+		if json.Unmarshal(b, &state) != nil || state.ID != r.ID {
+			return errors.New("invalid verification journal")
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	failed := state.Failed
+	parts := 1
+	if !full && v.Verify != nil {
+		parts = v.Verify.Parts
+	}
+	defer func() {
+		if err != nil {
+			a.emit(event.Event{Kind: "verify_failed", Store: name})
+		} else if failed && parts == 1 {
+			a.emit(event.Event{Kind: "verify_recovered", Store: name})
+		}
+	}()
+	rows, e := r.History(ctx, "", false)
+	if e != nil {
+		return e
+	}
+	held, e := r.History(ctx, "", true)
+	if e != nil {
+		return e
+	}
+	rows = append(rows, held...)
+	if state.Parts != parts || state.Rows == nil {
+		state = verification{ID: r.ID, Parts: parts, Rows: rows, Failed: failed}
+	}
+	save := func() error {
+		b, e := json.Marshal(state)
+		if e != nil {
+			return e
+		}
+		return secret.Atomic(path, b, false)
+	}
+	state.Failed = true
+	if e = save(); e != nil {
+		return e
+	}
+	for _, s := range rows {
+		if e = r.Check(ctx, s, 0, 0); e != nil {
+			return e
+		}
+	}
+	for _, s := range state.Rows {
+		if e = r.Check(ctx, s, state.Cursor, parts); e != nil {
+			return e
+		}
+	}
+	state.Failed = failed && parts > 1
+	state.Cursor++
+	if state.Cursor >= parts {
+		state.Cursor = 0
+		state.Rows = nil
+	}
+	return save()
+}
+func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret, apply bool) ([]repo.Snapshot, error) {
+	c := a.Config()
+	store, ok := c.Stores[name]
+	if !ok {
+		return nil, errors.New("unknown store")
+	}
+	release, e := Lock(c.Runtime.State, "store-"+name, true)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
+	if apply {
+		if maintenance == (config.Secret{}) || maintenance == store.S3.Credentials {
+			return nil, errors.New("separate maintenance credentials required")
+		}
+		store.S3.Credentials = maintenance
+		clone := *c
+		clone.Stores = map[string]config.Store{name: store}
+		c = &clone
+		var st verification
+		b, e := secret.File(filepath.Join(c.Runtime.State, "verify-"+name+".json"), true)
+		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 {
+			return nil, errors.New("complete a healthy verification cycle before pruning")
+		}
+	}
+	r, e := a.repository(ctx, c, name, nil)
+	if e != nil {
+		return nil, e
+	}
+	rows, e := r.History(ctx, "", false)
+	if e != nil {
+		return nil, e
+	}
+	sources := map[string]config.Source{}
+	for k, s := range c.Sources {
+		if s.To == name {
+			sources[k] = s
+		}
+	}
+	loc, e := time.LoadLocation(c.Runtime.Timezone)
+	if e != nil {
+		return nil, e
+	}
+	expired := repo.Expired(rows, sources, loc)
+	if !apply {
+		return expired, nil
+	}
+	if e = r.Retire(ctx, rows, expired); e != nil {
+		return nil, fmt.Errorf("retirement: %w", e)
+	}
+	return expired, r.Collect(ctx, 24*time.Hour)
+}

@@ -1,0 +1,173 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/xlsft/safe/config"
+	"io"
+	"strings"
+	"time"
+)
+
+// Expired calculates the union independently per source, newest first.
+func Expired(rows []Snapshot, sources map[string]config.Source, loc *time.Location) []Snapshot {
+	seen := map[string]map[string]map[string]bool{}
+	var out []Snapshot
+	for _, s := range rows {
+		policy, ok := sources[s.Source]
+		if !ok || policy.Tags == 0 && len(policy.Keep) == 0 {
+			continue
+		}
+		t := s.Completed.In(loc)
+		year, week := t.ISOWeek()
+		if seen[s.Source] == nil {
+			seen[s.Source] = map[string]map[string]bool{}
+		}
+		retain := false
+		for kind, bucket := range map[string]string{"last": s.ID, "daily": t.Format("2006-01-02"), "weekly": fmt.Sprintf("%d-%d", year, week), "monthly": t.Format("2006-01"), "yearly": t.Format("2006")} {
+			n := policy.Keep[kind]
+			if kind == "last" {
+				n = max(n, policy.Tags)
+			}
+			if n == 0 {
+				continue
+			}
+			m := seen[s.Source][kind]
+			if m == nil {
+				m = map[string]bool{}
+				seen[s.Source][kind] = m
+			}
+			if len(m) < n && !m[bucket] {
+				m[bucket] = true
+				retain = true
+			}
+		}
+		if !retain {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Only collect objects identified by an explicit retirement. Unknown uploads stay untouched.
+func (r *Repo) Refs(ctx context.Context, s Snapshot, fn func(string) error) error {
+	it, e := r.Iterator(ctx, s)
+	if e != nil {
+		return e
+	}
+	p := r.scope(s.Source) + "manifests/"
+	if e = fn(p + s.ID); e != nil {
+		return e
+	}
+	for {
+		if len(it.items) == 0 && it.next != "" {
+			if e = fn(p + it.next); e != nil {
+				return e
+			}
+		}
+		item, e := it.Next()
+		if e == io.EOF {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if item.Block != nil {
+			if e = fn(r.blockPath(s.Source, item.Block.ID)); e != nil {
+				return e
+			}
+		}
+	}
+}
+func (r *Repo) Retire(ctx context.Context, all, expired []Snapshot) error {
+	held, e := r.History(ctx, "", true)
+	if e != nil {
+		return e
+	}
+	if len(held) > 0 {
+		return errors.New("repository has unresolved holds")
+	}
+	for _, s := range all {
+		if e = r.Check(ctx, s, 0, 0); e != nil {
+			return e
+		}
+	}
+	for _, s := range expired {
+		if e := r.put(ctx, r.record(s, "retired"), []byte(s.ID)); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// Collect retries outstanding retirements only after a grace period. Preserve
+// retired manifests as the audit trail needed to retry interrupted deletes.
+func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
+	held, e := r.History(ctx, "", true)
+	if e != nil {
+		return e
+	}
+	if len(held) > 0 {
+		return errors.New("unresolved holds")
+	}
+	live, e := r.History(ctx, "", false)
+	if e != nil {
+		return e
+	}
+	for _, s := range live {
+		if e = r.Check(ctx, s, 0, 0); e != nil {
+			return e
+		}
+	}
+	candidates := map[string]bool{}
+	sweep := func() error {
+		if len(candidates) == 0 {
+			return nil
+		}
+		for _, s := range live {
+			if e := r.Refs(ctx, s, func(k string) error { delete(candidates, k); return nil }); e != nil {
+				return e
+			}
+		}
+		for k := range candidates {
+			if e := r.Storage.Delete(ctx, k); e != nil {
+				return e
+			}
+		}
+		clear(candidates)
+		return nil
+	}
+	e = r.Storage.Walk(ctx, "v1/", func(k string, t time.Time) error {
+		if !strings.Contains(k, "/retired/") || time.Since(t) < grace {
+			return nil
+		}
+		id, e := r.get(ctx, k, 256)
+		if e != nil {
+			return e
+		}
+		key := strings.Replace(k, "/retired/", "/commits/", 1)
+		b, e := r.get(ctx, key, maxMeta)
+		if e != nil {
+			return e
+		}
+		var s Snapshot
+		if json.Unmarshal(b, &s) != nil || s.ID != string(id) || r.record(s, "retired") != k {
+			return ErrCorrupt
+		}
+		return r.Refs(ctx, s, func(key string) error {
+			if strings.Contains(key, "/blocks/") {
+				candidates[key] = true
+			}
+			if len(candidates) >= 4096 {
+				return sweep()
+			}
+			return nil
+		})
+	})
+	if e != nil {
+		return e
+	}
+	return sweep()
+}
