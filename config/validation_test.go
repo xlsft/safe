@@ -69,3 +69,14 @@ func TestIncludeErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestDamagedEmbeddedSchema(t *testing.T) {
+	original := schema
+	defer func() { schema = original }()
+	for _, broken := range []string{"{", `{"type":"string","pattern":"["}`} {
+		schema = []byte(broken)
+		if _, e := Load("../safe.yaml"); e == nil || strings.Contains(e.Error(), "invalid value") {
+			t.Fatal("compiled damaged schema", e)
+		}
+	}
+}
