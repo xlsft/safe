@@ -165,6 +165,7 @@ func (a *App) Init(ctx context.Context, name string) error {
 }
 
 type Recovery struct {
+	Network json.RawMessage `json:",omitempty"`
 	Plan    []byte
 	Entries map[string][]byte
 	Stores  map[string]string
@@ -181,6 +182,12 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 		return "", e
 	}
 	bundle := Recovery{Plan: c.YAML(), Stores: map[string]string{}}
+	if c.Node != nil {
+		bundle.Network, e = networkInventory(c)
+		if e != nil {
+			return "", e
+		}
+	}
 	if v.Keychain {
 		bundle.Entries, e = secret.From(c).Entries()
 		if e != nil {
