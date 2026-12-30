@@ -64,13 +64,13 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 	defer out.Close()
 	res, e := c.request(ctx, Request{Action: "upload", Offer: &q}, in)
 	if e != nil {
-		return repo.Snapshot{}, e
+		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
 	defer res.Body.Close()
 	dec := json.NewDecoder(io.LimitReader(res.Body, 1<<20))
 	var reply Reply
 	if e = dec.Decode(&reply); e != nil {
-		return repo.Snapshot{}, e
+		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
 	if reply.Ready {
 		if _, e = io.WriteString(out, "SAFE1"); e == nil {

@@ -166,7 +166,7 @@ func TestIncompleteReplies(t *testing.T) {
 	kind = "application/json"
 	body = `{"ID":"unknown","Path":"other"}`
 	c.URL = "http://local"
-	reject(t, h.step(ctx, &c))
+	must(t, h.step(ctx, &c))
 	_, e = h.operate(ctx, "x", Member{Role: "user", On: "web/system", Allow: []string{"share"}}, Request{Action: "share", Source: "web/system"}, nil)
 	reject(t, e)
 	p := Profile{Network: "demo", Parent: "vault", URL: "https://127.0.0.1:1", Certificate: h.id.Certificate}

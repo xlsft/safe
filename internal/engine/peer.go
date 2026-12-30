@@ -29,6 +29,10 @@ type Offer struct {
 	Guard                                        config.Guard
 }
 type Capture func(server.Sink) error
+
+// ErrParentOffline is only returned before capture and hooks start.
+var ErrParentOffline = errors.New("parent unavailable")
+
 type Forward func(context.Context, Offer, Capture) (repo.Snapshot, error)
 
 func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {

@@ -20,6 +20,7 @@ import (
 )
 
 type Request struct {
+	Result                                                    string
 	Action, Name, Device, Source, Selector, Token, Role, Path string
 	Allow                                                     []string
 	TTL, Access                                               time.Duration
@@ -27,11 +28,12 @@ type Request struct {
 	Offer                                                     *engine.Offer
 }
 type Status struct {
-	Source    string
-	LastSeen  time.Time
-	Latest    string
-	Completed time.Time
-	Pending   string
+	LastCommand, Result string
+	Source              string
+	LastSeen            time.Time
+	Latest              string
+	Completed           time.Time
+	Pending             string
 }
 type Reply struct {
 	Error, Token, ID, Path string            `json:",omitempty"`
@@ -109,7 +111,7 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 	h.Lock()
 	h.seen[m.Name] = time.Now().UTC()
 	for source, j := range h.data.Jobs {
-		if strings.HasPrefix(source, m.Name+"/") && time.Now().Before(j.Expires) && h.data.actor(j.Issuer).can("run", source) {
+		if j.Result == "" && strings.HasPrefix(source, m.Name+"/") && time.Now().Before(j.Expires) && h.data.actor(j.Issuer).can("run", source) {
 			out.ID = j.ID
 			out.Path = strings.TrimPrefix(source, m.Name+"/")
 			break
@@ -120,7 +122,11 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 		return Reply{}, h.update(func(d *registry) error {
 			key := m.Name + "/" + q.Source
 			if j, ok := d.Jobs[key]; ok && j.ID == q.Selector {
-				delete(d.Jobs, key)
+				if !slices.Contains([]string{"failed", "held", "completed"}, q.Result) {
+					return denied
+				}
+				j.Result = q.Result
+				d.Jobs[key] = j
 			}
 			return nil
 		})
@@ -128,12 +134,12 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 	return out, nil
 }
 func (h *hub) queue(id string, q Request) (Reply, error) {
-	job := Job{repo.Nonce(), id, time.Now().Add(15 * time.Minute)}
+	job := Job{ID: repo.Nonce(), Issuer: id, Expires: time.Now().Add(15 * time.Minute)}
 	e := h.update(func(d *registry) error {
 		if !d.actor(id).can("run", q.Source) {
 			return denied
 		}
-		if old, ok := d.Jobs[q.Source]; ok {
+		if old, ok := d.Jobs[q.Source]; ok && old.Result == "" {
 			job = old
 		} else {
 			d.Jobs[q.Source] = job
@@ -162,7 +168,13 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 				}
 				node, _, _ := strings.Cut(src, "/")
 				h.Lock()
-				info := Status{Source: src, LastSeen: h.seen[node], Pending: h.data.Jobs[src].ID}
+				info := Status{Source: src, LastSeen: h.seen[node]}
+				job := h.data.Jobs[src]
+				if job.Result != "" {
+					info.LastCommand, info.Result = job.ID, job.Result
+				} else if time.Now().Before(job.Expires) {
+					info.Pending = job.ID
+				}
 				h.Unlock()
 				_, v, e := h.app.Lookup(ctx, "", strings.Replace(src, "/", ".", 1)+"@latest")
 				if e == nil {

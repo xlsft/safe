@@ -90,6 +90,7 @@ func (a *App) Serve(parent context.Context) error {
 		}
 	}
 	running := map[string]bool{}
+	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
 	type result struct {
 		k   string
@@ -148,7 +149,7 @@ func (a *App) Serve(parent context.Context) error {
 					}
 				}
 			}
-			if t.Next.After(now) {
+			if t.Next.After(now) || retryAt[k].After(now) {
 				continue
 			}
 			if t.Due.IsZero() {
@@ -215,6 +216,13 @@ func (a *App) Serve(parent context.Context) error {
 				}
 				t.Missed = time.Time{}
 			}
+			// Preserve the journaled occurrence and original schedule anchor
+			// while the receiver is unreachable. Never retry hooks in this loop.
+			if errors.Is(res.err, ErrParentOffline) {
+				retryAt[res.k] = time.Now().Add(30 * time.Second)
+				continue
+			}
+			delete(retryAt, res.k)
 			if e = t.Advance(s, time.Now().In(loc)); e != nil {
 				return e
 			}

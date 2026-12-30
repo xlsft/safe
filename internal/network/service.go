@@ -65,7 +65,7 @@ func Sender(c *config.Config) engine.Forward {
 	return func(ctx context.Context, q engine.Offer, capture engine.Capture) (repo.Snapshot, error) {
 		client, e := parent(c)
 		if e != nil {
-			return repo.Snapshot{}, e
+			return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 		}
 		defer client.http.CloseIdleConnections()
 		return client.Forward(ctx, q, capture)
@@ -97,16 +97,21 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 	if e != nil || reply.ID == "" {
 		return e
 	}
-	if h.app.Config().Sources[reply.Path].Parent == "" {
-		return denied
-	}
-	_, e = h.app.RunOccurrence(ctx, reply.Path, reply.ID)
-	if e != nil && !errors.Is(e, engine.ErrHeld) {
-		return e
+	result := "failed"
+	if h.app.Config().Sources[reply.Path].Parent != "" {
+		_, e = h.app.RunOccurrence(ctx, reply.Path, reply.ID)
+		switch {
+		case errors.Is(e, engine.ErrParentOffline):
+			return e
+		case errors.Is(e, engine.ErrHeld):
+			result = "held"
+		case e == nil:
+			result = "completed"
+		}
 	}
 	bounded, cancel = context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	_, e = c.Do(bounded, Request{Action: "poll", Source: reply.Path, Selector: reply.ID}, nil)
+	_, e = c.Do(bounded, Request{Action: "poll", Source: reply.Path, Selector: reply.ID, Result: result}, nil)
 	return e
 }
 func (h *hub) watch(ctx context.Context) error {

@@ -71,8 +71,8 @@ type invitation struct {
 	Duration       time.Duration
 }
 type Job struct {
-	ID, Issuer string
-	Expires    time.Time
+	ID, Issuer, Result string
+	Expires            time.Time
 }
 type registry struct {
 	Network string
@@ -115,7 +115,7 @@ func (r *registryFile) update(fn func(*registry) error) error {
 		}
 	}
 	for k, j := range d.Jobs {
-		if !now.Before(j.Expires) {
+		if j.Result == "" && !now.Before(j.Expires) {
 			delete(d.Jobs, k)
 		}
 	}

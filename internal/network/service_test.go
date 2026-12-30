@@ -218,7 +218,7 @@ sources:
 			t.Fatal("job was not acknowledged")
 		}
 		info := call(t, user, Request{Action: "status"}).Status[0]
-		if info.Pending == "" && info.Latest != first.ID && !info.LastSeen.IsZero() {
+		if info.Result == "completed" && info.LastCommand == job.ID && info.Pending == "" && info.Latest != first.ID && !info.LastSeen.IsZero() {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)

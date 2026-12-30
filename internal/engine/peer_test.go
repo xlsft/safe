@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestParentRouting(t *testing.T) {
@@ -71,4 +72,43 @@ func TestParentRouting(t *testing.T) {
 	must(t, os.Remove(policyPath(c, "gitlab.web")))
 	_, e = f.Export(ctx, "gitlab.web@latest", "")
 	reject(t, e)
+}
+
+func TestDisconnectedSenderKeepsOccurrence(t *testing.T) {
+	c, e := config.Load("../../examples/network/gitlab.yaml")
+	must(t, e)
+	c.Runtime.State = t.TempDir()
+	c.Runtime.Cache = t.TempDir()
+	s := c.Sources["system"]
+	s.Schedule = config.Schedule{Every: "1h"}
+	c.Sources["system"] = s
+	ids := make(chan string, 4)
+	a, e := Open(t.Context(), c, Options{Forward: func(_ context.Context, q Offer, _ Capture) (repo.Snapshot, error) {
+		ids <- q.Run
+		return repo.Snapshot{}, ErrParentOffline
+	}})
+	must(t, e)
+	defer a.Close()
+	var original string
+	for range 2 {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second*3)
+		done := make(chan error, 1)
+		go func() { done <- a.Serve(ctx) }()
+		select {
+		case id := <-ids:
+			if original != "" && original != id {
+				t.Error("new occurrence on restart")
+			}
+			original = id
+		case <-ctx.Done():
+			t.Error("missing attempt")
+		}
+		select {
+		case <-ids:
+			t.Error("immediate retry")
+		case <-time.After(50 * time.Millisecond):
+		}
+		cancel()
+		must(t, <-done)
+	}
 }
