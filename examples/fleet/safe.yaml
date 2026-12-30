@@ -7,6 +7,12 @@ runtime:
   cache: /var/cache/safe
   log: {level: info, format: json}
 
+limits:
+  concurrency: 2
+  bandwidth: 50MB/s
+  timeout: 3h
+  retries: 3
+
 stores:
   archive:
     s3:

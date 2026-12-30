@@ -17,6 +17,7 @@
       "items": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))\\S.*$"}
     },
     "runtime": {"$ref": "#/definitions/runtime"},
+    "limits": {"$ref": "#/definitions/limits"},
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -71,6 +72,26 @@
     },
     "directory": {
       "allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]
+    },
+    "interval": {"type": "string", "pattern": "^[1-9][0-9]*[mh]$"},
+    "rate": {"type": "string", "pattern": "^[1-9][0-9]*(KB|MB|GB)/s$"},
+    "retries": {"type": "integer", "minimum": 0, "maximum": 10},
+    "limits": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "concurrency": {"type": "integer", "minimum": 1},
+        "bandwidth": {"$ref": "#/definitions/rate"},
+        "timeout": {"$ref": "#/definitions/interval"},
+        "retries": {"$ref": "#/definitions/retries"}
+      }
+    },
+    "sourceLimits": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "bandwidth": {"$ref": "#/definitions/rate"},
+        "timeout": {"$ref": "#/definitions/interval"},
+        "retries": {"$ref": "#/definitions/retries"}
+      }
     },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
@@ -170,6 +191,7 @@
         "s3": {"$ref": "#/definitions/s3"},
         "to": {"$ref": "#/definitions/name"},
         "schedule": {"$ref": "#/definitions/schedule"},
+        "limits": {"$ref": "#/definitions/sourceLimits"},
         "tags": {"type": "integer", "minimum": 1},
         "keep": {"$ref": "#/definitions/keep"}
       }

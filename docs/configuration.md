@@ -14,6 +14,7 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `include` | Nonempty list of relative files or Go `filepath.Glob` patterns | No includes |
 | `share` | Optional [download policy](sharing.md), root only | Disabled |
 | `runtime` | Optional [process settings](operations.md#runtime), root only | UTC and local defaults |
+| `limits` | [Resource budget](operations.md#limits), root only | One worker |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 
@@ -113,6 +114,7 @@ Each `sources.<name>` entry has one destination and one schedule. To copy the sa
 | `to` | Required reference to a named store |
 | `schedule.cron` | Five numeric cron fields in `runtime.timezone` (default UTC), for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
 | `schedule.every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
+| `limits` | Optional [per-source limits](operations.md#limits) for bandwidth, timeout and retries. |
 | `tags` | Optional positive integer. Expose hash tags for the newest N successful snapshots of this source. Omit for all retained snapshots. |
 | `keep` | Optional archive retention rules. With neither field, retain all successful snapshots. |
 
