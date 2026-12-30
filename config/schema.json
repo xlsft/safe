@@ -1,0 +1,311 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Safe configuration or include (draft v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    {"required": ["include"]},
+    {"required": ["integrations"]},
+    {"required": ["stores"]},
+    {"required": ["sources"]}
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "include": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))\\S.*$"}
+    },
+    "runtime": {"$ref": "#/definitions/runtime"},
+    "limits": {"$ref": "#/definitions/limits"},
+    "keychain": {"$ref": "#/definitions/keychain"},
+    "recovery": {"$ref": "#/definitions/recovery"},
+    "integrations": {"$ref": "#/definitions/integrations"},
+    "metrics": {"$ref": "#/definitions/metrics"},
+    "share": {
+      "type": "object",
+      "required": ["url", "ttl", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type": "string", "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$"},
+        "ttl": {"type": "string", "pattern": "^(([1-9]|1[0-9]|2[0-4])h|([1-9][0-9]{0,2}|1[0-3][0-9]{2}|14[0-3][0-9]|1440)m)$"},
+        "sources": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"$ref": "#/definitions/name"}
+        }
+      }
+    },
+    "stores": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["s3", "repository"],
+        "additionalProperties": false,
+        "properties": {
+          "s3": {"$ref": "#/definitions/destination"},
+          "verify": {"$ref": "#/definitions/verify"},
+          "repository": {"$ref": "#/definitions/repository"}
+        }
+      }
+    },
+    "sources": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {"$ref": "#/definitions/source"}
+    }
+  },
+  "definitions": {
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "timezone": {"type": "string", "pattern": "^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$"},
+        "state": {"$ref": "#/definitions/absolutePath"},
+        "cache": {"$ref": "#/definitions/absolutePath"},
+        "log": {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "level": {"enum": ["debug", "info", "warn", "error"]},
+            "format": {"enum": ["json", "text"]}
+          }
+        }
+      }
+    },
+    "absolutePath": {
+      "allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]
+    },
+    "interval": {"type": "string", "pattern": "^[1-9][0-9]*[mh]$"},
+    "rate": {"type": "string", "pattern": "^[1-9][0-9]*(KB|MB|GB)/s$"},
+    "retries": {"type": "integer", "minimum": 0, "maximum": 10},
+    "limits": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "disk": {
+          "type": "object", "minProperties": 1, "additionalProperties": false,
+          "properties": {
+            "max": {"$ref": "#/definitions/space"},
+            "reserve": {"$ref": "#/definitions/space"}
+          }
+        },
+        "concurrency": {"type": "integer", "minimum": 1},
+        "bandwidth": {"$ref": "#/definitions/rate"},
+        "timeout": {"$ref": "#/definitions/interval"},
+        "retries": {"$ref": "#/definitions/retries"}
+      }
+    },
+    "sourceLimits": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "bandwidth": {"$ref": "#/definitions/rate"},
+        "timeout": {"$ref": "#/definitions/interval"},
+        "retries": {"$ref": "#/definitions/retries"}
+      }
+    },
+    "guard": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "min_size": {"type": "string", "pattern": "^[1-9][0-9]*(B|KB|MB|GB|TB)$"},
+        "max_deletion": {"type": "string", "pattern": "^([0-9]|[1-9][0-9]|100)%$"}
+      }
+    },
+    "secret": {
+      "type": "object", "minProperties": 1, "maxProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "file": {"$ref": "#/definitions/absolutePath"},
+        "env": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "key": {"$ref": "#/definitions/name"}
+      }
+    },
+    "keychain": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "file": {"$ref": "#/definitions/absolutePath"},
+        "identity": {"$ref": "#/definitions/absolutePath"}
+      }
+    },
+    "recovery": {
+      "type": "object", "required": ["to", "recipient"], "additionalProperties": false,
+      "properties": {
+        "to": {"$ref": "#/definitions/name"},
+        "recipient": {"$ref": "#/definitions/absolutePath"},
+        "keychain": {"type": "boolean", "default": false}
+      }
+    },
+    "integrations": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {"$ref": "#/definitions/integration"}
+    },
+    "integration": {
+      "type": "object", "additionalProperties": false,
+      "oneOf": [{"required": ["telegram"]}, {"required": ["webhook"]}, {"required": ["heartbeat"]}],
+      "if": {"required": ["heartbeat"]},
+      "then": {"not": {"required": ["events"]}},
+      "else": {"required": ["events"]},
+      "properties": {
+        "telegram": {
+          "type": "object", "additionalProperties": false, "required": ["token", "chat"],
+          "properties": {
+            "token": {"$ref": "#/definitions/secret"},
+            "chat": {"type": "string", "pattern": "^-?[1-9][0-9]*$"}
+          }
+        },
+        "webhook": {
+          "type": "object", "additionalProperties": false, "required": ["url"],
+          "properties": {
+            "url": {"type": "string", "pattern": "^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/[^?#\\s]*)?$"},
+            "token": {"$ref": "#/definitions/secret"}
+          }
+        },
+        "heartbeat": {
+          "type": "object", "additionalProperties": false, "required": ["url", "every"],
+          "properties": {
+            "url": {"$ref": "#/definitions/secret"},
+            "every": {"$ref": "#/definitions/interval"}
+          }
+        },
+        "events": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["completed", "failed", "held", "expired", "recovered", "verify_failed", "verify_recovered", "recovery_failed", "cleanup_failed"]}
+        }
+      }
+    },
+    "metrics": {
+      "type": "object", "additionalProperties": false, "required": ["listen"],
+      "properties": {
+        "listen": {"type": "string", "pattern": "^([a-zA-Z0-9.-]*|\\[[a-fA-F0-9:]+\\]):([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"}
+      }
+    },
+    "verify": {
+      "type": "object", "additionalProperties": false, "required": ["schedule", "parts"],
+      "properties": {
+        "schedule": {"$ref": "#/definitions/schedule"},
+        "parts": {"type": "integer", "minimum": 1, "maximum": 256}
+      }
+    },
+    "space": {"type": "string", "pattern": "^[1-9][0-9]*(MiB|GiB)$"},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
+    "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
+    "prefix": {"type": "string", "pattern": "^[^/].*/$"},
+    "prefixes": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"$ref": "#/definitions/prefix"}
+    },
+    "s3": {
+      "type": "object",
+      "required": ["profile", "bucket"],
+      "additionalProperties": false,
+      "properties": {
+        "credentials": {"$ref": "#/definitions/secret"},
+        "profile": {"type": "string", "pattern": "\\S"},
+        "bucket": {"type": "string", "pattern": "^[^/:\\s]+$"},
+        "prefix": {"$ref": "#/definitions/prefix"},
+        "include": {"$ref": "#/definitions/prefixes"},
+        "exclude": {"$ref": "#/definitions/prefixes"}
+      }
+    },
+    "destination": {
+      "allOf": [
+        {"$ref": "#/definitions/s3"},
+        {"type": "object", "not": {"anyOf": [{"required": ["include"]}, {"required": ["exclude"]}]}}
+      ]
+    },
+    "repository": {
+      "type": "object",
+      "required": ["identity"],
+      "additionalProperties": false,
+      "properties": {
+        "block": {"enum": ["1MiB", "2MiB", "4MiB", "8MiB", "16MiB", "32MiB", "64MiB"], "default": "8MiB"},
+        "deduplication": {"enum": ["store", "source"], "default": "store"},
+        "compression": {"enum": ["off", "auto", "max"], "default": "auto"},
+        "identity": {"$ref": "#/definitions/secret"}
+      }
+    },
+    "command": {
+      "type": "array",
+      "minItems": 1,
+      "items": [{"type": "string", "pattern": "^/[^\\u0000]+$"}],
+      "additionalItems": {"type": "string", "pattern": "^[^\\u0000]*$"}
+    },
+    "hooks": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "before": {"$ref": "#/definitions/command"},
+        "after": {"$ref": "#/definitions/command"}
+      }
+    },
+    "server": {
+      "type": "object",
+      "oneOf": [{"required": ["local"]}, {"required": ["host"]}],
+      "if": {"required": ["local"]},
+      "then": {"not": {"anyOf": [{"required": ["user"]}, {"required": ["port"]}, {"required": ["identity"]}]}},
+      "else": {
+        "not": {
+          "required": ["user"],
+          "properties": {"host": {"type": "string", "pattern": "@"}}
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "hooks": {"$ref": "#/definitions/hooks"},
+        "identity": {"$ref": "#/definitions/secret"},
+        "local": {"const": true},
+        "host": {"type": "string", "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?@)?(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|(?=(?:[^:]*:){2})[A-Fa-f0-9:.]+(?:%[A-Za-z0-9_.-]+)?)$"},
+        "user": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "root": {"$ref": "#/definitions/path"},
+        "include": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/definitions/path"}
+        },
+        "exclude": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]}
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": ["to", "schedule"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["server"]}, {"required": ["s3"]}],
+      "properties": {
+        "server": {"$ref": "#/definitions/server"},
+        "s3": {"$ref": "#/definitions/s3"},
+        "to": {"$ref": "#/definitions/name"},
+        "schedule": {"$ref": "#/definitions/schedule"},
+        "limits": {"$ref": "#/definitions/sourceLimits"},
+        "guard": {"$ref": "#/definitions/guard"},
+        "tags": {"type": "integer", "minimum": 1},
+        "keep": {"$ref": "#/definitions/keep"}
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [{"required": ["cron"]}, {"required": ["every"]}],
+      "properties": {
+        "cron": {"type": "string", "pattern": "^[0-9*,/-]+( +[0-9*,/-]+){4}$"},
+        "every": {"type": "string", "pattern": "^[1-9][0-9]*[mh]$"}
+      }
+    },
+    "keep": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"enum": ["last", "daily", "weekly", "monthly", "yearly"]},
+      "additionalProperties": {"type": "integer", "minimum": 1}
+    }
+  }
+}

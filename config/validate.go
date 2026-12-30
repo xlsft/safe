@@ -1,0 +1,148 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func validURL(s string) bool {
+	u, e := url.Parse(s)
+	if e != nil || u.Hostname() == "" || u.User != nil || u.Scheme != "https" {
+		return false
+	}
+	if u.Port() != "" {
+		n, e := strconv.Atoi(u.Port())
+		return e == nil && n >= 1 && n <= 65535
+	}
+	return true
+}
+func (c *Config) Validate() error {
+	r := c.Runtime
+	if _, e := time.LoadLocation(r.Timezone); e != nil {
+		return fmt.Errorf("runtime.timezone: unknown zone")
+	}
+	for _, p := range []string{r.State, r.Cache, c.Keychain.File, c.Keychain.Identity} {
+		if p == "/" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return fmt.Errorf("runtime: invalid directory or key path")
+		}
+	}
+	if Inside(r.State, r.Cache) || Inside(r.Cache, r.State) {
+		return fmt.Errorf("runtime: overlapping state and cache")
+	}
+	if c.Keychain.File == c.Keychain.Identity || Inside(c.Keychain.Identity, r.State) || Inside(c.Keychain.Identity, r.Cache) {
+		return fmt.Errorf("keychain.identity: place unlock identity outside state and cache")
+	}
+	if Bytes(c.Limits.Disk.Max) <= 0 || Bytes(c.Limits.Disk.Reserve) <= 0 || Bytes(c.Limits.Bandwidth) < 0 {
+		return fmt.Errorf("limits: invalid size")
+	}
+	if _, e := time.ParseDuration(c.Limits.Timeout); e != nil {
+		return fmt.Errorf("limits.timeout: invalid duration")
+	}
+	if c.Share != nil {
+		if !validURL(c.Share.URL) {
+			return fmt.Errorf("share.url: invalid origin")
+		}
+		for i, k := range c.Share.Sources {
+			if _, ok := c.Sources[k]; !ok {
+				return fmt.Errorf("share.sources.%d: unknown source %q", i, k)
+			}
+		}
+	}
+	if c.Recovery != nil {
+		if _, ok := c.Stores[c.Recovery.To]; !ok {
+			return fmt.Errorf("recovery.to: unknown store")
+		}
+	}
+	for k, v := range c.Integrations {
+		if v.Webhook != nil && !validURL(v.Webhook.URL) {
+			return fmt.Errorf("integrations.%s.webhook.url: invalid endpoint", k)
+		}
+		if v.Heartbeat != nil {
+			if _, e := time.ParseDuration(v.Heartbeat.Every); e != nil {
+				return fmt.Errorf("integrations.%s.heartbeat.every: invalid duration", k)
+			}
+		}
+	}
+	now := time.Now()
+	for k, st := range c.Stores {
+		if st.Verify != nil {
+			if _, e := st.Verify.Schedule.Next(now); e != nil {
+				return fmt.Errorf("stores.%s.verify.schedule: %w", k, e)
+			}
+		}
+		for other, v := range c.Stores {
+			if k != other && Overlap(st.S3, v.S3) {
+				return fmt.Errorf("stores.%s: overlaps store %s", k, other)
+			}
+		}
+	}
+	for k, s := range c.Sources {
+		f := func(key, msg string) error { return fmt.Errorf("sources.%s.%s: %s", k, key, msg) }
+		if _, ok := c.Stores[s.To]; !ok {
+			return f("to", "unknown store "+s.To)
+		}
+		if _, e := s.Schedule.Next(now); e != nil {
+			return f("schedule", e.Error())
+		}
+		if _, e := time.ParseDuration(s.Limits.Timeout); e != nil || Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
+			return f("limits", "invalid duration or size")
+		}
+		if s.Server != nil {
+			v := s.Server
+			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
+				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {
+					return f("server", "invalid path "+p)
+				}
+			}
+			for _, p := range v.Include {
+				if !Selected(p, nil, v.Exclude, false) {
+					return f("server.include", "excluded path "+p)
+				}
+			}
+		} else if s.S3 != nil {
+			for _, st := range c.Stores {
+				if Overlap(st.S3, *s.S3) {
+					return f("s3", "source overlaps store")
+				}
+			}
+			if len(s.S3.Include) > 0 {
+				ok := false
+				for _, p := range s.S3.Include {
+					if s.S3.Select(s.S3.Prefix + p) {
+						ok = true
+					}
+				}
+				if !ok {
+					return f("s3.include", "all prefixes excluded")
+				}
+			}
+		} else {
+			return f("server", "missing input")
+		}
+	}
+	return nil
+}
+func Overlap(a, b S3) bool {
+	return a.Bucket == b.Bucket && (strings.HasPrefix(a.Prefix, b.Prefix) || strings.HasPrefix(b.Prefix, a.Prefix))
+}
+func (s S3) Select(key string) bool {
+	tail, ok := strings.CutPrefix(key, s.Prefix)
+	if !ok {
+		return false
+	}
+	for _, p := range s.Exclude {
+		if strings.HasPrefix(tail, p) {
+			return false
+		}
+	}
+	for _, p := range s.Include {
+		if strings.HasPrefix(tail, p) {
+			return true
+		}
+	}
+	return len(s.Include) == 0
+}
