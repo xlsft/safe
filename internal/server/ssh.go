@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,19 +122,42 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 		if e != nil {
 			return e
 		}
-		f, e := os.CreateTemp(a.Dir, "identity-")
+		private, e := ssh.ParseRawPrivateKey(b)
+		if e != nil {
+			return errors.New("invalid SSH identity")
+		}
+		keyring := agent.NewKeyring()
+		if e = keyring.Add(agent.AddedKey{PrivateKey: private}); e != nil {
+			return e
+		}
+		dir, e := os.MkdirTemp(a.Dir, "agent-")
 		if e != nil {
 			return e
 		}
-		defer os.Remove(f.Name())
-		if _, e = f.Write(b); e != nil {
-			f.Close()
+		defer os.Remove(dir)
+		sock := filepath.Join(dir, "s")
+		l, e := net.Listen("unix", sock)
+		if e != nil {
 			return e
 		}
-		if e = f.Close(); e != nil {
-			return e
-		}
-		args = append(args, "-oIdentitiesOnly=yes", "-i", f.Name())
+		defer l.Close()
+		child, stop := context.WithCancel(ctx)
+		defer stop()
+		go func() {
+			for {
+				conn, e := l.Accept()
+				if e != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					release := context.AfterFunc(child, func() { conn.Close() })
+					defer release()
+					_ = agent.ServeAgent(keyring, conn)
+				}()
+			}
+		}()
+		args = append(args, "-oIdentityFile=none", "-oIdentityAgent="+sock, "-oIdentitiesOnly=no")
 	}
 	proc.Args = append(append(proc.Args, args...), "--", v.Host, cmd)
 	proc.Stdin = stdin
