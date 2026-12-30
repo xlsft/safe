@@ -94,7 +94,9 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	defer cancel()
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
+	start := time.Now()
 	defer func() {
+		a.metrics.run(name, snap, err, start)
 		kind := "completed"
 		if err != nil {
 			kind = "failed"

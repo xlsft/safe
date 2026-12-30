@@ -1,0 +1,110 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/integration/heartbeat"
+	"github.com/xlsft/safe/integration/telegram"
+	"github.com/xlsft/safe/integration/webhook"
+	"github.com/xlsft/safe/internal/secret"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+)
+
+func (a *App) enqueue(v event.Event) {
+	c := a.Config()
+	for name, adapter := range c.Integrations {
+		if !slices.Contains(adapter.Events, v.Kind) {
+			continue
+		}
+		dir := filepath.Join(c.Runtime.State, "outbox", name)
+		b, _ := json.Marshal(v)
+		path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID))
+		files, _ := os.ReadDir(dir)
+		if len(files) >= 256 || Disk(c) != nil || secret.Atomic(path, b, true) != nil {
+			a.metrics.add("safe_integration_dropped_total", name, 1)
+			slog.Warn("delivery queue full or unavailable", "integration", name)
+		}
+	}
+}
+func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, ev event.Event) error {
+	resolve := a.resolver(c)
+	switch {
+	case v.Heartbeat != nil:
+		b, e := resolve(v.Heartbeat.URL)
+		if e != nil {
+			return e
+		}
+		return heartbeat.Ping(ctx, string(b))
+	case v.Telegram != nil:
+		b, e := resolve(v.Telegram.Token)
+		if e != nil {
+			return e
+		}
+		return telegram.Send(ctx, string(b), v.Telegram.Chat, ev)
+	default:
+		var token []byte
+		if v.Webhook.Token != (config.Secret{}) {
+			var e error
+			token, e = resolve(v.Webhook.Token)
+			if e != nil {
+				return e
+			}
+		}
+		return webhook.Send(ctx, v.Webhook.URL, string(token), ev)
+	}
+}
+func (a *App) deliver(ctx context.Context, name string) {
+	delay := time.Second
+	for ctx.Err() == nil {
+		c := a.Config()
+		v, ok := c.Integrations[name]
+		if !ok {
+			return
+		}
+		var e error
+		wait := time.Second
+		if v.Heartbeat != nil {
+			e = a.send(ctx, c, v, event.Event{})
+			wait, _ = time.ParseDuration(v.Heartbeat.Every)
+		} else {
+			dir := filepath.Join(c.Runtime.State, "outbox", name)
+			files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+			if len(files) > 0 {
+				file := files[0]
+				var ev event.Event
+				var b []byte
+				b, e = secret.File(file, true)
+				if e == nil {
+					e = json.Unmarshal(b, &ev)
+				}
+				if e == nil && slices.Contains(v.Events, ev.Kind) {
+					e = a.send(ctx, c, v, ev)
+				}
+				if e == nil {
+					e = os.Remove(file)
+					wait = 10 * time.Millisecond
+				}
+			}
+		}
+		if e != nil {
+			a.metrics.add("safe_integration_errors_total", name, 1)
+			slog.Warn("delivery failed", "integration", name)
+			wait = delay
+			delay = min(5*time.Minute, delay*2)
+		} else {
+			delay = time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}

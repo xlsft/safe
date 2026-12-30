@@ -31,6 +31,7 @@ type Options struct {
 	OnEvent    func(event.Event)
 }
 type App struct {
+	metrics   counters
 	mu        sync.RWMutex
 	cfg       *config.Config
 	opts      Options
@@ -63,10 +64,11 @@ func (a *App) resolver(c *config.Config) secret.Resolver {
 	return secret.From(c).Resolve
 }
 func (a *App) emit(v event.Event) {
+	v.At = time.Now().UTC()
+	v.Version = 1
+	v.ID = repo.Nonce()
+	a.enqueue(v)
 	if a.opts.OnEvent != nil {
-		v.At = time.Now().UTC()
-		v.Version = 1
-		v.ID = repo.Nonce()
 		a.opts.OnEvent(v)
 	}
 }
