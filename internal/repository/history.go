@@ -1,0 +1,231 @@
+package repository
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xlsft/safe/config"
+)
+
+func (r *Repo) record(s Snapshot, kind string) string {
+	return r.scope(s.Source) + kind + "/" + r.mac("source", []byte(s.Source)) + "/" + s.Run
+}
+func (r *Repo) recordExists(ctx context.Context, s Snapshot, kind string) (bool, error) {
+	e := r.Storage.Head(ctx, r.record(s, kind))
+	if errors.Is(e, ErrMissing) {
+		return false, nil
+	}
+	return e == nil, e
+}
+func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapshot, error) {
+	var rows []Snapshot
+	kind := "commits"
+	if held {
+		kind = "holds"
+	}
+	prefix := "v1/"
+	if source != "" {
+		prefix = r.scope(source) + kind + "/" + r.mac("source", []byte(source)) + "/"
+	} else if r.Config.Repository.Deduplication == "store" {
+		prefix = "v1/shared/" + kind + "/"
+	}
+	e := r.Storage.Walk(ctx, prefix, func(k string, _ time.Time) error {
+		if !strings.Contains(k, "/"+kind+"/") {
+			return nil
+		}
+		b, e := r.get(ctx, k, maxMeta)
+		if e != nil {
+			return e
+		}
+		var s Snapshot
+		if json.Unmarshal(b, &s) != nil || !validHash(s.ID) || r.record(s, kind) != k || source != "" && s.Source != source {
+			return ErrCorrupt
+		}
+		if held {
+			for _, state := range []string{"commits", "rejected"} {
+				yes, e := r.recordExists(ctx, s, state)
+				if e != nil || yes {
+					return e
+				}
+			}
+		}
+		if yes, e := r.recordExists(ctx, s, "retired"); e != nil || yes {
+			return e
+		}
+		rows = append(rows, s)
+		return nil
+	})
+	if e != nil {
+		return nil, e
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.Completed.Equal(b.Completed) {
+			return a.ID > b.ID
+		}
+		return a.Completed.After(b.Completed)
+	})
+	return rows, nil
+}
+func (r *Repo) Resolve(ctx context.Context, source, key string, tags int) (Snapshot, error) {
+	rows, e := r.History(ctx, source, false)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	for i, s := range rows {
+		if key == s.ID || key == "latest" && i == 0 || s.Tag != "" && key == s.Tag && (tags == 0 || i < tags) {
+			return s, r.ValidateRoot(ctx, s)
+		}
+	}
+	return Snapshot{}, ErrMissing
+}
+func (r *Repo) Check(ctx context.Context, s Snapshot, part, total int) error {
+	it, e := r.Iterator(ctx, s)
+	if e != nil {
+		return e
+	}
+	var left, count, size int64
+	for {
+		v, e := it.Next()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return e
+		}
+		if v.Entry != nil {
+			if left != 0 || v.Entry.Size < 0 {
+				return ErrCorrupt
+			}
+			left = v.Entry.Size
+			count++
+			size += left
+			continue
+		}
+		ref := *v.Block
+		left -= int64(ref.Length)
+		if left < 0 {
+			return ErrCorrupt
+		}
+		id, _ := hex.DecodeString(ref.ID[:8])
+		if total > 0 && int(binary.BigEndian.Uint32(id))%total == part {
+			_, e = r.ReadBlock(ctx, s.Source, ref)
+		} else {
+			e = r.Storage.Head(ctx, r.blockPath(s.Source, ref.ID))
+		}
+		if e != nil {
+			return fmt.Errorf("verify block %s: %w", ref.ID, e)
+		}
+	}
+	if left != 0 || count != s.Count || size != s.Bytes {
+		return ErrCorrupt
+	}
+	return nil
+}
+func (r *Repo) Commit(ctx context.Context, s Snapshot, reason string) (Snapshot, error) {
+	if e := r.Check(ctx, s, 0, 0); e != nil {
+		return s, e
+	}
+	kind := "commits"
+	if reason != "" {
+		kind = "holds"
+		s.Reason = reason
+	} else {
+		s.Reason = ""
+		for n := 12; n <= 64; n++ {
+			s.Tag = s.ID[:n]
+			p := r.scope(s.Source) + "tags/" + r.mac("source", []byte(s.Source)) + "/" + s.Tag
+			e := r.put(ctx, p, []byte(s.ID))
+			if e == nil {
+				break
+			}
+			if !errors.Is(e, ErrExists) || n == 64 {
+				return s, e
+			}
+		}
+	}
+	b, e := json.Marshal(s)
+	if e != nil {
+		return s, e
+	}
+	return s, r.put(ctx, r.record(s, kind), b)
+}
+func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
+	rows, e := r.History(ctx, source, true)
+	if e != nil {
+		return e
+	}
+	for _, s := range rows {
+		if s.ID == id {
+			if !approve {
+				return r.put(ctx, r.record(s, "rejected"), []byte(s.ID))
+			}
+			if e = r.Check(ctx, s, 0, 1); e != nil {
+				return e
+			}
+			s.Completed = time.Now().UTC()
+			_, e = r.Commit(ctx, s, "")
+			return e
+		}
+	}
+	return ErrMissing
+}
+
+// Compare bounded batches so even millions of file names fit a small worker.
+func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, error) {
+	if s.Count == 0 {
+		return "empty", nil
+	}
+	if s.Bytes < config.Bytes(c.Guard.MinSize) {
+		return "min_size", nil
+	}
+	rows, e := r.History(ctx, s.Source, false)
+	if e != nil || len(rows) == 0 {
+		return "", e
+	}
+	prev := rows[0]
+	if prev.Selection != s.Selection {
+		return "selection_changed", nil
+	}
+	if c.Guard.MaxDeletion == "" || prev.Count == 0 {
+		return "", nil
+	}
+	threshold, _ := strconv.ParseInt(strings.TrimSuffix(c.Guard.MaxDeletion, "%"), 10, 64)
+	var missing int64
+	batch := map[string]bool{}
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		e := r.Each(ctx, s, func(v Entry, _ io.Reader) error { delete(batch, string(v.Path)); return nil })
+		missing += int64(len(batch))
+		clear(batch)
+		return e
+	}
+	e = r.Each(ctx, prev, func(v Entry, _ io.Reader) error {
+		batch[string(v.Path)] = true
+		if len(batch) >= 8192 {
+			return flush()
+		}
+		return nil
+	})
+	if e != nil {
+		return "", e
+	}
+	if e = flush(); e != nil {
+		return "", e
+	}
+	if missing*100 > prev.Count*threshold {
+		return "max_deletion", nil
+	}
+	return "", nil
+}

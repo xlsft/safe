@@ -1,0 +1,239 @@
+// Package repository implements the Safe v1 encrypted object layout.
+package repository
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+	"github.com/tink-crypto/tink-go/v2/aead/subtle"
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/internal/secret"
+)
+
+var ErrMissing = errors.New("object missing")
+var ErrExists = errors.New("object exists")
+var ErrCorrupt = errors.New("repository integrity check failed")
+
+type Storage interface {
+	Get(context.Context, string, int64) ([]byte, error)
+	Head(context.Context, string) error
+	Create(context.Context, string, []byte) error
+	Walk(context.Context, string, func(string, time.Time) error) error
+	Delete(context.Context, string) error
+}
+type descriptor struct {
+	Version             int
+	ID, Scope, Envelope string
+}
+type keys struct {
+	ID                  string
+	Encryption, Content []byte
+}
+type Repo struct {
+	Storage Storage
+	Config  config.Store
+	ID      string
+	key     keys
+	cipher  *subtle.AESGCM
+}
+
+func Nonce() string           { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
+func hash(b []byte) string    { v := sha256.Sum256(b); return hex.EncodeToString(v[:]) }
+func validHash(s string) bool { _, e := hex.DecodeString(s); return len(s) == 64 && e == nil }
+
+const maxMeta = 8 << 20
+const maxBlock = 64 << 20
+const descriptorPath = "v1/store.json"
+
+func Init(ctx context.Context, st Storage, c config.Store, recipients ...age.Recipient) error {
+	if e := st.Head(ctx, descriptorPath); !errors.Is(e, ErrMissing) {
+		if e == nil {
+			return ErrExists
+		}
+		return e
+	}
+	k := keys{Nonce(), make([]byte, 32), make([]byte, 32)}
+	rand.Read(k.Encryption)
+	rand.Read(k.Content)
+	raw, _ := json.Marshal(k)
+	sealed, e := secret.Seal(raw, recipients...)
+	if e != nil {
+		return e
+	}
+	d := descriptor{1, k.ID, c.Repository.Deduplication, hash(sealed)}
+	name := "v1/keys/" + d.Envelope + ".age"
+	if e = st.Create(ctx, name, sealed); e != nil {
+		return e
+	}
+	check, e := st.Get(ctx, name, maxMeta)
+	if e != nil {
+		return e
+	}
+	if !bytes.Equal(check, sealed) {
+		return ErrCorrupt
+	}
+	b, _ := json.Marshal(d)
+	return st.Create(ctx, descriptorPath, b)
+}
+func Open(ctx context.Context, st Storage, c config.Store, id age.Identity) (*Repo, error) {
+	b, e := st.Get(ctx, descriptorPath, 4096)
+	if e != nil {
+		return nil, e
+	}
+	var d descriptor
+	if json.Unmarshal(b, &d) != nil || d.Version != 1 || !validHash(d.Envelope) || d.Scope != c.Repository.Deduplication {
+		return nil, errors.New("repository layout mismatch")
+	}
+	b, e = st.Get(ctx, "v1/keys/"+d.Envelope+".age", maxMeta)
+	if e != nil {
+		return nil, e
+	}
+	if hash(b) != d.Envelope {
+		return nil, ErrCorrupt
+	}
+	data, e := secret.Open(b, id)
+	if e != nil {
+		return nil, e
+	}
+	var k keys
+	if json.Unmarshal(data, &k) != nil || d.ID != k.ID || len(k.Encryption) != 32 || len(k.Content) != 32 {
+		return nil, ErrCorrupt
+	}
+	primitive, e := subtle.NewAESGCM(k.Encryption)
+	if e != nil {
+		return nil, e
+	}
+	return &Repo{st, c, d.ID, k, primitive}, nil
+}
+func (r *Repo) mac(scope string, b []byte) string {
+	h := hmac.New(sha256.New, r.key.Content)
+	h.Write([]byte(scope + "\x00"))
+	h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))
+}
+func (r *Repo) scope(source string) string {
+	if r.Config.Repository.Deduplication == "source" {
+		return "v1/by-source/" + r.mac("source", []byte(source)) + "/"
+	}
+	return "v1/shared/"
+}
+func (r *Repo) put(ctx context.Context, key string, b []byte) error {
+	sealed, e := r.cipher.Encrypt(b, []byte(r.ID+"/"+key))
+	if e != nil {
+		return e
+	}
+	e = r.Storage.Create(ctx, key, sealed)
+	if e != nil {
+		previous, readErr := r.get(ctx, key, int64(len(b)))
+		if readErr == nil && bytes.Equal(previous, b) {
+			return nil
+		}
+	}
+	return e
+}
+func (r *Repo) get(ctx context.Context, key string, max int64) ([]byte, error) {
+	sealed, e := r.Storage.Get(ctx, key, max+28)
+	if e != nil {
+		return nil, e
+	}
+	b, e := r.cipher.Decrypt(sealed, []byte(r.ID+"/"+key))
+	if e != nil || int64(len(b)) > max {
+		return nil, fmt.Errorf("%w: %s", ErrCorrupt, key)
+	}
+	return b, nil
+}
+func (r *Repo) blockPath(source, id string) string {
+	return r.scope(source) + "blocks/" + id[:2] + "/" + id
+}
+
+type Block struct {
+	ID     string
+	Length int
+}
+
+func (r *Repo) putBlock(ctx context.Context, src string, b []byte) (Block, int, error) {
+	ref := Block{r.mac(r.scope(src), b), len(b)}
+	name := r.blockPath(src, ref.ID)
+	e := r.Storage.Head(ctx, name)
+	if e == nil {
+		// Never trust a bare HEAD response as proof of content.
+		_, e = r.ReadBlock(ctx, src, ref)
+		return ref, 0, e
+	}
+	if !errors.Is(e, ErrMissing) {
+		return ref, 0, e
+	}
+	enc := r.Config.Repository.Compression
+	var buf bytes.Buffer
+	if enc != "off" {
+		level := gzip.DefaultCompression
+		if enc == "max" {
+			level = gzip.BestCompression
+		}
+		buf.WriteByte(1)
+		z, _ := gzip.NewWriterLevel(&buf, level)
+		if _, e = z.Write(b); e != nil {
+			return ref, 0, e
+		}
+		if e = z.Close(); e != nil {
+			return ref, 0, e
+		}
+	}
+	if enc == "off" || buf.Len() > len(b) {
+		buf.Reset()
+		buf.WriteByte(0)
+		buf.Write(b)
+	}
+	e = r.put(ctx, name, buf.Bytes())
+	if errors.Is(e, ErrExists) {
+		_, e = r.ReadBlock(ctx, src, ref)
+		return ref, 0, e
+	}
+	return ref, buf.Len() + 28, e
+}
+func (r *Repo) ReadBlock(ctx context.Context, src string, ref Block) ([]byte, error) {
+	if !validHash(ref.ID) || ref.Length <= 0 || ref.Length > maxBlock {
+		return nil, ErrCorrupt
+	}
+	v, e := r.get(ctx, r.blockPath(src, ref.ID), int64(ref.Length)+1)
+	if e != nil {
+		return nil, e
+	}
+	if len(v) == 0 {
+		return nil, ErrCorrupt
+	}
+	b := v[1:]
+	switch v[0] {
+	case 0:
+	case 1:
+		z, e := gzip.NewReader(bytes.NewReader(b))
+		if e != nil {
+			return nil, ErrCorrupt
+		}
+		defer z.Close()
+		b, e = secret.Read(z, int64(ref.Length))
+		if e != nil {
+			return nil, ErrCorrupt
+		}
+	default:
+		return nil, ErrCorrupt
+	}
+	if len(b) != ref.Length || r.mac(r.scope(src), b) != ref.ID {
+		return nil, ErrCorrupt
+	}
+	return b, nil
+}
+func cleanKey(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "/\\\x00") && s != ".." && s != "."
+}

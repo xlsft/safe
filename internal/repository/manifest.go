@@ -1,0 +1,305 @@
+package repository
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/xlsft/safe/config"
+)
+
+// Paths are raw bytes to preserve non-UTF8 Linux names. Keys from S3 are opaque.
+type Entry struct {
+	Path     []byte
+	Kind     string
+	Size     int64
+	Mode     uint32
+	UID, GID int
+	Modified int64
+	Link     []byte            `json:",omitempty"`
+	Attrs    map[string][]byte `json:",omitempty"`
+	Headers  map[string]string `json:",omitempty"`
+	Metadata map[string]string `json:",omitempty"`
+	Version  string            `json:",omitempty"`
+}
+type Root struct {
+	Version                        int
+	Source, Run, Kind, Selection   string
+	Started                        time.Time
+	BlockSize                      int
+	Count, Bytes, Uploaded, Reused int64
+	First                          string
+}
+type Item struct {
+	Entry *Entry `json:",omitempty"`
+	Block *Block `json:",omitempty"`
+}
+type page struct {
+	Items []Item
+	Next  string
+}
+type Writer struct {
+	r       *Repo
+	ctx     context.Context
+	root    Root
+	buf     []byte
+	pending []Item
+	size    int
+	pageID  string
+}
+
+func (r *Repo) Begin(ctx context.Context, source, kind, selection, run string) *Writer {
+	n := int(config.Bytes(r.Config.Repository.Block))
+	return &Writer{r: r, ctx: ctx, root: Root{Version: 1, Source: source, Kind: kind, Selection: selection, Run: run, Started: time.Now().UTC(), BlockSize: n}, buf: make([]byte, n), pageID: Nonce()}
+}
+func (w *Writer) flush(next string) error {
+	data, e := json.Marshal(page{w.pending, next})
+	if e != nil {
+		return e
+	}
+	if len(data) > maxMeta {
+		return errors.New("manifest page too large")
+	}
+	if w.root.First == "" {
+		w.root.First = w.pageID
+	}
+	key := w.r.scope(w.root.Source) + "manifests/" + w.pageID
+	if e = w.r.put(w.ctx, key, data); e != nil {
+		return e
+	}
+	w.pageID = next
+	w.pending = nil
+	w.size = 0
+	return nil
+}
+func (w *Writer) add(i Item) error {
+	raw, e := json.Marshal(i)
+	if e != nil {
+		return e
+	}
+	if len(raw) > maxMeta/2 {
+		return errors.New("entry metadata exceeds limit")
+	}
+	if w.size > 0 && w.size+len(raw) > 512<<10 {
+		if e = w.flush(Nonce()); e != nil {
+			return e
+		}
+	}
+	w.size += len(raw) + 1
+	w.pending = append(w.pending, i)
+	return nil
+}
+func (w *Writer) Add(entry Entry, reader io.Reader) error {
+	if e := w.ctx.Err(); e != nil {
+		return e
+	}
+	if entry.Size < 0 || w.pageID == "" || len(w.buf) == 0 {
+		return errors.New("invalid entry or closed writer")
+	}
+	if e := w.add(Item{Entry: &entry}); e != nil {
+		return e
+	}
+	w.root.Count++
+	w.root.Bytes += entry.Size
+	for n := entry.Size; n > 0; {
+		if e := w.ctx.Err(); e != nil {
+			return e
+		}
+		b := w.buf[:min(int64(len(w.buf)), n)]
+		if _, e := io.ReadFull(reader, b); e != nil {
+			return fmt.Errorf("source truncated: %w", e)
+		}
+		ref, stored, e := w.r.putBlock(w.ctx, w.root.Source, b)
+		if e != nil {
+			return e
+		}
+		if stored == 0 {
+			w.root.Reused += int64(len(b))
+		}
+		w.root.Uploaded += int64(stored)
+		if e = w.add(Item{Block: &ref}); e != nil {
+			return e
+		}
+		n -= int64(len(b))
+	}
+	return nil
+}
+
+type Snapshot struct {
+	ID string
+	Root
+	Completed time.Time
+	Reason    string `json:",omitempty"`
+	Tag       string `json:",omitempty"`
+}
+
+func (w *Writer) Finish() (Snapshot, error) {
+	if w.pageID == "" {
+		return Snapshot{}, errors.New("writer closed")
+	}
+	if e := w.flush(""); e != nil {
+		return Snapshot{}, e
+	}
+	w.buf = nil
+	b, e := json.Marshal(w.root)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	s := Snapshot{ID: hash(b), Root: w.root, Completed: time.Now().UTC()}
+	if e = w.r.put(w.ctx, w.r.scope(s.Source)+"manifests/"+s.ID, b); e != nil {
+		return Snapshot{}, e
+	}
+	return s, nil
+}
+func (r *Repo) ValidateRoot(ctx context.Context, s Snapshot) error {
+	if !validHash(s.ID) || !cleanKey(s.Source) || !cleanKey(s.Run) {
+		return ErrCorrupt
+	}
+	b, e := r.get(ctx, r.scope(s.Source)+"manifests/"+s.ID, maxMeta)
+	if e != nil {
+		return e
+	}
+	expected, e := json.Marshal(s.Root)
+	if e != nil || s.Version != 1 || hash(b) != s.ID || !bytes.Equal(b, expected) || s.First == "" || s.BlockSize <= 0 || s.BlockSize > maxBlock {
+		return ErrCorrupt
+	}
+	return nil
+}
+
+type Iterator struct {
+	ctx   context.Context
+	r     *Repo
+	snap  Snapshot
+	items []Item
+	next  string
+	seen  int64
+}
+
+func (r *Repo) Iterator(ctx context.Context, s Snapshot) (*Iterator, error) {
+	if e := r.ValidateRoot(ctx, s); e != nil {
+		return nil, e
+	}
+	return &Iterator{ctx: ctx, r: r, snap: s, next: s.First}, nil
+}
+func (it *Iterator) Next() (Item, error) {
+	if e := it.ctx.Err(); e != nil {
+		return Item{}, e
+	}
+	if len(it.items) == 0 {
+		if it.next == "" {
+			return Item{}, io.EOF
+		}
+		if !cleanKey(it.next) || len(it.next) != 32 {
+			return Item{}, ErrCorrupt
+		}
+		b, e := it.r.get(it.ctx, it.r.scope(it.snap.Source)+"manifests/"+it.next, maxMeta)
+		if e != nil {
+			return Item{}, e
+		}
+		var p page
+		if json.Unmarshal(b, &p) != nil {
+			return Item{}, ErrCorrupt
+		}
+		it.next = p.Next
+		it.items = p.Items
+		if len(it.items) == 0 {
+			if it.next == "" && it.snap.Count == 0 {
+				return Item{}, io.EOF
+			}
+			return Item{}, ErrCorrupt
+		}
+	}
+	v := it.items[0]
+	it.items = it.items[1:]
+	it.seen++
+	if it.seen > 2*it.snap.Count+it.snap.Bytes/int64(it.snap.BlockSize)+1 || (v.Entry == nil) == (v.Block == nil) {
+		return Item{}, ErrCorrupt
+	}
+	if v.Block != nil && (!validHash(v.Block.ID) || v.Block.Length <= 0 || v.Block.Length > it.snap.BlockSize) {
+		return Item{}, ErrCorrupt
+	}
+	return v, nil
+}
+
+type reader struct {
+	it   *Iterator
+	left int64
+	buf  *bytes.Reader
+}
+
+func (r *reader) Read(p []byte) (int, error) {
+	if r.left == 0 {
+		return 0, io.EOF
+	}
+	if r.buf == nil || r.buf.Len() == 0 {
+		i, e := r.it.Next()
+		if e != nil || i.Block == nil || int64(i.Block.Length) > r.left {
+			return 0, ErrCorrupt
+		}
+		b, e := r.it.r.ReadBlock(r.it.ctx, r.it.snap.Source, *i.Block)
+		if e != nil {
+			return 0, e
+		}
+		r.buf = bytes.NewReader(b)
+	}
+	n, e := r.buf.Read(p)
+	r.left -= int64(n)
+	return n, e
+}
+
+// Each permits metadata-only passes. Unread blocks are skipped without fetching payloads.
+func (r *Repo) Each(ctx context.Context, s Snapshot, visit func(Entry, io.Reader) error) error {
+	it, e := r.Iterator(ctx, s)
+	if e != nil {
+		return e
+	}
+	var count, size int64
+	for {
+		i, e := it.Next()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return e
+		}
+		v := i.Entry
+		if v == nil || v.Size < 0 {
+			return ErrCorrupt
+		}
+		count++
+		size += v.Size
+		rd := &reader{it: it, left: v.Size}
+		if e = visit(*v, rd); e != nil {
+			return e
+		}
+		if rd.buf != nil {
+			rd.left -= int64(rd.buf.Len())
+		}
+		for rd.left > 0 {
+			i, e := it.Next()
+			if e != nil || i.Block == nil {
+				return ErrCorrupt
+			}
+			rd.left -= int64(i.Block.Length)
+		}
+		if rd.left != 0 {
+			return ErrCorrupt
+		}
+	}
+	if count != s.Count || size != s.Bytes {
+		return ErrCorrupt
+	}
+	return nil
+}
+func Split(ref string) (string, string, error) {
+	a, b, ok := strings.Cut(ref, "@")
+	if !ok || !cleanKey(a) || b == "" {
+		return "", "", errors.New("expected source@latest or source@hash")
+	}
+	return a, b, nil
+}
