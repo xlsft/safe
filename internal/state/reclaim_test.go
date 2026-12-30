@@ -73,3 +73,9 @@ func TestStateWriteBoundaries(t *testing.T) {
 	}
 	check()
 }
+
+func TestMissingFilesystem(t *testing.T) {
+	if checkSpace(t.TempDir()+"/missing", config.Limits{}, 0) == nil {
+		t.Fatal("unavailable filesystem reported space")
+	}
+}

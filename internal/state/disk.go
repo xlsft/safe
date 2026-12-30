@@ -31,16 +31,8 @@ func Write(c *config.Config, path string, data []byte, create bool) error {
 	if e = unix.Flock(int(f.Fd()), unix.LOCK_EX); e != nil {
 		return e
 	}
-	if e = CheckDisk(c); e != nil {
+	if e = checkDisk(c, int64(len(data))); e != nil {
 		return e
-	}
-	var fs unix.Statfs_t
-	if e = unix.Statfs(c.Runtime.State, &fs); e != nil {
-		return e
-	}
-	need := (int64(len(data))/int64(fs.Bsize) + 1) * int64(fs.Bsize)
-	if need > config.Bytes(c.Limits.Disk.Max) || int64(fs.Bavail)*int64(fs.Bsize)-need < config.Bytes(c.Limits.Disk.Reserve) {
-		return errors.New("insufficient scratch capacity")
 	}
 	return secret.Atomic(path, data, create)
 }
@@ -80,17 +72,40 @@ func Lock(dir, name string, exclusive bool) (func(), error) {
 	}
 	return func() { f.Close() }, nil
 }
-func CheckDisk(c *config.Config) error {
-	for _, d := range []string{c.Runtime.State, c.Runtime.Cache} {
+func CheckDisk(c *config.Config) error { return checkDisk(c, -1) }
+
+// A negative size probes free space without reserving a journal write.
+func checkDisk(c *config.Config, size int64) error {
+	for _, d := range []string{c.Runtime.Cache, c.Runtime.State} {
 		if e := os.MkdirAll(d, 0700); e != nil {
 			return e
 		}
-		var fs unix.Statfs_t
-		if e := unix.Statfs(d, &fs); e != nil {
+		n := int64(-1)
+		if d == c.Runtime.State {
+			n = size
+		}
+		if e := checkSpace(d, c.Limits, n); e != nil {
 			return e
 		}
-		if int64(fs.Bavail)*int64(fs.Bsize) < config.Bytes(c.Limits.Disk.Reserve) || fs.Files > 0 && fs.Ffree < 16 {
-			return errors.New("insufficient free space or inodes")
+	}
+	return nil
+}
+
+func checkSpace(dir string, limits config.Limits, size int64) error {
+	var fs unix.Statfs_t
+	if e := unix.Statfs(dir, &fs); e != nil {
+		return e
+	}
+	block := int64(fs.Bsize)
+	reserve := config.Bytes(limits.Disk.Reserve)
+	available := int64(fs.Bavail) * block
+	if available < reserve || fs.Files > 0 && fs.Ffree < 16 {
+		return errors.New("insufficient free space or inodes")
+	}
+	if size >= 0 {
+		need := (size/block + 1) * block
+		if need > config.Bytes(limits.Disk.Max) || available-need < reserve {
+			return errors.New("insufficient scratch capacity")
 		}
 	}
 	return nil
