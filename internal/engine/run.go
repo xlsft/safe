@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/xlsft/safe/internal/sources/bucket"
+	"github.com/xlsft/safe/internal/transport"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,10 +16,11 @@ import (
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
-	"github.com/xlsft/safe/internal/bucket"
+	"github.com/xlsft/safe/internal/transport/s3client"
+
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
-	"github.com/xlsft/safe/internal/server"
+	"github.com/xlsft/safe/internal/sources/server"
 	"golang.org/x/sys/unix"
 )
 
@@ -89,7 +92,7 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	case <-a.life.Done():
 		return snap, a.life.Err()
 	}
-	ctx = bucket.WithRetries(ctx, *s.Limits.Retries)
+	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -156,18 +159,18 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 			last = time.Now()
 		}
 		if s.Server != nil && !s.Server.Local {
-			rd = bucket.Throttled{Ctx: ctx, R: rd, Wait: a.wait(limit)}
+			rd = transport.Throttled{Ctx: ctx, R: rd, Wait: a.wait(limit)}
 		}
 		return w.Add(v, rd)
 	}
 	if s.S3 != nil {
 		w.SetPrefix(s.S3.Prefix)
-		src, e := bucket.New(ctx, *s.S3, a.resolver(c))
+		src, e := s3client.New(ctx, *s.S3, a.resolver(c))
 		if e != nil {
 			return snap, e
 		}
 		src.Wait = a.wait(limit)
-		if e = src.Capture(ctx, add); e != nil {
+		if e = bucket.Capture(ctx, src, add); e != nil {
 			return snap, e
 		}
 	} else if e = a.capture(ctx, c, name, s, add); e != nil {

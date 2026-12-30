@@ -20,8 +20,8 @@ import (
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/internal/engine"
 	"github.com/xlsft/safe/internal/secret"
-	"github.com/xlsft/safe/internal/server"
 	"github.com/xlsft/safe/internal/share"
+	"github.com/xlsft/safe/internal/sources/server"
 )
 
 var version = "dev"

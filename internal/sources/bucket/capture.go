@@ -1,0 +1,58 @@
+// Package bucket captures objects with pinned versions or conditional reads.
+package bucket
+
+import (
+	"context"
+	"errors"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/transport"
+	"github.com/xlsft/safe/internal/transport/s3client"
+	"io"
+	"time"
+)
+
+func Capture(ctx context.Context, c *s3client.Client, add func(repo.Entry, io.Reader) error) error {
+	return c.Walk(ctx, "", func(tail string, _ time.Time) error {
+		k := *c.Key(tail)
+		if !c.Config.Select(k) {
+			return nil
+		}
+		v, e := c.API.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &c.Config.Bucket, Key: &k})
+		if e != nil {
+			return e
+		}
+		req := &s3.GetObjectInput{Bucket: &c.Config.Bucket, Key: &k}
+		if v.VersionId != nil && *v.VersionId != "null" {
+			req.VersionId = v.VersionId
+		} else if v.ETag != nil {
+			req.IfMatch = v.ETag
+		} else {
+			return errors.New("source has no version or ETag")
+		}
+		o, e := c.API.GetObject(ctx, req)
+		if e != nil {
+			return e
+		}
+		defer o.Body.Close()
+		if o.ContentLength == nil || *o.ContentLength != aws.ToInt64(v.ContentLength) {
+			return errors.New("source changed during capture")
+		}
+		headers := map[string]string{}
+		for key, p := range map[string]*string{"type": o.ContentType, "disposition": o.ContentDisposition, "encoding": o.ContentEncoding, "language": o.ContentLanguage, "cache": o.CacheControl} {
+			if p != nil {
+				headers[key] = *p
+			}
+		}
+		e = add(repo.Entry{Kind: "object", Path: []byte(k), Size: *o.ContentLength, Version: aws.ToString(o.VersionId), Headers: headers, Metadata: o.Metadata, Modified: aws.ToTime(o.LastModified).UnixNano()}, transport.Throttled{Ctx: ctx, R: o.Body, Wait: c.Wait})
+		if e != nil {
+			return e
+		}
+		var b [1]byte
+		if n, e := o.Body.Read(b[:]); n != 0 || e != io.EOF {
+			return errors.New("incomplete source object")
+		}
+		return nil
+	})
+}

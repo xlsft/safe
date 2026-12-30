@@ -17,10 +17,11 @@ import (
 	"filippo.io/age"
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
-	"github.com/xlsft/safe/internal/bucket"
+	s3target "github.com/xlsft/safe/internal/targets/s3"
+
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
-	"github.com/xlsft/safe/internal/server"
+	"github.com/xlsft/safe/internal/sources/server"
 	"golang.org/x/sys/unix"
 	"golang.org/x/time/rate"
 )
@@ -97,7 +98,7 @@ func (a *App) wait(l *rate.Limiter) func(context.Context, int) error {
 		return ctx.Err()
 	}
 }
-func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*bucket.Client, *age.X25519Identity, error) {
+func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*s3target.Store, *age.X25519Identity, error) {
 	st, ok := c.Stores[name]
 	if !ok {
 		return nil, nil, fmt.Errorf("unknown store %q", name)
@@ -111,7 +112,7 @@ func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rat
 	if e != nil {
 		return nil, nil, e
 	}
-	client, e := bucket.New(ctx, st.S3, res)
+	client, e := s3target.New(ctx, st.S3, res)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -205,7 +206,7 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	client, e := bucket.New(ctx, c.Stores[v.To].S3, a.resolver(c))
+	client, e := s3target.New(ctx, c.Stores[v.To].S3, a.resolver(c))
 	if e != nil {
 		return "", e
 	}
@@ -315,7 +316,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 			return errors.New("destination overlaps archive")
 		}
 	}
-	b, e := bucket.New(ctx, dst, a.resolver(c))
+	b, e := s3target.New(ctx, dst, a.resolver(c))
 	if e != nil {
 		return e
 	}
