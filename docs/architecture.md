@@ -14,6 +14,8 @@ The primary distribution is a versioned multi-architecture image at `ghcr.io/xls
 
 The image bundles Safe, OpenSSH, rsync, a pinned restic CLI and CA certificates. Ship a read-only root filesystem, a private writable state volume, read-only configuration and separate secret mounts. Validate tool capabilities at startup. Pin deployed images by digest. Do not expose a network listener, mount the Docker socket or grant privileged mode by default.
 
+An optional [download gateway](sharing.md) uses a separate process from the same image. Only the gateway receives public traffic.
+
 The host running Docker can itself be an SSH source. This is the simplest approach for host-side hooks. For direct access, bind the intended tree under `/host`, set `root: /host`, validate [recursive read-only mounts](https://docs.docker.com/engine/storage/bind-mounts/) and fail closed on missing mounts or unreadable files. A process inside a container cannot assume its root is the host. Exclude the state volume's backing path, mounted secrets, active sockets and caches from self-backup. If their locations cannot be established, refuse capture until the operator supplies safe paths. A read-only mount can still disclose all readable host credentials.
 
 ### Proposed public API

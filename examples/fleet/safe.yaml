@@ -11,3 +11,9 @@ stores:
       deduplication: store
       compression: auto
       password: {file: /run/secrets/archive}
+
+# Optional. Only these sources may be exported by the local operator.
+share:
+  url: https://download.example.org
+  ttl: 1h
+  sources: [gitlab]

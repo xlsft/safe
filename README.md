@@ -34,4 +34,4 @@ For a server running Safe directly, replace the SSH line with `server: {local: t
 
 The example runs at 02:00 UTC for the server and every six hours for uploads. Deleting a source object leaves earlier snapshots intact. A file walk of a running database needs extra care. See [consistency limits](docs/configuration.md#consistency-and-recovery).
 
-Start with [one file](safe.yaml) or [a fleet with separate source files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md) and the [Docker and embedded Go architecture proposal](docs/architecture.md).
+Start with [one file](safe.yaml) or [a fleet with separate source files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md), the [Docker and embedded Go architecture proposal](docs/architecture.md) and [temporary downloads](docs/sharing.md).

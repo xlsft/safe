@@ -6,12 +6,13 @@ The [editor schema](../safe.schema.json) checks the structure of each file, incl
 
 ## Files
 
-Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The root accepts four keys.
+Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The root accepts five keys.
 
 | Key | Value | Default |
 | --- | --- | --- |
 | `version` | Integer `1`, root only | `1` |
 | `include` | Nonempty list of relative files or Go `filepath.Glob` patterns | No includes |
+| `share` | Optional [download policy](sharing.md), root only | Disabled |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 

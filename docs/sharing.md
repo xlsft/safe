@@ -1,0 +1,51 @@
+# Temporary downloads
+
+**ADR 002 · Proposed · 2026-12-30.** Let an operator share one prepared export with a recipient who has only a browser. There are no user accounts in this mode. Anyone with both secrets can claim the export. This does not establish a person's identity or provide independent authentication factors.
+
+## One operator command
+
+```sh
+safe share gitlab@latest --ttl 1h
+```
+
+[The fleet example](../examples/fleet/safe.yaml) places this optional policy in the root file.
+
+```yaml
+share:
+  url: https://download.example.org
+  ttl: 1h
+  sources: [gitlab]
+```
+
+| Input | What the command uses |
+| --- | --- |
+| `share.url` | Required dedicated public HTTPS origin. Reject credentials, paths, query strings and fragments. Never infer the origin from request headers. |
+| `share.ttl` | Required default and maximum lifetime. Positive whole minutes or hours, at most 24 hours. A shorter CLI duration is allowed. Refuse a longer one. |
+| `share.sources` | Required nonempty allowlist of distinct existing source names. Omission of the whole block disables sharing. |
+| `sources.gitlab.to` | Resolves `archive` in `stores`. Source name scopes the history. |
+| `stores.archive.s3` | Resolves the profile, bucket and optional prefix on the private worker. |
+| `stores.archive.repository` | Uses deduplication scope to find the repository and the password file to unlock it. The repository handles decoding existing data. |
+| `@latest` | Resolves once to the newest committed snapshot of this source by completion time. Display its exact ID, capture time, age and size before confirmation. Accept an explicit snapshot ID in the same history. |
+
+The local CLI talks to the worker over a permissions-restricted Unix socket. The worker's loaded configuration is authoritative. No public issue, list or revoke routes. Recheck policy inside the engine for embedded callers too. Fail closed on an unknown source, stale repository identity, incomplete snapshot or inaccessible data. Never fall back to a different backup.
+
+Sharing does not contact the original server or bucket, run hooks, evaluate schedules or trigger a backup. Current file filters do not redact historical data. An older backup may contain files that are excluded today.
+
+## Issue and revoke
+
+1. Use `safe share gitlab@latest --path /srv/gitlab/logs --ttl 15m` for a subtree. A request for the entire snapshot requires an interactive warning and confirmation or explicit `--all` in automation. Assume full trees include secrets. Inspect the selected paths before sharing. Never follow symlinks or hard links outside a selected subtree. Reject traversal and unsafe archive entries. Omit special files from browser exports and report omissions.
+2. Pin the selected snapshot against concurrent pruning. Prepare a portable archive in private, encrypted scratch storage. For S3, include the key catalog and payloads. A full fidelity server restore uses the private restore path. Check capacity, write to a random file, verify the result and publish atomically. Release the pin after preparation. Failed preparation issues no link.
+3. Generate a 256-bit link token and an independent 128-bit copyable secret with Go's `crypto/rand`. Store only their verifiers. Start the TTL when the export is ready. Show the grant ID, expiry, link and secret once in the issuing terminal. Send the secret through a different channel. Keep secrets out of arguments, shell history, logs and audit records.
+4. `safe shares` lists grant IDs, scope, state and expiry locally. `safe revoke ID` invalidates the claim and session, aborts active streams and removes the temporary export. A lost secret requires a fresh grant. Revocation cannot erase bytes already delivered.
+
+## Browser and service boundaries
+
+Run `safe gateway` in a separate container behind TLS on a dedicated origin. It serves one bundled page with no analytics or third-party assets. It has no repository, host, SSH, S3 or administrative access. A narrow private socket allows redemption and range reads only. The private worker enforces scope, expiry, rate limits, session state and revocation on every read. The public process is still trusted with active downloads and submitted secrets.
+
+- A link has the form `https://download.example.org/#TOKEN`. A [fragment](https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Fragment) stays out of the initial HTTP request. Read it into memory, remove it from browser history, then submit it with the separate secret only on explicit form submission. GET and link previews never consume the grant.
+- Check the exact origin and restrict requests to the same origin. Rate-limit by grant and client, return uniform failures and use constant-time verifier comparisons. Atomically exchange a valid pair for one random server-side session. No second redemption. Session verifiers expire no later than the original grant.
+- Send a [host-only cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie) with the `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Strict` and `Path=/`. Use a strict CSP, frame denial, `no-store`, `no-referrer` and attachment disposition. Disable proxy caching, response buffering and sensitive request logging. Never redirect to a raw S3 URL.
+- One session may retry and resume a download with HTTP Range until expiry. Only one stream per grant at a time. Enforce a hard deadline even during an active stream. Budget enough TTL for a large archive. This limits redemption to one session. It cannot prevent a recipient from copying the resulting file.
+- Keep grant state in the worker. For v1, invalidate outstanding grants on worker restart and remove abandoned exports before accepting new requests. Record issue, redemption, failure, expiry and revocation by opaque ID. Removing a source from policy revokes its grants.
+
+Test simultaneous claims, link scanners, invalid codes, range requests after expiry, cancellation during transfer, worker restart, archive traversal, wrong source IDs and changes to `latest` after issue. Production use depends on these tests. If named-recipient identity is needed later, require verified authentication before redemption and bind the grant to that identity.
