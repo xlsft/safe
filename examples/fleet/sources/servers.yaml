@@ -23,6 +23,10 @@ sources:
       host: root@gitlab.example.org
       root: /
       exclude: [/var/cache, /var/tmp]
+      # Example operator-managed programs on the SSH host.
+      hooks:
+        before: [/usr/local/sbin/prepare-backup, gitlab]
+        after: [/usr/local/sbin/finish-backup, gitlab]
     to: archive
     schedule: {cron: "0 2 * * *"}
     keep: {daily: 14, weekly: 8, monthly: 12}

@@ -34,6 +34,7 @@ Choose exactly one access method. Use `server: {local: true}` to read files on t
 | `user` | Optional SSH login for a bare host. Omit when using `user@host`. If neither specifies a user, SSH selects one. |
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
+| `hooks` | Optional commands around capture. Omit to run neither. See [capture hooks](#capture-hooks). |
 | `exclude` | Optional list of distinct absolute paths relative to the selected root, default none. Each excludes the named entry and descendants. No globs. |
 
 Local reads use the process identity and mount namespace. In a container, mount the intended host tree read-only and use an explicit root such as `server: {local: true, root: /host}`. An exclusion of `/var/tmp` then skips `/host/var/tmp`. Check the mount before scanning. The container's own root is a different tree.
@@ -43,6 +44,28 @@ For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `b
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 
 Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Preserve ownership by numeric ID, modes, timestamps, hard links, symbolic links, ACLs and extended attributes. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
+
+### Capture hooks
+
+Only `sources.<name>.server.hooks` accepts `before` and `after`. Supply one or both. Each is one nonempty list of strings, starting with an absolute executable path followed by literal arguments. Use an operator-managed script for multiple steps. Safe provides no shell expansion or implicit privilege escalation. Treat configurations and includes as executable, trusted input.
+
+```yaml
+server:
+  host: backup@db.example.org
+  root: /mnt/db-snapshot
+  hooks:
+    before: [/usr/local/sbin/prepare-backup, database]
+    after: [/usr/local/sbin/finish-backup, database]
+```
+
+The operator installs these example programs. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
+
+1. Preflight credentials, capacity, executable access and the destination. Record the pending cleanup durably before attempting `before`.
+2. Run `before`, validate the resulting root and capture files to private staging. A nonzero exit, timeout or lost SSH session fails capture.
+3. Attempt configured `after` even after a partial `before`, failed copy or cancellation. Run it with an independent deadline before sending staged data to S3. If it fails, block new runs for the source, alert and require successful cleanup. Never publish that attempt.
+4. A killed process cannot guarantee immediate cleanup. Retry outstanding cleanup on restart. Commands must tolerate repeated execution and preserve services already stopped before the run. For downtime-sensitive services arrange a separate on-host recovery timer before stopping them.
+
+The example assumes a prepared mount. Its preparation script must verify the expected mount and fail if absent. For a live database, prefer a short filesystem snapshot operation over keeping writers stopped for an entire transfer.
 
 ### S3 objects
 
@@ -89,7 +112,7 @@ Keep the union. With `{last: 8, daily: 30}`, a snapshot can satisfy both rules. 
 
 ## Consistency and recovery
 
-A server snapshot is a file tree. It contains no partition table or boot sector. A live walk can span changes. For a database, point `root` at a stable mounted filesystem snapshot or arrange application quiescence externally. Safe does not implicitly stop services.
+A server snapshot is a file tree. It contains no partition table or boot sector. A live walk can span changes. For a database, point `root` at a stable mounted filesystem snapshot or arrange application quiescence externally. Use [explicit hooks](#capture-hooks) for preparation and cleanup. Safe never stops services on its own.
 
 An S3 snapshot is a recoverable collection of objects observed during one scan. Concurrent writes prevent a guarantee of a single instant across all keys. Pin object versions where available or use conditional reads. Fail on detected changes that cannot be resolved safely.
 
