@@ -1,0 +1,190 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/schedule"
+	"github.com/xlsft/safe/internal/state"
+)
+
+func TestServeMissedJobsAndReload(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	c.Metrics = &struct{ Listen string }{"127.0.0.1:0"}
+	c.Sources["files"].S3.Credentials = config.Secret{File: f.dir + "/missing"}
+	past := time.Now().UTC().Add(-5 * time.Hour)
+	_, e := schedule.Load(c, "run-web", c.Sources["web"].Schedule, past)
+	must(t, e)
+	// Recover a durable cleanup journal before running the first occurrence.
+	must(t, os.WriteFile(c.Runtime.State+"/cleanup-web.json", []byte("bad"), 0600))
+	events := make(chan event.Event, 16)
+	f.opts.OnEvent = func(v event.Event) {
+		if v.Kind == "cleanup_failed" {
+			if err := os.Remove(c.Runtime.State + "/cleanup-web.json"); err != nil {
+				t.Error(err)
+			}
+		}
+		events <- v
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- f.Serve(ctx) }()
+	defer func() { cancel(); must(t, <-done) }()
+	want := map[string]bool{"cleanup_failed": true, "expired": true, "recovered": true, "failed": true, "completed": true}
+	for len(want) > 0 {
+		select {
+		case v := <-events:
+			if v.Kind == "completed" && v.Source != "web" || v.Kind == "failed" && v.Source != "files" {
+				t.Fatal(v)
+			}
+			delete(want, v.Kind)
+		case <-ctx.Done():
+			t.Fatalf("missing events %v", want)
+		}
+	}
+	for !strings.Contains(metricsText(f.App), "safe_verify_last_success_timestamp_seconds") {
+		select {
+		case <-ctx.Done():
+			t.Fatal("verification not scheduled")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	next := *c
+	next.Sources = map[string]config.Source{"web": c.Sources["web"]}
+	src := next.Sources["web"]
+	src.Schedule.Every = "2h"
+	next.Sources["web"] = src
+	must(t, f.Reload(ctx, &next))
+	select {
+	case v := <-events:
+		if v.Kind != "completed" || v.Source != "web" {
+			t.Fatal(v)
+		}
+	case <-ctx.Done():
+		t.Fatal("revised schedule did not run")
+	}
+}
+
+func TestServeStartupFailures(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	blocked := *c
+	blocked.Runtime.Timezone = "invalid zone"
+	reject(t, f.Reload(ctx, &blocked))
+	blocked = *c
+	st := c.Stores["archive"]
+	st.S3.Prefix = "changed/"
+	blocked.Stores = map[string]config.Store{"archive": st}
+	reject(t, f.Reload(ctx, &blocked))
+	f.deny("GET", "store.json")
+	next := *c
+	reject(t, f.Reload(ctx, &next))
+	if f.Config() != c {
+		t.Fatal("failed reload activated")
+	}
+	reject(t, f.Serve(ctx))
+	f.fault.Store(nil)
+	c.Recovery = nil
+	release, e := state.Lock(c.Runtime.State, "scheduler", true)
+	must(t, e)
+	reject(t, f.Serve(ctx))
+	release()
+	c.Metrics = &struct{ Listen string }{"127.0.0.1:99999"}
+	reject(t, f.Serve(ctx))
+	c.Metrics = nil
+	must(t, os.MkdirAll(c.Runtime.State+"/ticks", 0700))
+	must(t, os.WriteFile(c.Runtime.State+"/ticks/run-web.json", []byte("bad"), 0600))
+	reject(t, f.Serve(ctx))
+	c.Runtime.Cache = f.dir + "/key"
+	reject(t, f.Serve(ctx))
+	c.Runtime.State = f.dir + "/["
+	reject(t, f.Serve(ctx))
+}
+
+func TestInterruptedHooks(t *testing.T) {
+	f := newArchive(t)
+	c, ctx := f.Config(), t.Context()
+	s := c.Sources["web"]
+	s.Server.Hooks.After = []string{"/usr/bin/false"}
+	s.Server.Hooks.Before = []string{"/usr/bin/false"}
+	sink := func(repository.Entry, io.Reader) error { return nil }
+	capture := func() error { return f.capture(ctx, c, "web", s, sink) }
+	if e := capture(); e == nil || !strings.Contains(e.Error(), "before:") || !strings.Contains(e.Error(), "cleanup:") {
+		t.Fatal(e)
+	}
+	reject(t, capture())
+	reject(t, f.Cleanup(ctx, "web"))
+	s.Server.Hooks.After = []string{"/usr/bin/true"}
+	reject(t, f.Cleanup(ctx, "web"))
+	path := c.Runtime.State + "/cleanup-web.json"
+	data, e := json.Marshal(s.Server)
+	must(t, e)
+	must(t, os.WriteFile(path, data, 0600))
+	must(t, os.Chmod(path, 0644))
+	reject(t, f.Cleanup(ctx, "web"))
+	must(t, os.Chmod(path, 0600))
+	must(t, f.Cleanup(ctx, "web"))
+	must(t, f.Cleanup(ctx, "web"))
+	c.Limits.Disk.Max = "1B"
+	reject(t, capture())
+	s.Server.Root = c.Runtime.State
+	reject(t, capture())
+	s.Server.Root = f.dir + "/absent"
+	_, e = f.Plan(ctx, "web")
+	reject(t, e)
+}
+
+func TestAdmissionAndLocks(t *testing.T) {
+	f := newArchive(t)
+	c, ctx := f.Config(), t.Context()
+	_, e := f.Run(ctx, "missing")
+	reject(t, e)
+	_, e = f.Plan(ctx, "missing")
+	reject(t, e)
+	reject(t, f.Review(ctx, "missing", "id", true))
+	reject(t, f.Verify(ctx, "missing", false))
+	_, e = f.Prune(ctx, "missing", config.Secret{}, true)
+	reject(t, e)
+	release, e := state.Lock(c.Runtime.State, "store-archive", true)
+	must(t, e)
+	_, e = f.Run(ctx, "web")
+	reject(t, e)
+	reject(t, f.Review(ctx, "web", "id", true))
+	reject(t, f.Restore(ctx, "archive", "web@latest", t.TempDir()))
+	_, e = f.Export(ctx, "web@latest", "")
+	reject(t, e)
+	reject(t, f.Verify(ctx, "archive", false))
+	_, e = f.Prune(ctx, "archive", config.Secret{}, false)
+	reject(t, e)
+	release()
+	release, e = state.Lock(c.Runtime.State, "run-web", true)
+	must(t, e)
+	_, e = f.Run(ctx, "web")
+	reject(t, e)
+	reject(t, f.Cleanup(ctx, "web"))
+	release()
+	c.Runtime.Cache = f.dir + "/key"
+	_, e = f.Run(ctx, "web")
+	reject(t, e)
+	f.available <- struct{}{}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, parent := range []context.Context{cancelled, ctx} {
+		if parent == ctx {
+			f.Close()
+		}
+		if _, e = f.Run(parent, "web"); !errors.Is(e, context.Canceled) {
+			t.Fatal(e)
+		}
+	}
+}
