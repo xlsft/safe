@@ -1,0 +1,31 @@
+services:
+  safe:
+    image: ${SAFE_IMAGE:-ghcr.io/xlsft/safe:edge}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./local/config:/etc/safe:ro
+      - ./local/secrets:/run/secrets:ro
+      - ./local/ssh:/home/safe/.ssh:ro
+      - ./local/aws:/home/safe/.aws:ro
+      - state:/var/lib/safe
+      - cache:/var/cache/safe
+      - gateway:/var/lib/safe/gateway
+  gateway:
+    profiles: [share]
+    image: ${SAFE_IMAGE:-ghcr.io/xlsft/safe:edge}
+    command: [gateway, --listen, ":8080"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - gateway:/var/lib/safe/gateway:ro
+volumes:
+  state:
+  cache:
+  gateway:
+
