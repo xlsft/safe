@@ -276,6 +276,24 @@ func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.S
 	return nil, s, repo.ErrMissing
 }
 func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
+	cfg := a.Config()
+	if strings.Contains(ref, "@") {
+		name, _, e := repo.Split(ref)
+		if e != nil {
+			return e
+		}
+		if cfg.Sources[name].To != store {
+			return errors.New("selector does not belong to this store")
+		}
+	}
+	if _, ok := cfg.Stores[store]; !ok {
+		return errors.New("unknown store")
+	}
+	release, e := Lock(cfg.Runtime.State, "store-"+store, false)
+	if e != nil {
+		return e
+	}
+	defer release()
 	r, s, e := a.Lookup(ctx, store, ref)
 	if e != nil {
 		return e
