@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="416" viewBox="0 0 1280 416">
 <title>xlsft’s safe</title>
+<desc>Declarative lightweight snapshots for servers and more. Three stacked snapshots with a keyhole on a blue grid.</desc>
 <defs>
   <pattern id="grid" width="80" height="80" x="10" y="48" patternUnits="userSpaceOnUse">
     <path d="M0 20H80M0 40H80M0 60H80M20 0V80M40 0V80M60 0V80" stroke="white" opacity=".085"/>
