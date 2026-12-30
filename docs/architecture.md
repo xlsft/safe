@@ -25,7 +25,7 @@ cfg, err := config.Load("safe.yaml")
 if err != nil {
     return err
 }
-app, err := safe.Open(ctx, cfg, safe.Options{StateDir: "/var/lib/safe"})
+app, err := safe.Open(ctx, cfg, safe.Options{})
 if err != nil {
     return err
 }
@@ -33,7 +33,7 @@ defer app.Close()
 return app.Serve(ctx)
 ```
 
-`Open` validates options and injects dependencies. It never starts timers, runs hooks or creates a repository. A host application can call `app.Run(ctx, "web")` directly without starting `Serve`. CLI commands and Go methods return the same typed run IDs, snapshot IDs and errors. An embedded application still needs compatible executables and storage. It can provide credential resolvers and an event sink without setting process-global environment variables. Require an explicit opt-in (`--allow-hooks` or `Options.AllowHooks`) for trusted configurations. Reject configured hooks when disabled.
+`app.Reload(ctx, cfg)` replaces the plan using the same checks as SIGHUP. `Open` validates options and injects dependencies. It never starts timers, runs hooks or creates a repository. A host application can call `app.Run(ctx, "web")` directly without starting `Serve`. CLI commands and Go methods return the same typed run IDs, snapshot IDs and errors. An embedded application still needs compatible executables and storage. It can provide credential resolvers and an event sink without setting process-global environment variables. Require an explicit opt-in (`--allow-hooks` or `Options.AllowHooks`) for trusted configurations. Reject configured hooks when disabled.
 
 | Proposed CLI | Go entry point | Effect |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ Keep the Go boundary small. The runner requests one snapshot from one source. Th
 ## Scheduling and failure boundaries
 
 1. Compile the entire plan offline. Before a write, resolve the selected profiles, verify destination independence, check mounts and host keys, and confirm the expected repository identity. A missing repository requires explicit initialization. Never silently replace one after an access error.
-2. Persist the first interval anchor and last handled scheduled time in a small local journal, updated by atomic replacement and directory sync. Evaluate cron in UTC. A manual run leaves the interval anchor unchanged. Coalesce missed ticks into one. Queue in due-time order and start with one concurrent run. Distinct sources progress independently after a failure.
+2. Persist the first interval anchor and last handled scheduled time in a small local journal, updated by atomic replacement and directory sync. Evaluate cron in the [runtime timezone](operations.md#runtime), UTC by default. A manual run leaves the interval anchor unchanged. Coalesce missed ticks into one. Queue in due-time order and start with one concurrent run. Distinct sources progress independently after a failure.
 3. Use a stable ID for a scheduled occurrence derived from history, schedule revision and due time. Persist the ID before starting. Retry transient errors with bounded backoff and jitter. Reconcile an ambiguous write by looking up that ID before retrying. Refuse automatic retry if the repository cannot establish whether it committed.
 4. On shutdown, cancel outstanding reads and uploads and wait for child processes. Publish only successful input. Keep incomplete data out of recovery listings. After a crash following publication, reconcile from the store before advancing the journal. If the journal is lost, rebuild history from the store and start a new interval anchor explicitly.
 5. Record source, run ID, scheduled time, completion time, bytes read, bytes stored, snapshot ID and result in structured logs. Redact credentials and object names by default. Monitor the last successful snapshot per source outside the coordinator so a dead scheduler also raises an alert.

@@ -37,4 +37,4 @@ The server has 30 hash tags. `web@latest` points at the newest, and a reference 
 
 The example runs at 02:00 UTC for the server and every six hours for uploads. Deleting a source object leaves earlier snapshots intact. A file walk of a running database needs extra care. See [consistency limits](docs/configuration.md#consistency-and-recovery).
 
-Start with [one file](safe.yaml) or [a fleet with separate source files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md), the [Docker and embedded Go architecture proposal](docs/architecture.md) and [temporary downloads](docs/sharing.md).
+Start with [one file](safe.yaml) or [a fleet with separate source files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md), the [operations guide](docs/operations.md), the [Docker and embedded Go architecture proposal](docs/architecture.md) and [temporary downloads](docs/sharing.md).

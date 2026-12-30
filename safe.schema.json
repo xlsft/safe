@@ -16,6 +16,7 @@
       "uniqueItems": true,
       "items": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))\\S.*$"}
     },
+    "runtime": {"$ref": "#/definitions/runtime"},
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -51,6 +52,26 @@
     }
   },
   "definitions": {
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "timezone": {"type": "string", "pattern": "^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$"},
+        "state": {"$ref": "#/definitions/directory"},
+        "cache": {"$ref": "#/definitions/directory"},
+        "log": {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "level": {"enum": ["debug", "info", "warn", "error"]},
+            "format": {"enum": ["json", "text"]}
+          }
+        }
+      }
+    },
+    "directory": {
+      "allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]
+    },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
     "prefix": {"type": "string", "pattern": "^[^/].*/$"},

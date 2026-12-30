@@ -6,13 +6,14 @@ The [editor schema](../safe.schema.json) checks the structure of each file, incl
 
 ## Files
 
-Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The root accepts five keys.
+Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../examples/fleet/safe.yaml). The following root keys form a complete plan.
 
 | Key | Value | Default |
 | --- | --- | --- |
 | `version` | Integer `1`, root only | `1` |
 | `include` | Nonempty list of relative files or Go `filepath.Glob` patterns | No includes |
 | `share` | Optional [download policy](sharing.md), root only | Disabled |
+| `runtime` | Optional [process settings](operations.md#runtime), root only | UTC and local defaults |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 
@@ -110,7 +111,7 @@ Each `sources.<name>` entry has one destination and one schedule. To copy the sa
 | Field under `sources.<name>` | Meaning |
 | --- | --- |
 | `to` | Required reference to a named store |
-| `schedule.cron` | Five numeric cron fields in UTC, for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
+| `schedule.cron` | Five numeric cron fields in `runtime.timezone` (default UTC), for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
 | `schedule.every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
 | `tags` | Optional positive integer. Expose hash tags for the newest N successful snapshots of this source. Omit for all retained snapshots. |
 | `keep` | Optional archive retention rules. With neither field, retain all successful snapshots. |
@@ -136,7 +137,7 @@ With `tags: 2`, after successes A, B and C, the tagged snapshots are C and B, an
 
 ### Retention
 
-Each specified count must be a positive integer. An empty `keep` is invalid. Apply rules per source to completed snapshots, using completion time in UTC.
+Each specified count must be a positive integer. An empty `keep` is invalid. Apply rules per source to completed snapshots, using completion time in `runtime.timezone` (default UTC).
 
 | Rule | Select |
 | --- | --- |

@@ -1,6 +1,12 @@
 # yaml-language-server: $schema=../../safe.schema.json
 include: [sources/*.yaml]
 
+runtime:
+  timezone: UTC
+  state: /var/lib/safe
+  cache: /var/cache/safe
+  log: {level: info, format: json}
+
 stores:
   archive:
     s3:
