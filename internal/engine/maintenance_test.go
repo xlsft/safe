@@ -1,0 +1,119 @@
+package engine
+
+import (
+	"errors"
+	"os"
+	"slices"
+	"testing"
+
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/internal/repository"
+)
+
+func TestVerificationRequiredForPrune(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	var events []string
+	f.opts.OnEvent = func(v event.Event) { events = append(events, v.Kind) }
+	credentials := config.Secret{File: f.dir + "/maintenance"}
+	prune := func() error { _, e := f.Prune(ctx, "archive", credentials, true); return e }
+	verify := func() error { return f.Verify(ctx, "archive", true) }
+	reject(t, prune())
+	path := c.Runtime.State + "/verify-archive.json"
+	must(t, os.WriteFile(path, []byte(`{"ID":"different"}`), 0600))
+	reject(t, verify())
+	reject(t, prune())
+	must(t, os.Chmod(path, 0644))
+	reject(t, verify())
+	must(t, os.Remove(path))
+	_, e := f.Run(ctx, "web")
+	must(t, e)
+	budget := c.Limits.Disk.Max
+	c.Limits.Disk.Max = "1B"
+	reject(t, verify())
+	c.Limits.Disk.Max = budget
+	f.deny("HEAD", "/blocks/")
+	reject(t, f.Verify(ctx, "archive", false))
+	reject(t, prune())
+	f.deny("GET", "/blocks/")
+	reject(t, verify())
+	reject(t, prune())
+	f.fault.Store(nil)
+	must(t, verify())
+	if !slices.Contains(events, "verify_failed") || events[len(events)-1] != "verify_recovered" {
+		t.Fatal(events)
+	}
+	must(t, f.Verify(ctx, "archive", false))
+	reject(t, prune())
+	must(t, f.Verify(ctx, "archive", false))
+	c.Runtime.Timezone = "bad zone"
+	reject(t, prune())
+	c.Runtime.Timezone = "UTC"
+	f.deny("GET", "/holds/")
+	reject(t, prune())
+	f.fault.Store(nil)
+	must(t, prune())
+}
+
+func TestInterruptedCatalog(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	f.deny("GET", "/commits/")
+	_, e := f.Run(ctx, "web")
+	reject(t, e)
+	_, e = f.Snapshots(ctx, "archive", false)
+	reject(t, e)
+	_, _, e = f.Lookup(ctx, "archive", "id")
+	reject(t, e)
+	_, e = f.Prune(ctx, "archive", config.Secret{}, false)
+	reject(t, e)
+	reject(t, f.Verify(ctx, "archive", false))
+	f.refresh(ctx, f.Config())
+	f.deny("GET", "/holds/")
+	_, e = f.Run(ctx, "web")
+	reject(t, e)
+	reject(t, f.Review(ctx, "web", "id", true))
+	reject(t, f.Verify(ctx, "archive", true))
+	for _, fault := range []struct{ method, key string }{{"PUT", "/manifests/"}, {"PUT", "/commits/"}, {"GET", "/manifests/"}} {
+		f.deny(fault.method, fault.key)
+		_, e = f.Run(ctx, "web")
+		reject(t, e)
+	}
+	f.fault.Store(nil)
+	rows, e := f.Snapshots(ctx, "archive", false)
+	must(t, e)
+	if len(rows) > 0 {
+		t.Fatal("partial snapshot became visible")
+	}
+}
+
+func TestReplayAndHold(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	id := repository.Nonce()
+	first, e := f.run(ctx, "web", id)
+	must(t, e)
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("x"), 0600))
+	same, e := f.run(ctx, "web", id)
+	must(t, e)
+	if first.ID != same.ID {
+		t.Fatal("duplicate occurrence")
+	}
+	held, e := f.Run(ctx, "web")
+	if !errors.Is(e, ErrHeld) {
+		t.Fatal(e)
+	}
+	again, e := f.Run(ctx, "web")
+	if !errors.Is(e, ErrHeld) || again.ID != held.ID {
+		t.Fatal("ignored pending hold")
+	}
+	c.Sources["web"].Server.Include = []string{"/item"}
+	reject(t, f.Review(ctx, "web", held.ID, true))
+	_, snapshot, e := f.Lookup(ctx, "archive", "web@latest")
+	must(t, e)
+	if snapshot.ID != first.ID {
+		t.Fatal("hold advanced latest")
+	}
+	must(t, f.Review(ctx, "web", held.ID, false))
+}
