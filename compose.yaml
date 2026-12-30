@@ -28,4 +28,3 @@ volumes:
   state:
   cache:
   gateway:
-

@@ -13,4 +13,3 @@ USER 65532:65532
 WORKDIR /etc/safe
 ENTRYPOINT ["/usr/local/bin/safe"]
 CMD ["serve"]
-
