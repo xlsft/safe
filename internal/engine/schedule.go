@@ -22,7 +22,7 @@ import (
 
 func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	old := a.Config()
-	if old.Runtime.State != next.Runtime.State || old.Runtime.Cache != next.Runtime.Cache || old.Limits.Concurrency != next.Limits.Concurrency || old.Limits.Bandwidth != next.Limits.Bandwidth || !reflect.DeepEqual(old.Metrics, next.Metrics) || old.Keychain != next.Keychain || !reflect.DeepEqual(old.Recovery, next.Recovery) {
+	if !reflect.DeepEqual(old.Node, next.Node) || !reflect.DeepEqual(old.Receive, next.Receive) || old.Runtime.State != next.Runtime.State || old.Runtime.Cache != next.Runtime.Cache || old.Limits.Concurrency != next.Limits.Concurrency || old.Limits.Bandwidth != next.Limits.Bandwidth || !reflect.DeepEqual(old.Metrics, next.Metrics) || old.Keychain != next.Keychain || !reflect.DeepEqual(old.Recovery, next.Recovery) {
 		return errors.New("runtime paths, listener or trust settings require restart")
 	}
 	for name, v := range old.Stores {

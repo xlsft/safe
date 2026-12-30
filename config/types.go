@@ -69,6 +69,10 @@ type S3 struct {
 	Include, Exclude        []string
 }
 type Schedule struct{ Cron, Every string }
+type Guard struct {
+	MinSize     string `json:"min_size"`
+	MaxDeletion string `json:"max_deletion"`
+}
 type Source struct {
 	Server   *Server
 	S3       *S3
@@ -77,11 +81,8 @@ type Source struct {
 	Schedule Schedule
 	Tags     int
 	Keep     map[string]int
-	Guard    struct {
-		MinSize     string `json:"min_size"`
-		MaxDeletion string `json:"max_deletion"`
-	}
-	Limits Limits
+	Guard    Guard
+	Limits   Limits
 }
 type Server struct {
 	Host, User, Root string

@@ -37,6 +37,9 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 	if !ok {
 		return Plan{}, errors.New("unknown source")
 	}
+	if s.Parent != "" {
+		return Plan{Source: name, Store: "parent:" + s.Parent, Hooks: hooks(s)}, nil
+	}
 	r, e := a.repository(ctx, c, s.To, nil)
 	if e != nil {
 		return Plan{}, e
@@ -62,9 +65,15 @@ func selection(s config.Source) string {
 func (a *App) Run(ctx context.Context, name string) (repo.Snapshot, error) {
 	return a.run(ctx, name, repo.Nonce())
 }
-func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, err error) {
+func (a *App) run(ctx context.Context, name, run string) (repo.Snapshot, error) {
+	return a.execute(ctx, name, run, nil)
+}
+func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap repo.Snapshot, err error) {
 	c := a.Config()
 	s, ok := c.Sources[name]
+	if in != nil {
+		s, ok = in.policy.source(c), true
+	}
 	if !ok {
 		return snap, errors.New("unknown source")
 	}
@@ -96,6 +105,14 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
+	}
+	if s.Parent != "" {
+		release, e := local.Lock(c.Runtime.State, "run-"+name, true)
+		if e != nil {
+			return snap, e
+		}
+		defer release()
+		return a.forward(ctx, c, name, run, s)
 	}
 	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
 	if e != nil {
@@ -133,7 +150,13 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	if s.S3 != nil {
 		kind = "s3"
 	}
-	w := r.Begin(ctx, name, kind, selection(s), run)
+	var sel string
+	if in != nil {
+		kind, sel = in.Kind, in.Selection
+	} else {
+		sel = selection(s)
+	}
+	w := r.Begin(ctx, name, kind, sel, run)
 	last := time.Now()
 	add := func(v repo.Entry, rd io.Reader) error {
 		if time.Since(last) > time.Second {
@@ -147,7 +170,12 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 		}
 		return w.Add(v, rd)
 	}
-	if s.S3 != nil {
+	if in != nil {
+		w.SetPrefix(in.Prefix)
+		if e = in.capture(add); e != nil {
+			return snap, e
+		}
+	} else if s.S3 != nil {
 		w.SetPrefix(s.S3.Prefix)
 		src, e := s3client.New(ctx, *s.S3, a.resolver(c))
 		if e != nil {
@@ -257,7 +285,7 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 }
 func (a *App) Review(ctx context.Context, source, id string, approve bool) error {
 	c := a.Config()
-	s, ok := c.Sources[source]
+	s, ok := lookupSource(c, source)
 	if !ok {
 		return errors.New("unknown source")
 	}
@@ -276,7 +304,7 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 			return e
 		}
 		for _, hold := range holds {
-			if hold.ID == id && hold.Selection != selection(s) {
+			if hold.ID == id && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 				return errors.New("source configuration changed since hold")
 			}
 		}
