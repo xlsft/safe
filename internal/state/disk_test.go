@@ -1,9 +1,10 @@
-package engine
+package state
 
 import (
-	"github.com/xlsft/safe/config"
 	"os"
 	"testing"
+
+	"github.com/xlsft/safe/config"
 )
 
 func TestBudget(t *testing.T) {
@@ -15,14 +16,14 @@ func TestBudget(t *testing.T) {
 	c.Limits.Disk.Max = "1MiB"
 	c.Limits.Disk.Reserve = "1MiB"
 	path := c.Runtime.State + "/journal"
-	if e := writeState(c, path, []byte("current"), true); e != nil {
+	if e := Write(c, path, []byte("current"), true); e != nil {
 		t.Fatal(e)
 	}
-	if writeState(c, path, make([]byte, 2<<20), false) == nil {
+	if Write(c, path, make([]byte, 2<<20), false) == nil {
 		t.Fatal("exceeded cap")
 	}
 	c.Limits.Disk.Reserve = "100000000GiB"
-	if writeState(c, path, []byte("new"), false) == nil {
+	if Write(c, path, []byte("new"), false) == nil {
 		t.Fatal("consumed reserve")
 	}
 	b, _ := os.ReadFile(path)

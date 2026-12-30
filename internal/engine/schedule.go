@@ -2,10 +2,7 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,66 +16,10 @@ import (
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
-	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/schedule"
+	local "github.com/xlsft/safe/internal/state"
 )
 
-type tick struct {
-	Key, Revision     string
-	Next, Due, Missed time.Time
-	Alert             bool
-}
-
-func (t tick) id() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(t.Key+t.Revision+t.Due.UTC().String())))
-}
-func (t tick) save(c *config.Config) error {
-	b, e := json.Marshal(t)
-	if e != nil {
-		return e
-	}
-	return writeState(c, filepath.Join(c.Runtime.State, "ticks", t.Key+".json"), b, false)
-}
-func (t *tick) advance(s config.Schedule, now time.Time) error {
-	if s.Every != "" {
-		d, e := time.ParseDuration(s.Every)
-		if e != nil || d <= 0 {
-			return errors.New("invalid interval")
-		}
-		t.Next = t.Next.Add((now.Sub(t.Next)/d + 1) * d)
-		return nil
-	}
-	next, e := s.Next(now)
-	if e != nil {
-		return e
-	}
-	if t.Due.In(now.Location()).Format("200601021504") == next.Format("200601021504") {
-		next, e = s.Next(next)
-	}
-	t.Next = next
-	return e
-}
-func loadTick(c *config.Config, k string, s config.Schedule, now time.Time) (*tick, error) {
-	revision := s.Cron + "|" + s.Every + "|" + c.Runtime.Timezone
-	var t tick
-	b, e := secret.File(filepath.Join(c.Runtime.State, "ticks", k+".json"), true)
-	if e == nil {
-		if json.Unmarshal(b, &t) != nil || t.Key != k {
-			return nil, errors.New("bad scheduler journal")
-		}
-		if t.Revision == revision {
-			return &t, nil
-		}
-	} else if !os.IsNotExist(e) {
-		return nil, e
-	}
-	t = tick{Key: k, Revision: revision, Next: now}
-	if s.Cron != "" {
-		if e = t.advance(s, now); e != nil {
-			return nil, e
-		}
-	}
-	return &t, t.save(c)
-}
 func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	old := a.Config()
 	if old.Runtime.State != next.Runtime.State || old.Runtime.Cache != next.Runtime.Cache || old.Limits.Concurrency != next.Limits.Concurrency || old.Limits.Bandwidth != next.Limits.Bandwidth || !reflect.DeepEqual(old.Metrics, next.Metrics) || old.Keychain != next.Keychain || !reflect.DeepEqual(old.Recovery, next.Recovery) {
@@ -112,13 +53,13 @@ func (a *App) Serve(parent context.Context) error {
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	c := a.Config()
-	if e := reclaim(c); e != nil {
+	if e := local.Reclaim(c); e != nil {
 		return e
 	}
-	if e := Disk(c); e != nil {
+	if e := local.CheckDisk(c); e != nil {
 		return e
 	}
-	unlock, e := Lock(c.Runtime.State, "scheduler", true)
+	unlock, e := local.Lock(c.Runtime.State, "scheduler", true)
 	if e != nil {
 		return e
 	}
@@ -149,7 +90,7 @@ func (a *App) Serve(parent context.Context) error {
 		}
 	}
 	running := map[string]bool{}
-	ticks := map[string]*tick{}
+	ticks := map[string]*schedule.Tick{}
 	type result struct {
 		k   string
 		err error
@@ -183,11 +124,11 @@ func (a *App) Serve(parent context.Context) error {
 				jobs["verify-"+name] = v.Verify.Schedule
 			}
 		}
-		var ready []*tick
+		var ready []*schedule.Tick
 		for k, s := range jobs {
 			t := ticks[k]
 			if t == nil || !running[k] && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
-				t, e = loadTick(c, k, s, now)
+				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
 				}
@@ -202,7 +143,7 @@ func (a *App) Serve(parent context.Context) error {
 				if !t.Alert && now.After(due.Add(timeout)) {
 					a.emit(event.Event{Source: name, Kind: "expired"})
 					t.Alert = true
-					if e = t.save(c); e != nil {
+					if e = t.Save(c); e != nil {
 						return e
 					}
 				}
@@ -212,7 +153,7 @@ func (a *App) Serve(parent context.Context) error {
 			}
 			if t.Due.IsZero() {
 				t.Due = t.Next
-				if e = t.save(c); e != nil {
+				if e = t.Save(c); e != nil {
 					return e
 				}
 			}
@@ -226,7 +167,7 @@ func (a *App) Serve(parent context.Context) error {
 			if len(running) >= c.Limits.Concurrency {
 				break
 			}
-			k, id := t.Key, t.id()
+			k, id := t.Key, t.ID()
 			running[k] = true
 			queued--
 			c := c
@@ -274,11 +215,11 @@ func (a *App) Serve(parent context.Context) error {
 				}
 				t.Missed = time.Time{}
 			}
-			if e = t.advance(s, time.Now().In(loc)); e != nil {
+			if e = t.Advance(s, time.Now().In(loc)); e != nil {
 				return e
 			}
 			t.Due = time.Time{}
-			if e = t.save(c); e != nil {
+			if e = t.Save(c); e != nil {
 				return e
 			}
 		}

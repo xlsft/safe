@@ -4,17 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
 	"github.com/xlsft/safe/integration/heartbeat"
 	"github.com/xlsft/safe/integration/telegram"
 	"github.com/xlsft/safe/integration/webhook"
 	"github.com/xlsft/safe/internal/secret"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"slices"
-	"time"
+	local "github.com/xlsft/safe/internal/state"
 )
 
 func (a *App) enqueue(v event.Event) {
@@ -27,7 +29,7 @@ func (a *App) enqueue(v event.Event) {
 		b, _ := json.Marshal(v)
 		path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID))
 		files, _ := os.ReadDir(dir)
-		if len(files) >= 256 || Disk(c) != nil || writeState(c, path, b, true) != nil {
+		if len(files) >= 256 || local.CheckDisk(c) != nil || local.Write(c, path, b, true) != nil {
 			a.metrics.add("safe_integration_dropped_total", name, 1)
 			slog.Warn("delivery queue full or unavailable", "integration", name)
 		}

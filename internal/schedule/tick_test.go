@@ -1,9 +1,10 @@
-package engine
+package schedule
 
 import (
-	"github.com/xlsft/safe/config"
 	"testing"
 	"time"
+
+	"github.com/xlsft/safe/config"
 )
 
 func TestIntervalAnchor(t *testing.T) {
@@ -13,21 +14,21 @@ func TestIntervalAnchor(t *testing.T) {
 	c.Runtime.Cache = t.TempDir()
 	start := time.Date(2026, 2, 1, 1, 2, 3, 0, time.UTC)
 	s := config.Schedule{Every: "6h"}
-	job, e := loadTick(c, "run-test", s, start)
+	job, e := Load(c, "run-test", s, start)
 	if e != nil {
 		t.Fatal(e)
 	}
 	job.Due = job.Next
-	id := job.id()
-	if e = job.save(c); e != nil {
+	id := job.ID()
+	if e = job.Save(c); e != nil {
 		t.Fatal(e)
 	}
 	later := start.Add(31 * time.Hour)
-	job, e = loadTick(c, "run-test", s, later)
-	if e != nil || job.id() != id {
+	job, e = Load(c, "run-test", s, later)
+	if e != nil || job.ID() != id {
 		t.Fatal("lost journal")
 	}
-	if e = job.advance(s, later); e != nil || !job.Next.Equal(start.Add(36*time.Hour)) {
+	if e = job.Advance(s, later); e != nil || !job.Next.Equal(start.Add(36*time.Hour)) {
 		t.Fatal(job.Next, e)
 	}
 }
