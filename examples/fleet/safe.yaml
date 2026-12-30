@@ -22,7 +22,7 @@ stores:
     repository:
       deduplication: store
       compression: auto
-      password: {file: /run/secrets/archive}
+      identity: {file: /run/secrets/archive.agekey}
 
 # Optional. Only these sources may be exported by the local operator.
 share:

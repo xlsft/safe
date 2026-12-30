@@ -127,12 +127,12 @@
     },
     "repository": {
       "type": "object",
-      "required": ["password"],
+      "required": ["identity"],
       "additionalProperties": false,
       "properties": {
         "deduplication": {"enum": ["store", "source"], "default": "store"},
         "compression": {"enum": ["off", "auto", "max"], "default": "auto"},
-        "password": {
+        "identity": {
           "type": "object",
           "required": ["file"],
           "additionalProperties": false,

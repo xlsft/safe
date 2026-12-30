@@ -12,7 +12,7 @@ Start with one operator, four Linux servers, several S3 buckets and one independ
 
 The primary distribution is a versioned multi-architecture image at `ghcr.io/xlsft/safe` for Linux amd64 and arm64. Publish the Go module `github.com/xlsft/safe` from the same release tag. Neither artifact exists yet.
 
-The image bundles Safe, OpenSSH, rsync, a pinned restic CLI and CA certificates. Ship a read-only root filesystem, a private writable state volume, read-only configuration and separate secret mounts. Validate tool capabilities at startup. Pin deployed images by digest. Do not expose a network listener, mount the Docker socket or grant privileged mode by default.
+The image bundles Safe, the OpenSSH client, time zone data and CA certificates. One Go engine reads sources, persists encrypted objects and restores them directly. Ship a read-only root filesystem, a private writable state volume, read-only configuration and separate secret mounts. Validate tool capabilities at startup. Pin deployed images by digest. Do not expose a network listener, mount the Docker socket or grant privileged mode by default.
 
 An optional [download gateway](sharing.md) uses a separate process from the same image. Only the gateway receives public traffic.
 
@@ -33,7 +33,7 @@ defer app.Close()
 return app.Serve(ctx)
 ```
 
-`app.Reload(ctx, cfg)` replaces the plan using the same checks as SIGHUP. `Open` validates options and injects dependencies. It never starts timers, runs hooks or creates a repository. A host application can call `app.Run(ctx, "web")` directly without starting `Serve`. CLI commands and Go methods return the same typed run IDs, snapshot IDs and errors. An embedded application still needs compatible executables and storage. It can provide credential resolvers and an event sink without setting process-global environment variables. Require an explicit opt-in (`--allow-hooks` or `Options.AllowHooks`) for trusted configurations. Reject configured hooks when disabled.
+`app.Reload(ctx, cfg)` replaces the plan using the same checks as SIGHUP. `Open` validates options and injects dependencies. It never starts timers, runs hooks or creates a repository. A host application can call `app.Run(ctx, "web")` directly without starting `Serve`. CLI commands and Go methods return the same typed run IDs, snapshot IDs and errors. An embedded application needs OpenSSH only for SSH sources and user executables only for configured hooks. It can provide credential resolvers and an event sink without setting process-global environment variables. Require an explicit opt-in (`--allow-hooks` or `Options.AllowHooks`) for trusted configurations. Reject configured hooks when disabled.
 
 | Proposed CLI | Go entry point | Effect |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ safe.yaml + includes
                    |              |              |
                local tree     SSH tree        S3 prefix
                    |              |              |
-                   +------- private staging -----+
+                   +------- bounded streams -----+
                                   |
                           repository writer
                                   |
@@ -87,7 +87,7 @@ Use one active coordinator per store. A local lock covers the daemon and one-sho
 | `internal/bucket` | Paginated S3 reads, conditional fetches, object metadata and S3 restore |
 | `internal/repository` | Snapshot publication, history lookup, verification and retention planning |
 
-Keep the Go boundary small. The runner requests one snapshot from one source. The producer returns a sealed staging directory only after capture and cleanup succeed. The repository adapter owns the commit decision. The scheduler never interprets SSH output or constructs object keys. A future input needs a reader, a matching restore path and validation for its YAML key.
+Keep the Go boundary small. The runner requests one snapshot from one source. Each producer streams entries, metadata and bytes. An explicit final capture result and successful cleanup are required before publication. The repository adapter owns the commit decision. The scheduler never interprets SSH output or constructs object keys. A future input needs a reader, a matching restore path and validation for its YAML key.
 
 ## Scheduling and failure boundaries
 
@@ -101,49 +101,49 @@ At one worker, size the schedule against total read time, retries and verificati
 
 ## Input contracts
 
-**Server.** Select `local: true` explicitly or use the configured SSH destination. Both modes produce the same relative tree. Check mount identity, compute included local mounts once, prune virtual and overlay views, and report exclusions before starting. Keep Safe's staging area, journal, cache, temporary files and credentials outside the selected tree or explicitly exclude their exact paths. Protect recovery material separately. A local process must never reread its own output.
+**Server.** Select `local: true` explicitly or use the configured SSH destination. Both modes produce the same relative tree. Check mount identity, compute included local mounts once, prune virtual and overlay views, and report exclusions before starting. Keep Safe's journal, cache, temporary files and credentials outside the selected tree or explicitly exclude their exact paths. Protect recovery material separately. A local process must never reread its own output.
 
-For SSH, use the system OpenSSH client with host verification, batch mode and agent forwarding off. Keep credentials on the coordinator. Use rsync protected arguments and literal filter rules. For hooks, transport argument vectors through a fixed launcher or a tested POSIX argument encoder. Never concatenate raw YAML into command strings. Propagate the remote exit status even after the last payload byte. Avoid a permanent root key that can execute arbitrary commands on the entire fleet. Use dedicated accounts or restricted capture commands with enough read privileges for the chosen tree.
+For SSH, use the system OpenSSH client with host verification, batch mode and agent forwarding off. Keep credentials on the coordinator. Invoke the same versioned Safe binary in one-shot `safe read` mode on the Linux source. The operator installs it once. It needs no daemon, repository access or S3 credentials. Send a bounded, versioned read request over stdin and receive framed entries. Reuse the local walker. Validate protocol version, selected paths and a final success frame. Reject unknown frame types, length overflows or path escapes. For hooks, transport argument vectors through a fixed launcher or a tested POSIX argument encoder. Never concatenate raw YAML into command strings. Propagate the remote exit status even after the last payload byte. Avoid a permanent root key that can execute arbitrary commands on the entire fleet. Use dedicated accounts or restricted capture commands with enough read privileges for the chosen tree.
 
 **S3.** List the configured prefix to exhaustion, preserving each key exactly. With versioning, read the observed current version by ID. Otherwise use a conditional GET against the observed ETag. Treat the ETag as a precondition, never as the integrity digest. A missing or changed object triggers a bounded retry of the scan. Record bytes, length, content headers, user metadata and a content digest. Never map an arbitrary object key to a filesystem path. Test keys such as `a`, `a/b`, `a/../b`, and a zero-byte key ending in `/`. Check each provider's [conditional request support](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-requests.html) before relying on it.
 
 **Consistency.** File capture spans time. A live database needs an externally prepared stable snapshot or a coordinated maintenance window. Use [server hooks](configuration.md#capture-hooks) to prepare the tree. Validate the resulting mount before copying it. Safe never silently stops services. A completed S3 scan captures the observed objects over a time interval. Files and buckets have independent completion times. For a coupled restore, quiesce writers across both sources and record both snapshot IDs.
 
-## Capture and incremental transfer
+## Safe v1 in S3
 
-Safe uses a private, persistent working tree per source. The previous successful offsite snapshot is the recovery point. A local working tree can be discarded after a crash and rebuilt from the source. Retain the separate cleanup journal until its obligations have been discharged.
+The Go engine owns the format. Use the AWS SDK for Go v2, bounded I/O and maintained encryption libraries. The layout below is relative to a dedicated store prefix. An explicit init creates a unique repository ID. Share the scope for `deduplication: store`, or isolate one scope per source for `source`. The store descriptor binds these choices. Refuse unrecognized versions and identity or scope mismatches.
 
 ```text
-preflight -> record cleanup -> before -> copy -> after -> guard -> restic -> verify -> receipt
-                                   |       |
-                                   +-------+--> attempt cleanup on failure, no upload
+v1/store.json                         public format and repository ID
+v1/keys/<generation>.age              encrypted repository keyset
+v1/<scope>/blocks/<shard>/<id>        encrypted content
+v1/<scope>/manifests/<id>             encrypted pages and root
+v1/<scope>/commits/<history>/<run>    immutable completion receipt
+v1/<scope>/holds/<history>/<run>      quarantined manifest reference
+v1/<scope>/retired/<history>/<run>    explicit retirement record
 ```
 
-**Server files.** Use [rsync](https://download.samba.org/pub/rsync/rsync.1) for local and remote capture. Both endpoints need a compatible version. Checksum comparison can read the whole tree while transferring changed content. Preserve numeric IDs, ACLs, xattrs, hard links and sparse layout. Use rsync’s receiver-side fake-super mode on a compatible Linux staging filesystem to represent privileged attributes in xattrs. Round-trip that metadata via rsync on recovery. Reject unsupported combinations until proven with fixtures. Treat a changed or missing file that rsync reports as an incomplete transfer as a failed capture. Reconcile deletions only inside the owned staging tree. Require a verified mount and successful traversal before accepting a newly empty selection. Never remove a file on the source.
+### Data path
 
-**Buckets.** Use the AWS SDK for Go v2 with an explicit profile per endpoint. Keep a versioned catalog within the staged snapshot mapping opaque object IDs to original keys, metadata, digests and version IDs. Reuse a verified local payload only for an identical pinned version in the same bucket. Without a reliable version identity, re-read conditionally and capture fresh metadata. S3 scans can therefore still cost a full download. Replace the catalog atomically and publish only the referenced payload set. Recover objects through the SDK, including empty objects and headers. Verify restored content against the catalog.
+1. Preflight the repository, source and limits. Journal pending cleanup before the optional preparation hook. Enumerate the selected tree or object set, recording metadata in a deterministic order. Use byte-preserving encodings for Linux paths and S3 keys. Enforce safe paths on restore. Keep hard links, sparse extents, timestamps, numeric IDs, modes, ACLs and xattrs. Never materialize S3 keys as local paths.
+2. Split each file or object into fixed 8 MiB blocks. Record zero-length entries without blocks. Use separate per-scope content IDs computed with standard HMAC-SHA-256 over original bytes. A repeated block reuses one object. An insert can shift the following blocks. The first version favors simplicity over optimal reuse. Small files can cost one S3 request each. Measure both request count and changed bytes.
+3. Compress new blocks with Go gzip, using the default level only when smaller for `auto`, best compression for `max` and raw bytes for `off`. Use a maintained [Tink AEAD](https://developers.google.com/tink/aead) implementation for blocks, metadata, receipts and holds. Bind repository ID, format, scope, object kind and immutable object key as associated data. Keep independent encryption and content-ID keys in the encrypted keyset. Limit decompression to declared lengths and fixed format bounds. Recompute IDs when reading.
+4. Create objects with [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html). Require compatible semantics before activation. Reconcile conflicts and ambiguous responses against the exact expected ID. On reuse verify presence and stored integrity information, reading and authenticating when evidence is missing. A cache hit alone proves nothing.
+5. Stream encrypted manifest pages of bounded size with ordered block references and lengths. The root identifies a complete snapshot by source, format, capture interval, run ID, selection and ordered page IDs. Use SHA-256 of the exact serialized root bytes before encryption as the full snapshot ID. Each snapshot resolves without replaying a parent chain. Keep memory bounded by the worker and page limits. Spill large metadata indexes only to private protected storage.
+6. After the producer exits, attempt mandatory cleanup. Run [guards](operations.md#guard) against the previous approved manifest. A failed read or failed cleanup never publishes. A complete anomaly gets a protected hold. Otherwise verify the root, pages and referenced object inventory, then create the unique completion receipt last. Only a valid receipt can advance [hash tags and latest](configuration.md#snapshot-selectors). Reconcile lost acknowledgements by run ID.
+7. Restore into a clean destination. Check the repository identity, receipt, manifest ID, page references and each decoded block before accepting content. Restore metadata after writing files. Verify the requested keys and bytes in the destination bucket. Stop on corruption without overwriting an existing installation.
 
-**Cost.** Persistent staging needs space for the sum of selected live datasets, temporary changes to the largest in-flight files, cache and filesystem headroom. It contains plaintext. Use an encrypted volume accessible only to the coordinator, isolated per source and mounted with execution, setuid and devices disabled. Size by selected bytes and inodes before rollout. For example, four selected 20 GiB trees need about 80 GiB before buckets and overhead. Deduplication at the destination does not shrink this requirement. If capacity is insufficient, stop before running hooks. Evaluate a disposable per-run stage or a different backend after measuring actual hosts.
+### Costs and failure boundaries
 
-## Repository and publication
+Incremental storage saves destination traffic. A local or SSH capture can still read the entire selection. With SSH this can transfer the whole tree to the coordinator. Reuse a prior S3 block list only for the same pinned, immutable source version and verified destination references. Otherwise perform conditional reads. A failed transfer retries the buffered block within the run deadline. A lost process starts a fresh capture after reconciling cleanup and receipts. Existing blocks remain reusable.
 
-Use restic format v2 through a version-pinned CLI adapter. This keeps encryption, compression, chunking, deduplication and object packing in a maintained implementation. Every completed snapshot describes a full selection. [Shared repositories](https://restic.readthedocs.io/en/stable/040_backup.html) can reuse chunks across sources. Pass passwords through mounted files and isolate subprocess credentials.
+The steady-state path requires a small journal, bounded block buffers and metadata space. It keeps no full local mirror. [Temporary downloads](sharing.md) still require export space. Streaming ties hook duration to network throughput. For databases prefer an externally mounted consistent snapshot. Direct service stops require an independent on-host restart timer.
 
-Under the configured S3 prefix, reserve `repos/shared/` for store-wide deduplication or `repos/by-source/<name>/` for per-source repositories. Bind an initialized store to its layout and repository IDs. Scope, repository ID and original source name travel with recovery records. Give each source a stable logical identity independent of container hostname and keep its file root stable across backups.
+### Maintenance and operator control
 
-1. Lock the source and staging tree. Verify the sealed input. Record the source and occurrence ID as internal restic metadata at creation. Derive [hash tags and latest](configuration.md#snapshot-selectors) from successful receipts. Never mutate a snapshot to move a reference. Keep machine-readable output separate from logs.
-2. Keep [anomalous candidates](operations.md#guard) on hold outside the normal publication path. Require zero exit status, an exact snapshot ID and a successful lookup of that snapshot and expected roots. [Restic can create a partial snapshot on exit code 3](https://restic.readthedocs.io/en/stable/040_backup.html). Exclude it from success, retention and automatic restore.
-3. Write a small completion receipt outside the repository under `commits/<opaque-history-id>/<run-id>.json`. Include schema version, repository ID, snapshot ID, capture interval and completion time. Keep filenames, bucket contents and secrets out of receipts. Use conditional creation and verify ambiguous acknowledgments by reading back the exact receipt. Require provider support before activation. Only matching receipts with valid snapshots count as published.
-4. Rebuild the tag window from valid receipts. Reserve unique short prefixes durably before exposing them. On a short-prefix collision, extend the new tag. Store the full ID for restore and share. A crash before publication can leave an orphan snapshot. Quarantine it for verification. Never infer success from a tag alone. If the receipt exists, validate and reconcile locally without running hooks again. An upload retry uses the same sealed stage. A capture retry is a new attempt after cleanup.
-5. Run separate [repository checks with data reads](https://restic.readthedocs.io/en/stable/045_working_with_repos.html) and periodic test restores. Reading the snapshot record alone cannot detect every missing or corrupt data pack.
+Plan [retention](configuration.md#retention) from valid receipts per source. Require an explicit maintenance role and confirmation to apply. Exclude concurrent writes, reads and verification during collection. Record retirement before reclaiming data. Mark every block and page still reachable from a retained snapshot, unresolved hold, pinned export or active upload in **all** source histories within the scope. Keep unknown or corrupt histories and abort cleanup on incomplete enumeration. Delete only unreferenced objects after a grace interval and a second check. Retain short-ID reservations to prevent accidental reuse.
 
-## Retention and compromise
-
-Protect the newest `tags` snapshots when configured, then calculate the [union of retention rules](configuration.md#retention) independently for each source using successful receipts. Preview exact snapshot IDs. Recompute under an exclusive maintenance lock before applying a plan. Reconcile pending retirements before deleting any data packs. Run restic maintenance at repository scope so a kept snapshot in another source can still use shared data. Never prune unknown histories or unverified orphan snapshots automatically.
-
-Keep the S3 destination in a separate administrative account. Separate capture credentials, maintenance credentials and an offline recovery copy of repository passwords. Allow the writer to manage temporary restic locks only as required. Test the provider's actual permissions for data, locks and receipts. Denying deletion alone does not prevent overwrites.
-
-For an immutable copy, replicate a consistent, verified repository generation and its receipts into an independently controlled, versioned archive. Record the exact object versions needed for recovery. [Object Lock protects individual versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html). Do not apply a blanket retention lock or a deep archive lifecycle to the live working repository. Lock files must be removable, maintenance rewrites packs, and retained snapshots can reference very old objects. Safe v1 does not automate this second copy. Test it before claiming protection from coordinator compromise.
+Use separate credentials for reads, writes and destructive maintenance. Object Lock is an operator choice. Safe does not require, configure or certify it. Report denied deletions as deferred and never bypass retention. Without independently protected storage a compromised administrator can delete the archive. Authenticated data alone cannot detect a complete rollback to a previously valid generation. Keep a trusted checkpoint outside the worker for high-assurance recovery.
 
 ## Recovery drill and implementation order
 
@@ -151,14 +151,5 @@ For an immutable copy, replicate a consistent, verified repository generation an
 2. Prove the repository adapter with a small Linux tree. Back it up twice, modify one file, measure uploaded bytes and restore both versions. Reject incomplete input and disk exhaustion.
 3. Exercise SSH and hook failures. Kill the coordinator between preparation and cleanup and test the independent restart timer. Verify metadata after a clean-machine restore, including ownership, ACLs, hard links, symlinks and xattrs.
 4. Capture a versioned and an unversioned test bucket. Simulate overwrite, deletion and a failed multipart upload. Recover the older state into an empty test bucket and compare the exact keys and bytes.
-5. Lose the worker, local journal, cache and working trees. Rebuild using the offline store descriptor, credentials, password and pinned tools. Verify a known recovery ID. Restore into a new isolated system, validate services and record elapsed time. Never start a recovered system with production network access by default.
+5. Lose the worker, local journal, cache and keychain. Rebuild using the offline store descriptor, independent S3 credentials, offline identity and compatible Safe image. Verify a known recovery ID. Restore into a new isolated system, validate services and record elapsed time. Never start a recovered system with production network access by default.
 6. Exercise a shared repository where one source expires a snapshot while another still references its chunks. Permit destructive maintenance only after this test and a recovery drill pass. Run equivalent CLI and embedded Go tests. Release the image and module together.
-
-## Alternatives considered
-
-| Choice | Benefit | Cost or limit |
-| --- | --- | --- |
-| **Private stage and restic CLI** | Shorter hook window, incremental transfer, mature storage engine | Working disk proportional to selected data and runtime executables |
-| Stream an archive through restic | Small local disk requirement | Reads the full source each run, extends downtime under backpressure and makes selective recovery harder |
-| In-process repository library | Can avoid child processes | Couples the Go API to backend internals and needs a separate interoperability and metadata proof |
-| Independent full archives | Simple recovery in isolation | Repeated storage of unchanged data and larger upload windows |

@@ -7,7 +7,7 @@
 | Root path | Default | Contract |
 | --- | --- | --- |
 | `runtime.timezone` | `UTC` | IANA time zone such as `Europe/Moscow`. Reject an unknown zone. Ship tzdata in the image. |
-| `runtime.state` | `/var/lib/safe` | Persistent journal, locks, private staging and pending cleanup. |
+| `runtime.state` | `/var/lib/safe` | Persistent journal, locks, pending manifests and pending cleanup. |
 | `runtime.cache` | `/var/cache/safe` | Disposable repository cache. Losing it must not affect recovery. |
 | `runtime.log.level` | `info` | `debug`, `info`, `warn` or `error`. Redact secrets at every level. |
 | `runtime.log.format` | `json` | `json` or `text`. Log to stderr and reserve stdout for command results. |
@@ -31,7 +31,7 @@ Changing state or cache locations, trust boundaries or an initialized repository
 | `timeout` | `3h` | Positive whole minutes or hours from admission to publication, including retries. |
 | `retries` | 2 | Extra attempts after the initial attempt, integer 0–10. Zero disables retry. |
 
-In `sources.<name>.limits`, omitted fields inherit root values. Timeout and retry count replace their defaults. Bandwidth can only tighten the global rate. With two jobs sharing 50 MB/s and one capped at 20 MB/s their combined allowance stays at most 50 MB/s. Allocate transfer budgets across active rsync, SDK and restic operations, reserving shares before spawning external tools. Limit payload throughput averaged over time. Protocol overhead, disk I/O and recipient downloads are outside this cap. Reject unsupported caps instead of silently running unthrottled.
+In `sources.<name>.limits`, omitted fields inherit root values. Timeout and retry count replace their defaults. Bandwidth can only tighten the global rate. With two jobs sharing 50 MB/s and one capped at 20 MB/s their combined allowance stays at most 50 MB/s. Use one shared rate limiter across SSH and S3 payloads, plus a source limiter where configured. Limit payload throughput averaged over time. Protocol overhead, disk I/O and recipient downloads are outside this cap. Reject unsupported caps instead of silently running unthrottled.
 
 Reserve a slot and disk capacity before hooks. Enforce one monotonic deadline per admitted job. Permit bounded cleanup even after timeout. Retrying an upload must not run capture hooks again. Transient timeouts, throttling and temporary provider failures use capped exponential backoff with jitter. Configuration, credentials, validation failures and policy holds require intervention. Apply reduced worker counts by draining. Keep verification and destructive maintenance mutually exclusive per repository.
 

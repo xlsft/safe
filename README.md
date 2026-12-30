@@ -1,6 +1,6 @@
 # Safe
 
-Schedule server file backups and S3 bucket snapshots in YAML. Keep the snapshots in an independent S3 store.
+Schedule server file backups and S3 bucket snapshots in YAML. Keep encrypted, deduplicated snapshots in an independent S3 store. The proposed Go engine owns the storage format and restore path.
 
 **Design draft.** This repository describes the proposed configuration for a small Go application. There is no backup or restore executable yet.
 
@@ -11,7 +11,7 @@ stores:
     repository:
       deduplication: store
       compression: auto
-      password: {file: /run/secrets/archive}
+      identity: {file: /run/secrets/archive.agekey}
 
 sources:
   web:

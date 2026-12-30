@@ -69,8 +69,8 @@ server:
 The operator installs these example programs. The proposed runner requires `--allow-hooks` or the embedded equivalent to enable them. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
 
 1. Preflight credentials, capacity, executable access and the destination. Record the pending cleanup durably before attempting `before`.
-2. Run `before`, validate the resulting root and capture files to private staging. A nonzero exit, timeout or lost SSH session fails capture.
-3. Attempt configured `after` even after a partial `before`, failed copy or cancellation. Run it with an independent deadline before sending staged data to S3. If it fails, block new runs for the source, alert and require successful cleanup. Never publish that attempt.
+2. Run `before`, validate the resulting root and capture files to the encrypted store in bounded chunks. A nonzero exit, timeout or lost SSH session fails capture.
+3. Attempt configured `after` even after a partial `before`, failed copy or cancellation. Run it with an independent deadline after the last source read and before publishing the snapshot. Network stalls can prolong capture. Prefer hooks that mount a stable snapshot to stopping writers for the entire upload. If it fails, block new runs for the source, alert and require successful cleanup. Never publish that attempt.
 4. A killed process cannot guarantee immediate cleanup. Retry outstanding cleanup on restart. Commands must tolerate repeated execution and preserve services already stopped before the run. For downtime-sensitive services arrange a separate on-host recovery timer before stopping them.
 
 The example assumes a prepared mount. Its preparation script must verify the expected mount and fail if absent. For a live database, prefer a short filesystem snapshot operation over keeping writers stopped for an entire transfer.
@@ -93,17 +93,17 @@ Each snapshot records the current keys, bytes and object metadata under the pref
 
 ## Repository settings
 
-Each `stores.<name>` requires an S3 connection and a `repository` block. The connection supplies access to the bucket. The repository password unlocks encrypted snapshots independently of the S3 credentials.
+Each `stores.<name>` requires an S3 connection and a `repository` block. The connection supplies access to the bucket. The repository identity opens an encrypted key envelope independently of S3 authentication.
 
 | Under `stores.<name>.repository` | Meaning |
 | --- | --- |
 | `deduplication` | `store` (default) shares one repository across sources. `source` creates a separate repository for each source. |
 | `compression` | `auto` (default), `off` or `max`. Changes apply to new writes. Existing data stays readable. |
-| `password.file` | Required absolute path to a mounted secret file on the coordinator. Reject empty or unreadable secrets before capture. |
+| `identity.file` | Required absolute path to a mounted age X25519 private identity file on the coordinator. Reject empty or unreadable secrets before capture. |
 
-Deduplication is always active within a repository. Scope selects the repository layout. All sources sharing a repository share its access boundary. Use separate stores, credentials and passwords for independent trust domains. Encryption stays on even when compression is off. Keep a recovery copy of the password outside the coordinator.
+Deduplication is always active within a repository. Scope selects the repository layout. All sources sharing a repository share its access boundary. Use separate stores, credentials and passwords for independent trust domains. Encryption stays on even when compression is off. Keep an independent recovery identity outside the coordinator.
 
-Choose scope at initialization. A scope change requires a new location and an explicit migration. Never initialize an empty history on mismatch. The proposed backend uses [restic repository deduplication](https://restic.readthedocs.io/en/stable/040_backup.html) and a subset of [format v2 compression options](https://restic.readthedocs.io/en/stable/047_tuning_parameters.html).
+Choose scope at initialization. A scope change requires a new location and an explicit migration. Never initialize an empty history on mismatch. See the [native Safe format](architecture.md#safe-v1-in-s3) for object layout and compatibility.
 
 ## Scheduling and storage
 
@@ -130,7 +130,7 @@ Each source has exactly two kinds of tag. Safe generates both. The YAML only set
 | Selector | Meaning |
 | --- | --- |
 | `gitlab@latest` | Alias of the newest successful hash tag. It costs no extra slot. |
-| `gitlab@91c8f0a94e21` | A specific snapshot, identified by its restic ID prefix. |
+| `gitlab@91c8f0a94e21` | A specific snapshot, identified by its Safe manifest ID prefix. |
 
 Use the full snapshot ID internally. Display at least 12 lowercase hexadecimal characters, extending to disambiguate. Never reuse a displayed short tag for a different ID within that source. Keep an issuance ledger of reserved prefixes in the store, including retired tags. A retired or ambiguous short tag fails closed. An exact full ID can address any retained snapshot of the same source, including one archived outside the tag window. Only authorized operators can resolve these references. A tag alone grants no access.
 
