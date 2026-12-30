@@ -1,0 +1,183 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+)
+
+type request struct {
+	Version          int
+	Root             string
+	Include, Exclude []string
+}
+
+func Read(ctx context.Context, in io.Reader, out io.Writer) error {
+	var req request
+	b, e := secret.Read(in, 1<<20)
+	if e != nil {
+		return e
+	}
+	if json.Unmarshal(b, &req) != nil || req.Version != 1 || !filepath.IsAbs(req.Root) || filepath.Clean(req.Root) != req.Root {
+		return errors.New("invalid capture request")
+	}
+	if _, e = out.Write([]byte("SAFE1")); e != nil {
+		return e
+	}
+	e = Capture(ctx, config.Server{Root: req.Root, Include: req.Include, Exclude: req.Exclude}, func(v repo.Entry, r io.Reader) error {
+		b, e := json.Marshal(v)
+		if e != nil {
+			return e
+		}
+		if len(b) > 4<<20 {
+			return errors.New("metadata too large")
+		}
+		if e = binary.Write(out, binary.BigEndian, uint32(len(b))); e != nil {
+			return e
+		}
+		if _, e = out.Write(b); e != nil {
+			return e
+		}
+		if v.Size > 0 {
+			_, e = io.CopyN(out, r, v.Size)
+		}
+		return e
+	})
+	if e != nil {
+		return e
+	}
+	return binary.Write(out, binary.BigEndian, uint32(0))
+}
+func receive(in io.Reader, sink Sink) error {
+	var magic [5]byte
+	if _, e := io.ReadFull(in, magic[:]); e != nil || string(magic[:]) != "SAFE1" {
+		return errors.New("invalid Safe stream")
+	}
+	for {
+		var n uint32
+		if e := binary.Read(in, binary.BigEndian, &n); e != nil {
+			return fmt.Errorf("missing stream terminator: %w", e)
+		}
+		if n == 0 {
+			var b [1]byte
+			if m, e := in.Read(b[:]); m != 0 || e != io.EOF {
+				return repo.ErrCorrupt
+			}
+			return nil
+		}
+		if n > 4<<20 {
+			return repo.ErrCorrupt
+		}
+		b := make([]byte, n)
+		if _, e := io.ReadFull(in, b); e != nil {
+			return e
+		}
+		var v repo.Entry
+		if json.Unmarshal(b, &v) != nil || v.Size < 0 || !filepath.IsLocal(string(v.Path)) || filepath.Clean(string(v.Path)) != string(v.Path) {
+			return repo.ErrCorrupt
+		}
+		rd := &io.LimitedReader{R: in, N: v.Size}
+		if e := sink(v, rd); e != nil {
+			return e
+		}
+		if rd.N != 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+}
+
+type Access struct {
+	Server  config.Server
+	Resolve secret.Resolver
+	Dir     string
+}
+
+func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume func(io.Reader) error) error {
+	v := a.Server
+	args := []string{"-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=15", "-oUpdateHostKeys=no"}
+	if v.Port != 0 {
+		args = append(args, "-p", fmt.Sprint(v.Port))
+	}
+	if v.User != "" {
+		args = append(args, "-l", v.User)
+	}
+	proc := exec.CommandContext(ctx, "ssh")
+	if v.Identity != (config.Secret{}) {
+		b, e := a.Resolve(v.Identity)
+		if e != nil {
+			return e
+		}
+		f, e := os.CreateTemp(a.Dir, "identity-")
+		if e != nil {
+			return e
+		}
+		defer os.Remove(f.Name())
+		if _, e = f.Write(b); e != nil {
+			f.Close()
+			return e
+		}
+		if e = f.Close(); e != nil {
+			return e
+		}
+		args = append(args, "-oIdentitiesOnly=yes", "-i", f.Name())
+	}
+	proc.Args = append(append(proc.Args, args...), "--", v.Host, cmd)
+	proc.Stdin = stdin
+	rd, e := proc.StdoutPipe()
+	if e != nil {
+		return e
+	}
+	if e = proc.Start(); e != nil {
+		return e
+	}
+	e = consume(rd)
+	if e != nil {
+		_ = proc.Process.Kill()
+	}
+	end := proc.Wait()
+	if e != nil {
+		return e
+	}
+	return end
+}
+func (a Access) Capture(ctx context.Context, sink Sink) error {
+	v := a.Server
+	if v.Local {
+		return Capture(ctx, v, sink)
+	}
+	b, e := json.Marshal(request{1, v.Root, v.Include, v.Exclude})
+	if e != nil {
+		return e
+	}
+	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error { return receive(r, sink) })
+}
+func (a Access) Hook(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	if !filepath.IsAbs(args[0]) {
+		return errors.New("hook requires absolute path")
+	}
+	if a.Server.Local {
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
+		return cmd.Run()
+	}
+	var quoted []string
+	for _, s := range args {
+		quoted = append(quoted, "'"+strings.ReplaceAll(s, "'", "'\\''")+"'")
+	}
+	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
+}

@@ -1,0 +1,316 @@
+// Package server captures local Linux trees and restores into fresh directories.
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"golang.org/x/sys/unix"
+)
+
+type Sink func(repo.Entry, io.Reader) error
+
+func mounts(root string) (map[string]bool, error) {
+	out := map[string]bool{}
+	f, e := os.Open("/proc/self/mountinfo")
+	if os.IsNotExist(e) {
+		return out, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		a, b, ok := strings.Cut(sc.Text(), " - ")
+		fields := strings.Fields(a)
+		rest := strings.Fields(b)
+		if !ok || len(fields) < 6 || len(rest) == 0 {
+			return nil, errors.New("invalid mountinfo")
+		}
+		p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(fields[4])
+		if p == root || !config.Inside(p, root) {
+			continue
+		}
+		switch rest[0] {
+		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "bcachefs":
+			if fields[3] == "/" || rest[0] == "btrfs" {
+				continue
+			}
+		}
+		out[p] = true
+	}
+	return out, sc.Err()
+}
+func attrs(path string) (map[string][]byte, error) {
+	n, e := unix.Llistxattr(path, nil)
+	if errors.Is(e, unix.ENOTSUP) {
+		return nil, nil
+	}
+	if e != nil || n == 0 {
+		return nil, e
+	}
+	b := make([]byte, n)
+	n, e = unix.Llistxattr(path, b)
+	if e != nil {
+		return nil, e
+	}
+	out := map[string][]byte{}
+	for _, name := range strings.Split(string(b[:n]), "\x00") {
+		if name == "" {
+			continue
+		}
+		size, e := unix.Lgetxattr(path, name, nil)
+		if e != nil {
+			return nil, e
+		}
+		val := make([]byte, size)
+		n, e = unix.Lgetxattr(path, name, val)
+		if e != nil {
+			return nil, e
+		}
+		out[name] = val[:n]
+	}
+	return out, nil
+}
+func Capture(ctx context.Context, v config.Server, sink Sink) error {
+	abs, e := filepath.EvalSymlinks(v.Root)
+	if e != nil {
+		return e
+	}
+	root, e := os.OpenRoot(abs)
+	if e != nil {
+		return e
+	}
+	defer root.Close()
+	skip, e := mounts(abs)
+	if e != nil {
+		return e
+	}
+	links := map[[2]uint64][]byte{}
+	found := map[string]bool{}
+	e = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		name := "/" + rel
+		if rel == "." {
+			name = "/"
+		}
+		path := filepath.Join(abs, rel)
+		if skip[path] || !config.Selected(name, v.Include, v.Exclude, d.IsDir()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		for _, inc := range v.Include {
+			if name == inc {
+				found[name] = true
+			}
+		}
+		info, e := root.Lstat(rel)
+		if e != nil {
+			return e
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
+		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
+			return nil
+		}
+		ent.Attrs, e = attrs(path)
+		if e != nil {
+			return e
+		}
+		switch {
+		case info.IsDir():
+			ent.Kind = "dir"
+		case info.Mode()&os.ModeSymlink != 0:
+			s, e := root.Readlink(rel)
+			if e != nil {
+				return e
+			}
+			ent.Link = []byte(s)
+			ent.Kind = "symlink"
+		case info.Mode().IsRegular():
+			if st.Nlink > 1 {
+				k := [2]uint64{uint64(st.Dev), st.Ino}
+				if first, ok := links[k]; ok {
+					ent.Kind = "hardlink"
+					ent.Link = first
+					return sink(ent, nil)
+				}
+				links[k] = ent.Path
+			}
+			f, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if e != nil {
+				return e
+			}
+			defer f.Close()
+			before, e := f.Stat()
+			if e != nil {
+				return e
+			}
+			if !os.SameFile(before, info) {
+				return errors.New("source replaced")
+			}
+			ent.Kind = "file"
+			ent.Size = info.Size()
+			if e = sink(ent, f); e != nil {
+				return e
+			}
+			after, e := f.Stat()
+			if e != nil {
+				return e
+			}
+			if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+				return fmt.Errorf("file changed during capture: %s", rel)
+			}
+			return nil
+		default:
+			return fmt.Errorf("unsupported file type: %s", rel)
+		}
+		return sink(ent, nil)
+	})
+	if e != nil {
+		return e
+	}
+	for _, p := range v.Include {
+		if !found[p] {
+			return fmt.Errorf("missing include %s", p)
+		}
+	}
+	return nil
+}
+func Restore(ctx context.Context, dest string, each func(Sink) error) error {
+	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
+		return errors.New("restore requires a fresh absolute directory")
+	}
+	if e := os.Mkdir(dest, 0700); e != nil {
+		return e
+	}
+	r, e := os.OpenRoot(dest)
+	if e != nil {
+		return e
+	}
+	defer r.Close()
+	var stack []repo.Entry
+	meta := func(v repo.Entry) error {
+		name := string(v.Path)
+		if e := r.Lchown(name, v.UID, v.GID); e != nil {
+			return e
+		}
+		if v.Kind != "symlink" {
+			if e := r.Chmod(name, os.FileMode(v.Mode)); e != nil {
+				return e
+			}
+		}
+		for k, b := range v.Attrs {
+			if e := unix.Lsetxattr(filepath.Join(dest, name), k, b, 0); e != nil {
+				return e
+			}
+		}
+		if v.Kind == "symlink" {
+			return nil
+		}
+		t := time.Unix(0, v.Modified)
+		return r.Chtimes(name, t, t)
+	}
+	pop := func() error { n := len(stack) - 1; v := stack[n]; stack = stack[:n]; return meta(v) }
+	e = each(func(v repo.Entry, rd io.Reader) error {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
+		name := string(v.Path)
+		if !fs.ValidPath(name) || name == "." && v.Kind != "dir" {
+			return repo.ErrCorrupt
+		}
+		for len(stack) > 0 && !strings.HasPrefix(name, string(stack[len(stack)-1].Path)+"/") && string(stack[len(stack)-1].Path) != "." {
+			if e := pop(); e != nil {
+				return e
+			}
+		}
+		if name != "." && (len(stack) == 0 || string(stack[len(stack)-1].Path) != filepath.Dir(name)) {
+			return repo.ErrCorrupt
+		}
+		switch v.Kind {
+		case "dir":
+			if name != "." {
+				if e := r.Mkdir(name, 0700); e != nil {
+					return e
+				}
+			}
+			stack = append(stack, v)
+			return nil
+		case "file":
+			f, e := r.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if e != nil {
+				return e
+			}
+			if e = writeFile(f, rd, v.Size); e != nil {
+				f.Close()
+				return e
+			}
+			if e = f.Close(); e != nil {
+				return e
+			}
+		case "symlink":
+			if e := r.Symlink(string(v.Link), name); e != nil {
+				return e
+			}
+		case "hardlink":
+			src := string(v.Link)
+			info, e := r.Lstat(src)
+			if e != nil || !info.Mode().IsRegular() {
+				return repo.ErrCorrupt
+			}
+			return r.Link(src, name)
+		default:
+			return repo.ErrCorrupt
+		}
+		return meta(v)
+	})
+	if e != nil {
+		return e
+	}
+	for len(stack) > 0 {
+		if e := pop(); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func writeFile(f *os.File, r io.Reader, size int64) error {
+	var buf [32768]byte
+	for left := size; left > 0; {
+		b := buf[:min(left, int64(len(buf)))]
+		if _, e := io.ReadFull(r, b); e != nil {
+			return e
+		}
+		if bytes.Count(b, []byte{0}) == len(b) {
+			if _, e := f.Seek(int64(len(b)), io.SeekCurrent); e != nil {
+				return e
+			}
+		} else if _, e := f.Write(b); e != nil {
+			return e
+		}
+		left -= int64(len(b))
+	}
+	return f.Truncate(size)
+}
