@@ -1,0 +1,74 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/internal/secret"
+)
+
+// RecoverBundle accepts a digest obtained independently of the untrusted store.
+// It never executes the restored configuration or writes out cleartext entries.
+func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) error {
+	if b, e := hex.DecodeString(digest); e != nil || len(b) != 32 {
+		return errors.New("supply a trusted SHA-256 generation ID")
+	}
+	if !filepath.IsAbs(dest) {
+		return errors.New("recovery requires a fresh absolute directory")
+	}
+	c := a.Config()
+	b, id, e := a.store(ctx, c, store, nil)
+	if e != nil {
+		return e
+	}
+	sealed, e := b.Get(ctx, "v1/recovery/"+digest+".age", 17<<20)
+	if e != nil {
+		return e
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(sealed)) != digest {
+		return errors.New("untrusted recovery generation")
+	}
+	raw, e := secret.Open(sealed, id)
+	if e != nil {
+		return e
+	}
+	var v Recovery
+	if json.Unmarshal(raw, &v) != nil || len(v.Plan) == 0 {
+		return errors.New("no recoverable YAML plan")
+	}
+	r, e := a.repository(ctx, c, store, nil)
+	if e != nil {
+		return e
+	}
+	if v.Stores[store] != r.ID {
+		return errors.New("store identity mismatch")
+	}
+	if e = os.Mkdir(dest, 0700); e != nil {
+		return e
+	}
+	if e = secret.Atomic(filepath.Join(dest, "safe.yaml"), v.Plan, true); e != nil {
+		return e
+	}
+	if v.Entries != nil {
+		keys := secret.Chain{File: filepath.Join(dest, "keychain.age"), Key: filepath.Join(dest, "private", "safe.agekey")}
+		if e = keys.Init(); e != nil {
+			return e
+		}
+		for k, data := range v.Entries {
+			if e = keys.Put(k, data); e != nil {
+				return e
+			}
+		}
+	}
+	if _, e = config.Load(filepath.Join(dest, "safe.yaml")); e != nil {
+		return fmt.Errorf("review recovered settings: %w", e)
+	}
+	return nil
+}

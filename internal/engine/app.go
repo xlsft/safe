@@ -165,7 +165,7 @@ func (a *App) Init(ctx context.Context, name string) error {
 }
 
 type Recovery struct {
-	Config  *config.Config
+	Plan    []byte
 	Entries map[string][]byte
 	Stores  map[string]string
 }
@@ -180,7 +180,7 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	bundle := Recovery{Config: c, Stores: map[string]string{}}
+	bundle := Recovery{Plan: c.YAML(), Stores: map[string]string{}}
 	if v.Keychain {
 		bundle.Entries, e = secret.From(c).Entries()
 		if e != nil {

@@ -13,6 +13,7 @@ import (
 )
 
 type Config struct {
+	original []byte
 	Version  int
 	Runtime  Runtime
 	Limits   Limits
@@ -172,3 +173,5 @@ func (c *Config) Defaults() {
 		c.Sources[k] = v
 	}
 }
+
+func (c *Config) YAML() []byte { return append([]byte(nil), c.original...) }

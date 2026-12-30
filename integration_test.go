@@ -98,6 +98,8 @@ sources:
 	app, e := safe.Open(ctx, c, safe.Options{})
 	must(e)
 	must(app.Init(ctx, "archive"))
+	bundle, e := app.ExportRecovery(ctx)
+	must(e)
 	first, e := app.Run(ctx, "web")
 	must(e)
 	second, e := app.Run(ctx, "web")
@@ -138,6 +140,11 @@ sources:
 	app, e = safe.Open(context.Background(), c, safe.Options{})
 	must(e)
 	defer app.Close()
+	digest := strings.TrimSuffix(strings.TrimPrefix(bundle, "v1/recovery/"), ".age")
+	must(app.RecoverBundle(ctx, "archive", digest, d+"/emergency"))
+	if _, e := config.Load(d + "/emergency/safe.yaml"); e != nil {
+		t.Fatal(e)
+	}
 	must(app.Restore(ctx, "archive", first.ID, d+"/dest"))
 	got, e := os.ReadFile(d + "/dest/file")
 	must(e)

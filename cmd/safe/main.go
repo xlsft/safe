@@ -86,6 +86,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	all := fs.Bool("all", false, "explicitly approve whole snapshot")
 	socket := fs.String("socket", "/var/lib/safe/gateway/safe.sock", "download socket")
 	listen := fs.String("listen", "127.0.0.1:8080", "gateway listener")
+	bundle := fs.String("bundle", "", "trusted recovery generation digest")
 	var pos []string
 	for len(args) > 0 {
 		if e := fs.Parse(args); e != nil {
@@ -244,6 +245,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "cleanup":
 		return app.Cleanup(ctx, arg(0))
 	case "restore", "recover":
+		if command == "recover" && *bundle != "" {
+			return app.RecoverBundle(ctx, arg(0), *bundle, *into)
+		}
 		if command == "recover" && arg(1) == "" {
 			return print(app.Snapshots(ctx, arg(0), false))
 		}

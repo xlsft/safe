@@ -71,6 +71,10 @@ func load(file string, recovery bool) (*Config, error) {
 	if err = json.Unmarshal(raw, &c); err != nil {
 		return nil, err
 	}
+	c.original, err = yaml.Marshal(l.values)
+	if err != nil {
+		return nil, err
+	}
 	c.Defaults()
 	if len(c.Stores) == 0 || (!recovery && len(c.Sources) == 0) {
 		return nil, fmt.Errorf("%s: missing stores or sources", file)
