@@ -34,3 +34,18 @@ Changing state or cache locations, trust boundaries or an initialized repository
 In `sources.<name>.limits`, omitted fields inherit root values. Timeout and retry count replace their defaults. Bandwidth can only tighten the global rate. With two jobs sharing 50 MB/s and one capped at 20 MB/s their combined allowance stays at most 50 MB/s. Allocate transfer budgets across active rsync, SDK and restic operations, reserving shares before spawning external tools. Limit payload throughput averaged over time. Protocol overhead, disk I/O and recipient downloads are outside this cap. Reject unsupported caps instead of silently running unthrottled.
 
 Reserve a slot and disk capacity before hooks. Enforce one monotonic deadline per admitted job. Permit bounded cleanup even after timeout. Retrying an upload must not run capture hooks again. Transient timeouts, throttling and temporary provider failures use capped exponential backoff with jitter. Configuration, credentials, validation failures and policy holds require intervention. Apply reduced worker counts by draining. Keep verification and destructive maintenance mutually exclusive per repository.
+
+## Guard
+
+Set `sources.<name>.guard` on a server or bucket. Omit the block to disable thresholds. An unexpected empty selection still requires a review. A missing mount, unreadable source or incomplete scan always fails capture. Never present partial data as a reviewable successful backup.
+
+| Field | Rule |
+| --- | --- |
+| `min_size` | Hold when logical bytes before compression and deduplication fall below the specified positive integer in B, KB, MB, GB or TB (decimal). Count file paths or object keys once each and exclude Safe's metadata. |
+| `max_deletion` | Hold when the number of previous paths or keys now missing divided by the previous count **exceeds** this whole percentage, 0–100%. Compare exact sets. New files cannot offset losses. |
+
+Use the last approved snapshot of this source. On a first run or empty baseline, skip the percentage rule and report it. If an expected baseline cannot be read, fail closed. Changing the source root, bucket prefix or selection rules requires explicit review of the new baseline. A rename counts as a removed path and an added one. With 100 previous keys and a 30% limit, 30 missing keys pass and 31 trigger review.
+
+Run guards after cleanup and before publication. For a complete but anomalous capture, store and verify one encrypted candidate, then record a durable hold with its ID, counts and baseline. No normal receipt, hash tag, `latest`, share, successful heartbeat or retention advance. Protect the candidate and baseline from pruning. Pause further runs for this source until review. Other sources continue.
+
+The proposed local commands `safe holds`, `safe approve SOURCE ID` and `safe reject SOURCE ID` require operator access. Approval rechecks the candidate, baseline and source identity under the publication lock and publishes once. Rejection retains the old baseline and releases the candidate for separate maintenance. Both actions are audited. A crashed review must resume without double publication. No anomaly may auto-approve on retry.

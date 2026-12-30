@@ -114,7 +114,7 @@ For SSH, use the system OpenSSH client with host verification, batch mode and ag
 Safe uses a private, persistent working tree per source. The previous successful offsite snapshot is the recovery point. A local working tree can be discarded after a crash and rebuilt from the source. Retain the separate cleanup journal until its obligations have been discharged.
 
 ```text
-preflight -> record cleanup -> before -> copy -> after -> restic -> verify -> receipt
+preflight -> record cleanup -> before -> copy -> after -> guard -> restic -> verify -> receipt
                                    |       |
                                    +-------+--> attempt cleanup on failure, no upload
 ```
@@ -132,7 +132,7 @@ Use restic format v2 through a version-pinned CLI adapter. This keeps encryption
 Under the configured S3 prefix, reserve `repos/shared/` for store-wide deduplication or `repos/by-source/<name>/` for per-source repositories. Bind an initialized store to its layout and repository IDs. Scope, repository ID and original source name travel with recovery records. Give each source a stable logical identity independent of container hostname and keep its file root stable across backups.
 
 1. Lock the source and staging tree. Verify the sealed input. Record the source and occurrence ID as internal restic metadata at creation. Derive [hash tags and latest](configuration.md#snapshot-selectors) from successful receipts. Never mutate a snapshot to move a reference. Keep machine-readable output separate from logs.
-2. Require zero exit status, an exact snapshot ID and a successful lookup of that snapshot and expected roots. [Restic can create a partial snapshot on exit code 3](https://restic.readthedocs.io/en/stable/040_backup.html). Exclude it from success, retention and automatic restore.
+2. Keep [anomalous candidates](operations.md#guard) on hold outside the normal publication path. Require zero exit status, an exact snapshot ID and a successful lookup of that snapshot and expected roots. [Restic can create a partial snapshot on exit code 3](https://restic.readthedocs.io/en/stable/040_backup.html). Exclude it from success, retention and automatic restore.
 3. Write a small completion receipt outside the repository under `commits/<opaque-history-id>/<run-id>.json`. Include schema version, repository ID, snapshot ID, capture interval and completion time. Keep filenames, bucket contents and secrets out of receipts. Use conditional creation and verify ambiguous acknowledgments by reading back the exact receipt. Require provider support before activation. Only matching receipts with valid snapshots count as published.
 4. Rebuild the tag window from valid receipts. Reserve unique short prefixes durably before exposing them. On a short-prefix collision, extend the new tag. Store the full ID for restore and share. A crash before publication can leave an orphan snapshot. Quarantine it for verification. Never infer success from a tag alone. If the receipt exists, validate and reconcile locally without running hooks again. An upload retry uses the same sealed stage. A capture retry is a new attempt after cleanup.
 5. Run separate [repository checks with data reads](https://restic.readthedocs.io/en/stable/045_working_with_repos.html) and periodic test restores. Reading the snapshot record alone cannot detect every missing or corrupt data pack.

@@ -25,6 +25,7 @@ sources:
     keep: {weekly: 8, monthly: 12}
 
   gitlab:
+    guard: {min_size: 1GB, max_deletion: 30%}
     limits: {bandwidth: 20MB/s, timeout: 4h, retries: 2}
     server:
       host: root@gitlab.example.org

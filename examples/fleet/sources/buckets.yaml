@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=../../../safe.schema.json
 sources:
   registry:
+    guard: {min_size: 100MB, max_deletion: 30%}
     s3: {profile: production, bucket: example-services, prefix: registry/}
     to: archive
     schedule: {every: 6h}

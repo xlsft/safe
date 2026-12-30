@@ -115,6 +115,7 @@ Each `sources.<name>` entry has one destination and one schedule. To copy the sa
 | `schedule.cron` | Five numeric cron fields in `runtime.timezone` (default UTC), for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
 | `schedule.every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
 | `limits` | Optional [per-source limits](operations.md#limits) for bandwidth, timeout and retries. |
+| `guard` | Optional [anomaly checks](operations.md#guard) for the selected files or keys. |
 | `tags` | Optional positive integer. Expose hash tags for the newest N successful snapshots of this source. Omit for all retained snapshots. |
 | `keep` | Optional archive retention rules. With neither field, retain all successful snapshots. |
 

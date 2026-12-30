@@ -93,6 +93,13 @@
         "retries": {"$ref": "#/definitions/retries"}
       }
     },
+    "guard": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "min_size": {"type": "string", "pattern": "^[1-9][0-9]*(B|KB|MB|GB|TB)$"},
+        "max_deletion": {"type": "string", "pattern": "^([0-9]|[1-9][0-9]|100)%$"}
+      }
+    },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
     "prefix": {"type": "string", "pattern": "^[^/].*/$"},
@@ -192,6 +199,7 @@
         "to": {"$ref": "#/definitions/name"},
         "schedule": {"$ref": "#/definitions/schedule"},
         "limits": {"$ref": "#/definitions/sourceLimits"},
+        "guard": {"$ref": "#/definitions/guard"},
         "tags": {"type": "integer", "minimum": 1},
         "keep": {"$ref": "#/definitions/keep"}
       }
