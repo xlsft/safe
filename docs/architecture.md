@@ -147,6 +147,8 @@ Use separate credentials for reads, writes and destructive maintenance. Object L
 
 ## Recovery drill and implementation order
 
+See [keys and disaster recovery](recovery.md) for credential boundaries.
+
 1. Compile and validate example configurations. Disallow mixed local and SSH access, overlapping buckets and destinations, and untrusted hooks.
 2. Prove the repository adapter with a small Linux tree. Back it up twice, modify one file, measure uploaded bytes and restore both versions. Reject incomplete input and disk exhaustion.
 3. Exercise SSH and hook failures. Kill the coordinator between preparation and cleanup and test the independent restart timer. Verify metadata after a clean-machine restore, including ownership, ACLs, hard links, symlinks and xattrs.

@@ -18,6 +18,7 @@
     },
     "runtime": {"$ref": "#/definitions/runtime"},
     "limits": {"$ref": "#/definitions/limits"},
+    "keychain": {"$ref": "#/definitions/keychain"},
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -59,8 +60,8 @@
       "minProperties": 1,
       "properties": {
         "timezone": {"type": "string", "pattern": "^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$"},
-        "state": {"$ref": "#/definitions/directory"},
-        "cache": {"$ref": "#/definitions/directory"},
+        "state": {"$ref": "#/definitions/absolutePath"},
+        "cache": {"$ref": "#/definitions/absolutePath"},
         "log": {
           "type": "object", "additionalProperties": false, "minProperties": 1,
           "properties": {
@@ -70,7 +71,7 @@
         }
       }
     },
-    "directory": {
+    "absolutePath": {
       "allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]
     },
     "interval": {"type": "string", "pattern": "^[1-9][0-9]*[mh]$"},
@@ -100,6 +101,22 @@
         "max_deletion": {"type": "string", "pattern": "^([0-9]|[1-9][0-9]|100)%$"}
       }
     },
+    "secret": {
+      "type": "object", "minProperties": 1, "maxProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "file": {"$ref": "#/definitions/absolutePath"},
+        "env": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "key": {"$ref": "#/definitions/name"}
+      }
+    },
+    "keychain": {
+      "type": "object", "required": ["file", "identity"], "additionalProperties": false,
+      "properties": {
+        "file": {"$ref": "#/definitions/absolutePath"},
+        "identity": {"$ref": "#/definitions/absolutePath"}
+      }
+    },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
     "prefix": {"type": "string", "pattern": "^[^/].*/$"},
@@ -112,6 +129,7 @@
       "required": ["profile", "bucket"],
       "additionalProperties": false,
       "properties": {
+        "credentials": {"$ref": "#/definitions/secret"},
         "profile": {"type": "string", "pattern": "\\S"},
         "bucket": {"type": "string", "pattern": "^[^/:\\s]+$"},
         "prefix": {"$ref": "#/definitions/prefix"},
@@ -132,12 +150,7 @@
       "properties": {
         "deduplication": {"enum": ["store", "source"], "default": "store"},
         "compression": {"enum": ["off", "auto", "max"], "default": "auto"},
-        "identity": {
-          "type": "object",
-          "required": ["file"],
-          "additionalProperties": false,
-          "properties": {"file": {"allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]}}
-        }
+        "identity": {"$ref": "#/definitions/secret"}
       }
     },
     "command": {
@@ -159,7 +172,7 @@
       "type": "object",
       "oneOf": [{"required": ["local"]}, {"required": ["host"]}],
       "if": {"required": ["local"]},
-      "then": {"not": {"anyOf": [{"required": ["user"]}, {"required": ["port"]}]}},
+      "then": {"not": {"anyOf": [{"required": ["user"]}, {"required": ["port"]}, {"required": ["identity"]}]}},
       "else": {
         "not": {
           "required": ["user"],
@@ -169,6 +182,7 @@
       "additionalProperties": false,
       "properties": {
         "hooks": {"$ref": "#/definitions/hooks"},
+        "identity": {"$ref": "#/definitions/secret"},
         "local": {"const": true},
         "host": {"type": "string", "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?@)?(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|(?=(?:[^:]*:){2})[A-Fa-f0-9:.]+(?:%[A-Za-z0-9_.-]+)?)$"},
         "user": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"},

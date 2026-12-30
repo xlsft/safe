@@ -15,6 +15,7 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `share` | Optional [download policy](sharing.md), root only | Disabled |
 | `runtime` | Optional [process settings](operations.md#runtime), root only | UTC and local defaults |
 | `limits` | [Resource budget](operations.md#limits), root only | One worker |
+| `keychain` | Optional [encrypted secrets](recovery.md#keychain), root only | File and environment references only |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 
@@ -35,6 +36,7 @@ Choose exactly one access method. Use `server: {local: true}` to read files on t
 | `local` | Literal `true` for direct reads. Cannot be combined with `host`, `user` or `port`. |
 | `host` | SSH destination, either `host` or `user@host`. The host can be a hostname, IP address or SSH alias. |
 | `user` | Optional SSH login for a bare host. Omit when using `user@host`. If neither specifies a user, SSH selects one. |
+| `identity` | Optional [secret reference](recovery.md#keychain) for one SSH key. Invalid with local access. |
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
 | `hooks` | Optional commands around capture. Omit to run neither. See [capture hooks](#capture-hooks). |
@@ -81,7 +83,8 @@ Use these shared connection fields under `sources.<name>.s3` and `stores.<name>.
 
 | Field | Meaning |
 | --- | --- |
-| `profile` | Required shared AWS configuration profile. Resolve credentials, region and any custom S3 endpoint outside YAML. |
+| `profile` | Required shared AWS configuration profile. Resolve region and endpoint here. Use profile credentials only if `credentials` is absent. |
+| `credentials` | Optional [secret reference](recovery.md#keychain) for a dedicated S3 credential set. |
 | `bucket` | Required bucket name without a scheme or path |
 | `prefix` | Optional literal key prefix ending in `/`, without a leading slash. Omit for the entire bucket. |
 
@@ -99,7 +102,7 @@ Each `stores.<name>` requires an S3 connection and a `repository` block. The con
 | --- | --- |
 | `deduplication` | `store` (default) shares one repository across sources. `source` creates a separate repository for each source. |
 | `compression` | `auto` (default), `off` or `max`. Changes apply to new writes. Existing data stays readable. |
-| `identity.file` | Required absolute path to a mounted age X25519 private identity file on the coordinator. Reject empty or unreadable secrets before capture. |
+| `identity` | Required [secret reference](recovery.md#keychain) to an age X25519 private identity for the repository. Reject empty or unreadable secrets before capture. |
 
 Deduplication is always active within a repository. Scope selects the repository layout. All sources sharing a repository share its access boundary. Use separate stores, credentials and passwords for independent trust domains. Encryption stays on even when compression is off. Keep an independent recovery identity outside the coordinator.
 
@@ -160,4 +163,4 @@ An S3 snapshot is a recoverable collection of objects observed during one scan. 
 
 Publish a snapshot only after all referenced data and its integrity checks are complete. Report failures per source. A failed run leaves earlier snapshots usable. Other sources continue on their own schedules.
 
-The [architecture proposal](architecture.md) covers staging, repository publication and clean-machine recovery. Test recovery before using Safe with real data.
+The [architecture proposal](architecture.md) covers streaming, repository publication and clean-machine recovery. Test recovery before using Safe with real data.

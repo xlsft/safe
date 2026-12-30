@@ -13,16 +13,21 @@ limits:
   timeout: 3h
   retries: 3
 
+keychain:
+  file: /var/lib/safe/keychain.age
+  identity: /run/secrets/safe.agekey
+
 stores:
   archive:
     s3:
       profile: offsite
+      credentials: {key: archive_writer}
       bucket: example-backups
       prefix: safe/
     repository:
       deduplication: store
       compression: auto
-      identity: {file: /run/secrets/archive.agekey}
+      identity: {key: archive_identity}
 
 # Optional. Only these sources may be exported by the local operator.
 share:

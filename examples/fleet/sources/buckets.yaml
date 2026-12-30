@@ -11,6 +11,7 @@ sources:
   uploads:
     s3:
       profile: production
+      credentials: {key: objects_reader}
       bucket: example-uploads
       prefix: app/
       include: [media/, docs/]

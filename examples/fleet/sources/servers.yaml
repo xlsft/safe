@@ -29,6 +29,7 @@ sources:
     limits: {bandwidth: 20MB/s, timeout: 4h, retries: 2}
     server:
       host: root@gitlab.example.org
+      identity: {key: ssh_gitlab}
       root: /
       exclude: [/var/cache, /var/tmp]
       # Example operator-managed programs on the SSH host.
