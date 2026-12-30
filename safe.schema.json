@@ -6,7 +6,7 @@
   "anyOf": [
     {"required": ["include"]},
     {"required": ["stores"]},
-    {"required": ["targets"]},
+    {"required": ["sources"]},
     {"required": ["backups"]}
   ],
   "properties": {
@@ -28,7 +28,7 @@
         "properties": {"s3": {"$ref": "#/definitions/s3"}}
       }
     },
-    "targets": {
+    "sources": {
       "type": "object",
       "minProperties": 1,
       "propertyNames": {"$ref": "#/definitions/name"},
@@ -81,11 +81,11 @@
     },
     "backup": {
       "type": "object",
-      "required": ["targets", "to"],
+      "required": ["sources", "to"],
       "additionalProperties": false,
       "oneOf": [{"required": ["cron"]}, {"required": ["every"]}],
       "properties": {
-        "targets": {
+        "sources": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,

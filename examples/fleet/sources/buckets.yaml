@@ -1,5 +1,5 @@
 # yaml-language-server: $schema=../../../safe.schema.json
-targets:
+sources:
   registry:
     s3: {profile: production, bucket: example-services, prefix: registry/}
   uploads:

@@ -12,21 +12,21 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | --- | --- | --- |
 | `version` | Integer `1`, root only | `1` |
 | `include` | Nonempty list of relative files or Go `filepath.Glob` patterns | No includes |
-| `targets` | Named sources | Required across the loaded files |
+| `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 | `backups` | Named schedules | Required across the loaded files |
 
 Resolve each pattern relative to its file, in sorted order. Reject absolute includes, parent traversal, empty matches, repeated files and cycles. Allow nested includes. Load one YAML document per file. Names match `^[a-z][a-z0-9_]{0,62}$` and are unique within their section across files. Never override duplicate definitions.
 
-Compile the entire configuration before opening connections. Reject unknown keys, duplicate keys, aliases, nulls, empty definitions and broken references. Report file, line, column and field path. For example, `backups.servers.targets[1]: unknown target "devv"`. Offline validation needs no credentials.
+Compile the entire configuration before opening connections. Reject unknown keys, duplicate keys, aliases, nulls, empty definitions and broken references. Report file, line, column and field path. For example, `backups.servers.sources[1]: unknown source "devv"`. Offline validation needs no credentials.
 
-## Targets
+## Sources
 
-Give each target exactly one source key. The first two are `server` and `s3`. A new source kind can reuse the same schedules and destinations.
+Choose exactly one input for each source, either `server` or `s3`. A new source kind can reuse the same schedules and destinations.
 
 ### Server files
 
-| Under `targets.<name>.server` | Meaning |
+| Under `sources.<name>.server` | Meaning |
 | --- | --- |
 | `host` | Required SSH hostname, address or host alias |
 | `user` | Optional SSH user, defaults to SSH configuration |
@@ -36,11 +36,11 @@ Give each target exactly one source key. The first two are `server` and `s3`. A 
 
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 
-Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Preserve ownership by numeric ID, modes, timestamps, hard links, symbolic links, ACLs and extended attributes. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the target.
+Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Preserve ownership by numeric ID, modes, timestamps, hard links, symbolic links, ACLs and extended attributes. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
 
 ### S3 objects
 
-Use the same fields under `targets.<name>.s3` and `stores.<name>.s3`. Only S3 stores are proposed for v1.
+Use the same fields under `sources.<name>.s3` and `stores.<name>.s3`. Only S3 stores are proposed for v1.
 
 | Field | Meaning |
 | --- | --- |
@@ -54,23 +54,23 @@ Each snapshot records the current keys, bytes and object metadata under the pref
 
 ## Backups
 
-Each entry under `backups.<name>` defines one schedule. A target may appear in separate entries for different destinations.
+Each entry under `backups.<name>` defines one schedule. A source may appear in separate entries for different destinations.
 
 | Field | Meaning |
 | --- | --- |
-| `targets` | Required nonempty list of unique target names |
+| `sources` | Required nonempty list of unique source names |
 | `to` | Required store name |
 | `cron` | Five numeric cron fields in UTC, for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
 | `every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
 | `keep` | Optional retention rules. Omit to retain every successful snapshot. |
 
-Choose exactly one of `cron` and `every`. A schedule with both fails validation. Keep the interval anchor across restarts. Coalesce missed ticks into one run and never overlap runs for the same backup and target.
+Choose exactly one of `cron` and `every`. A schedule with both fails validation. Keep the interval anchor across restarts. Coalesce missed ticks into one run and never overlap runs for the same backup and source.
 
-Snapshot history belongs to the store location, backup name and target name. Renaming a definition starts a new history and leaves the old one intact. Removing a definition never deletes data.
+Snapshot history belongs to the store location, backup name and source name. Renaming a definition starts a new history and leaves the old one intact. Removing a definition never deletes data.
 
 ### Retention
 
-Each specified count must be a positive integer. An empty `keep` is invalid. Apply rules per target to completed snapshots, using completion time in UTC.
+Each specified count must be a positive integer. An empty `keep` is invalid. Apply rules per source to completed snapshots, using completion time in UTC.
 
 | Rule | Select |
 | --- | --- |
@@ -88,6 +88,6 @@ A server snapshot is a file tree. It contains no partition table or boot sector.
 
 An S3 snapshot is a recoverable collection of objects observed during one scan. Concurrent writes prevent a guarantee of a single instant across all keys. Pin object versions where available or use conditional reads. Fail on detected changes that cannot be resolved safely.
 
-Publish a snapshot only after all referenced data and its integrity checks are complete. A failed target leaves its previous snapshots usable and does not cancel independent targets. Report partial failure for the run. Never assume that all targets in a backup share one recovery timestamp.
+Publish a snapshot only after all referenced data and its integrity checks are complete. A failed source leaves its previous snapshots usable and does not cancel independent sources. Report partial failure for the run. Never assume that all sources in a backup share one recovery timestamp.
 
 The archive format, encryption key management and restore commands remain open design decisions. Decide them and test recovery before using Safe with real data.

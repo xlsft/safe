@@ -1,5 +1,5 @@
 # yaml-language-server: $schema=../../../safe.schema.json
-targets:
+sources:
   web:
     server: {host: web.example.org}
   dev:

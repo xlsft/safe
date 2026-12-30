@@ -3,7 +3,7 @@ stores:
   archive:
     s3: {profile: offsite, bucket: example-backups}
 
-targets:
+sources:
   web:
     server: {host: web.example.org}
   uploads:
@@ -11,13 +11,13 @@ targets:
 
 backups:
   nightly:
-    targets: [web]
+    sources: [web]
     to: archive
     cron: "0 2 * * *"
     keep: {daily: 14, weekly: 8, monthly: 12}
 
   frequent:
-    targets: [uploads]
+    sources: [uploads]
     to: archive
     every: 6h
     keep: {last: 8, daily: 30}

@@ -9,7 +9,7 @@ stores:
   archive:
     s3: {profile: offsite, bucket: example-backups}
 
-targets:
+sources:
   web:
     server: {host: web.example.org}
   uploads:
@@ -17,22 +17,22 @@ targets:
 
 backups:
   nightly:
-    targets: [web]
+    sources: [web]
     to: archive
     cron: "0 2 * * *"
     keep: {daily: 14, weekly: 8, monthly: 12}
 
   frequent:
-    targets: [uploads]
+    sources: [uploads]
     to: archive
     every: 6h
     keep: {last: 8, daily: 30}
 ```
 
-- **Targets** describe what to read. A server starts at `/` over SSH. An S3 target covers a bucket or a prefix.
+- **Sources** describe what to read. A server starts at `/` over SSH. An S3 source covers a bucket or a prefix.
 - **Stores** describe where to write. Use a separate S3 account and keep credentials outside YAML.
-- **Backups** group targets that share a schedule, destination and retention policy. Each target has its own recovery history.
+- **Backups** group sources that share a schedule, destination and retention policy. Each source has its own recovery history.
 
 The example runs at 02:00 UTC for the server and every six hours for uploads. Deleting a source object leaves earlier snapshots intact. A file walk of a running database needs extra care. See [consistency limits](docs/configuration.md#consistency-and-recovery).
 
-Start with [one file](safe.yaml) or [a fleet with separate target files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md).
+Start with [one file](safe.yaml) or [a fleet with separate source files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md).
