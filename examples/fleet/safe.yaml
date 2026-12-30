@@ -54,6 +54,7 @@ stores:
       schedule: {cron: "0 5 * * 0"}
       parts: 4
     repository:
+      block: 4MiB
       deduplication: store
       compression: auto
       identity: {key: archive_identity}

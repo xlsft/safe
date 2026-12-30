@@ -223,6 +223,7 @@
       "required": ["identity"],
       "additionalProperties": false,
       "properties": {
+        "block": {"enum": ["1MiB", "2MiB", "4MiB", "8MiB", "16MiB", "32MiB", "64MiB"], "default": "8MiB"},
         "deduplication": {"enum": ["store", "source"], "default": "store"},
         "compression": {"enum": ["off", "auto", "max"], "default": "auto"},
         "identity": {"$ref": "#/definitions/secret"}

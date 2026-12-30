@@ -103,6 +103,7 @@ Each `stores.<name>` requires an S3 connection and a `repository` block. An opti
 
 | Under `stores.<name>.repository` | Meaning |
 | --- | --- |
+| `block` | Size of new blocks in this store. Choose `1MiB`, `2MiB`, `4MiB`, `8MiB` (default), `16MiB`, `32MiB` or `64MiB`. Smaller blocks reduce working memory and increase S3 requests. |
 | `deduplication` | `store` (default) shares one repository across sources. `source` creates a separate repository for each source. |
 | `compression` | `auto` (default), `off` or `max`. Changes apply to new writes. Existing data stays readable. |
 | `identity` | Required [secret reference](recovery.md#keychain) to an age X25519 private identity for the repository. Reject empty or unreadable secrets before capture. |
