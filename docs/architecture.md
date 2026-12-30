@@ -111,11 +111,12 @@ For SSH, use the system OpenSSH client with host verification, batch mode and ag
 
 ## Safe v1 in S3
 
-The Go engine owns the format. Use the AWS SDK for Go v2, bounded I/O and maintained encryption libraries. The layout below is relative to a dedicated store prefix. An explicit init creates a unique repository ID. Share the scope for `deduplication: store`, or isolate one scope per source for `source`. The store descriptor binds these choices. Refuse unrecognized versions and identity or scope mismatches.
+The Go engine owns the format. Use the AWS SDK for Go v2, bounded I/O and maintained encryption libraries. The layout below is relative to a dedicated store prefix. An explicit init creates a unique repository ID. Share the scope for `deduplication: store`, or isolate one scope per source for `source`. Seal each keyset to the worker and, when configured, the offline [recovery recipient](recovery.md#loss-of-the-coordinator). The store descriptor binds these choices. Refuse unrecognized versions and identity or scope mismatches.
 
 ```text
 v1/store.json                         public format and repository ID
 v1/keys/<generation>.age              encrypted repository keyset
+v1/recovery/<generation>.age          optional offline recovery bundle
 v1/<scope>/blocks/<shard>/<id>        encrypted content
 v1/<scope>/manifests/<id>             encrypted pages and root
 v1/<scope>/commits/<history>/<run>    immutable completion receipt

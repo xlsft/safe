@@ -17,6 +17,11 @@ keychain:
   file: /var/lib/safe/keychain.age
   identity: /run/secrets/safe.agekey
 
+recovery:
+  to: archive
+  recipient: /etc/safe/recovery.pub
+  keychain: true
+
 stores:
   archive:
     s3:

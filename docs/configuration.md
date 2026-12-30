@@ -16,6 +16,7 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `runtime` | Optional [process settings](operations.md#runtime), root only | UTC and local defaults |
 | `limits` | [Resource budget](operations.md#limits), root only | One worker |
 | `keychain` | Optional [encrypted secrets](recovery.md#keychain), root only | File and environment references only |
+| `recovery` | Optional [offline recovery](recovery.md#loss-of-the-coordinator), root only | Manual recovery material |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 

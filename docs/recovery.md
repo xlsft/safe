@@ -15,3 +15,34 @@ Every secret reference selects exactly one source, for example `{file: /run/secr
 Use the maintained [age Go library](https://pkg.go.dev/filippo.io/age) for the encrypted bundle and key envelopes. Load only for authorized operations. Replace bundles atomically after verification. Never return secret values through logs, plans, metrics, notifications, hooks, command arguments or downloads. Local key management uses an operator terminal or protected stdin. Never expose it on the public gateway.
 
 A stolen encrypted file alone should be insufficient. A running worker must be able to use its keys. Compromise of that worker can expose them. Enforce least privilege on each target, using a restricted account and [OpenSSH forced commands](https://man.openbsd.org/sshd.8) where possible. A read-only forced command cannot also run arbitrary hooks. Use an audited allowlist for specific scripts. Storing an unrestricted root key in a keychain leaves its remote privileges unchanged.
+
+## Loss of the coordinator
+
+Assume the server, all local volumes, the SSH agent, Safe configuration and the local unlock key are gone. The independent S3 account and an offline operator identity survive. The following policy is optional. Omitting it requires the operator to preserve the repository identity by other means.
+
+```yaml
+recovery:
+  to: archive
+  recipient: /etc/safe/recovery.pub
+  keychain: true
+```
+
+- `to` selects an existing store for the bootstrap bundle. Store it directly under `v1/recovery/<generation>.age`, outside the snapshot graph and normal pruning.
+- `recipient` is an absolute path to one **public** age recipient on the worker. Generate the pair independently. Keep the private identity off the worker and out of its backups. Seal every store's repository keyset to both its working identity and this recipient. Either can unlock it. No second copy of the payload is needed.
+- `keychain` defaults to false. True requires an enabled keychain and explicitly allows its entries, including any SSH, notification and S3 secrets, to be re-encrypted to the offline recipient. It never exports the worker's unlock key. Without this option reissue credentials to resume backups. File and environment secrets outside the keychain, external scripts, profile files and SSH agent identities are never copied automatically.
+
+### While the installation is healthy
+
+1. Retain an offline record of each S3 endpoint, region, bucket, prefix, repository ID, expected recipient fingerprint, compatible image digest and independently usable S3 account recovery method. Keep MFA recovery codes and the offline private identity independently protected. Test a fresh read-only session. Credentials inside a lost keychain cannot be the only way into S3.
+2. Publish and read back the key envelope before committing data under it. Adding recovery later requires an explicit rewrap of every key generation still referenced by retained data. Verify access from an isolated machine before retiring any key. Rotating a password or recipient cannot revoke already captured key material.
+3. Export a versioned bundle on initialization and after config, keychain or repository identity changes. Include resolved configuration and includes, store descriptors, profile names, required external dependencies, trusted host fingerprints and optional secret entries. Encrypt before upload. Require an acknowledged bundle before activating changed credentials. Keep the previous generation. An outage leaves the previous plan in effect and triggers an alarm.
+4. Public-key encryption alone cannot establish who produced a bundle. Record a trusted generation ID and digest independently, for example through an operator-controlled offline export. Treat unverified newer bundles as untrusted input. Never execute restored hooks or enable sharing automatically.
+
+### On a clean machine
+
+1. Use the offline S3 access method. Retrieve the pinned key envelope and verify the store descriptor against the external record. Open it with the offline identity on a trusted recovery machine. The private key stays off the replacement worker.
+2. For data only, use the proposed `safe recover` read-only mode to list receipts, check a selected snapshot and restore files or objects to an empty destination. The bootstrap bundle and source hosts are unnecessary for this path.
+3. To rebuild scheduling, retrieve and validate the encrypted bootstrap bundle. Inspect the plan offline. Generate a new worker identity, rewrap repository keys and provision a new local keychain. Restore authorized entries or issue fresh ones. Recreate external mounts, profiles, SSH trust and hooks. If compromise is suspected, rotate credentials at their issuers before reconnecting.
+4. Fence the old worker. Reconcile holds and any interrupted service stops on each host. Rebuild tags from the store. Verify a fresh backup and restore before enabling prune, hooks or the public gateway. Old download links remain invalid.
+
+Test both paths without access to the original disk. Losing all decrypting identities makes recovery impossible. Losing the store itself requires a second independently retained copy. Object Lock remains optional and under the operator's control.

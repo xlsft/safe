@@ -8,6 +8,16 @@
     {"required": ["stores"]},
     {"required": ["sources"]}
   ],
+  "if": {
+    "required": ["recovery"],
+    "properties": {
+      "recovery": {
+        "type": "object", "required": ["keychain"],
+        "properties": {"keychain": {"const": true}}
+      }
+    }
+  },
+  "then": {"required": ["keychain"]},
   "properties": {
     "version": {"const": 1},
     "include": {
@@ -19,6 +29,7 @@
     "runtime": {"$ref": "#/definitions/runtime"},
     "limits": {"$ref": "#/definitions/limits"},
     "keychain": {"$ref": "#/definitions/keychain"},
+    "recovery": {"$ref": "#/definitions/recovery"},
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -115,6 +126,14 @@
       "properties": {
         "file": {"$ref": "#/definitions/absolutePath"},
         "identity": {"$ref": "#/definitions/absolutePath"}
+      }
+    },
+    "recovery": {
+      "type": "object", "required": ["to", "recipient"], "additionalProperties": false,
+      "properties": {
+        "to": {"$ref": "#/definitions/name"},
+        "recipient": {"$ref": "#/definitions/absolutePath"},
+        "keychain": {"type": "boolean", "default": false}
       }
     },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
