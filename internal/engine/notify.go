@@ -27,7 +27,7 @@ func (a *App) enqueue(v event.Event) {
 		b, _ := json.Marshal(v)
 		path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID))
 		files, _ := os.ReadDir(dir)
-		if len(files) >= 256 || Disk(c) != nil || secret.Atomic(path, b, true) != nil {
+		if len(files) >= 256 || Disk(c) != nil || writeState(c, path, b, true) != nil {
 			a.metrics.add("safe_integration_dropped_total", name, 1)
 			slog.Warn("delivery queue full or unavailable", "integration", name)
 		}

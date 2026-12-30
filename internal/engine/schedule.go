@@ -36,7 +36,7 @@ func (t tick) save(c *config.Config) error {
 	if e != nil {
 		return e
 	}
-	return secret.Atomic(filepath.Join(c.Runtime.State, "ticks", t.Key+".json"), b, false)
+	return writeState(c, filepath.Join(c.Runtime.State, "ticks", t.Key+".json"), b, false)
 }
 func (t *tick) advance(s config.Schedule, now time.Time) error {
 	if s.Every != "" {
@@ -112,6 +112,9 @@ func (a *App) Serve(parent context.Context) error {
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	c := a.Config()
+	if e := reclaim(c); e != nil {
+		return e
+	}
 	if e := Disk(c); e != nil {
 		return e
 	}

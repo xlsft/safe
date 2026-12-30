@@ -211,7 +211,7 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	}
 	if len(v.Hooks.After) > 0 {
 		raw, _ := json.Marshal(v)
-		if e := secret.Atomic(journal, raw, true); e != nil {
+		if e := writeState(c, journal, raw, true); e != nil {
 			return e
 		}
 		defer func() {

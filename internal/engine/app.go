@@ -115,7 +115,17 @@ func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rat
 	if e != nil {
 		return nil, nil, e
 	}
-	client.Wait = a.wait(lim)
+	wait := a.wait(lim)
+	last := time.Now()
+	client.Wait = func(ctx context.Context, n int) error {
+		if time.Since(last) > time.Second {
+			if e := Disk(c); e != nil {
+				return e
+			}
+			last = time.Now()
+		}
+		return wait(ctx, n)
+	}
 	return client, id, nil
 }
 func (a *App) repository(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*repo.Repo, error) {

@@ -74,7 +74,7 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		if e != nil {
 			return e
 		}
-		return secret.Atomic(path, b, false)
+		return writeState(c, path, b, false)
 	}
 	state.Failed = true
 	if e = save(); e != nil {

@@ -10,6 +10,7 @@ func TestIntervalAnchor(t *testing.T) {
 	c := &config.Config{}
 	c.Defaults()
 	c.Runtime.State = t.TempDir()
+	c.Runtime.Cache = t.TempDir()
 	start := time.Date(2026, 2, 1, 1, 2, 3, 0, time.UTC)
 	s := config.Schedule{Every: "6h"}
 	job, e := loadTick(c, "run-test", s, start)
