@@ -15,6 +15,8 @@ import (
 type Config struct {
 	original []byte
 	Version  int
+	Node     *Node
+	Receive  map[string]Receiver
 	Runtime  Runtime
 	Limits   Limits
 	Keychain struct{ File, Identity string }
@@ -30,6 +32,14 @@ type Config struct {
 	Stores       map[string]Store
 	Sources      map[string]Source
 	Integrations map[string]Integration
+}
+type Node struct{ Name, Listen, Network, Parent string }
+type Receiver struct {
+	To          string
+	Allow       []string
+	Concurrency int
+	Restore     string
+	Maintenance Secret
 }
 type Runtime struct {
 	Timezone, State, Cache string
@@ -63,6 +73,7 @@ type Source struct {
 	Server   *Server
 	S3       *S3
 	To       string
+	Parent   string `json:"-"`
 	Schedule Schedule
 	Tags     int
 	Keep     map[string]int
@@ -155,6 +166,12 @@ func (c *Config) Defaults() {
 	def(&l.Timeout, "3h")
 	def(&l.Disk.Max, "256MiB")
 	def(&l.Disk.Reserve, "512MiB")
+	for k, v := range c.Receive {
+		if v.Concurrency == 0 {
+			v.Concurrency = 1
+		}
+		c.Receive[k] = v
+	}
 	for k, v := range c.Stores {
 		def(&v.Repository.Block, "8MiB")
 		def(&v.Repository.Compression, "auto")

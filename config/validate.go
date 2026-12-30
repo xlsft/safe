@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -21,6 +22,36 @@ func validURL(s string) bool {
 	return true
 }
 func (c *Config) Validate() error {
+	routes := map[string]bool{}
+	if n := c.Node; n != nil {
+		if n.Listen != "" {
+			_, port, e := net.SplitHostPort(n.Listen)
+			v, _ := strconv.Atoi(port)
+			if e != nil || v < 1 || v > 65535 {
+				return fmt.Errorf("node.listen: invalid address")
+			}
+		}
+		if (n.Network == "") != (n.Parent == "") || n.Name == n.Parent {
+			return fmt.Errorf("node: specify network and a distinct parent together")
+		}
+	}
+	for name, v := range c.Receive {
+		if c.Node == nil || c.Node.Listen == "" {
+			return fmt.Errorf("receive: node.listen required")
+		}
+		if _, ok := c.Stores[v.To]; !ok {
+			return fmt.Errorf("receive.%s: unknown store", name)
+		}
+		if v.Restore != "" && (v.Restore == "/" || filepath.Clean(v.Restore) != v.Restore) {
+			return fmt.Errorf("receive.%s: unsafe restore root", name)
+		}
+		for _, k := range v.Allow {
+			if routes[k] || strings.HasPrefix(k, c.Node.Name+"/") {
+				return fmt.Errorf("receive.%s: duplicate or self route %s", name, k)
+			}
+			routes[k] = true
+		}
+	}
 	r := c.Runtime
 	if _, e := time.LoadLocation(r.Timezone); e != nil {
 		return fmt.Errorf("runtime.timezone: unknown zone")
@@ -47,7 +78,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("share.url: invalid origin")
 		}
 		for i, k := range c.Share.Sources {
-			if _, ok := c.Sources[k]; !ok {
+			if _, ok := c.Sources[k]; !ok && !routes[k] {
 				return fmt.Errorf("share.sources.%d: unknown source %q", i, k)
 			}
 		}
@@ -82,7 +113,11 @@ func (c *Config) Validate() error {
 	}
 	for k, s := range c.Sources {
 		f := func(key, msg string) error { return fmt.Errorf("sources.%s.%s: %s", k, key, msg) }
-		if _, ok := c.Stores[s.To]; !ok {
+		if s.Parent != "" {
+			if c.Node == nil || c.Node.Parent == "" || s.To != "" {
+				return f("to", "requires node.network and node.parent without a local destination")
+			}
+		} else if _, ok := c.Stores[s.To]; !ok {
 			return f("to", "unknown store "+s.To)
 		}
 		if _, e := s.Schedule.Next(now); e != nil {

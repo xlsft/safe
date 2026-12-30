@@ -7,7 +7,8 @@
     {"required": ["include"]},
     {"required": ["integrations"]},
     {"required": ["stores"]},
-    {"required": ["sources"]}
+    {"required": ["sources"]},
+    {"required": ["node"]}
   ],
   "properties": {
     "version": {"const": 1},
@@ -23,6 +24,29 @@
     "recovery": {"$ref": "#/definitions/recovery"},
     "integrations": {"$ref": "#/definitions/integrations"},
     "metrics": {"$ref": "#/definitions/metrics"},
+    "node": {
+      "type": "object", "required": ["name"], "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/definitions/name"},
+        "listen": {"type": "string", "minLength": 1},
+        "network": {"$ref": "#/definitions/name"},
+        "parent": {"$ref": "#/definitions/name"}
+      }
+    },
+    "receive": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {
+        "type": "object", "required": ["to", "allow"], "additionalProperties": false,
+        "properties": {
+          "to": {"$ref": "#/definitions/name"},
+          "allow": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/definitions/remote"}},
+          "concurrency": {"type": "integer", "minimum": 1, "maximum": 128},
+          "restore": {"$ref": "#/definitions/absolutePath"},
+          "maintenance": {"$ref": "#/definitions/secret"}
+        }
+      }
+    },
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -32,7 +56,7 @@
         "ttl": {"type": "string", "pattern": "^(([1-9]|1[0-9]|2[0-4])h|([1-9][0-9]{0,2}|1[0-3][0-9]{2}|14[0-3][0-9]|1440)m)$"},
         "sources": {
           "type": "array", "minItems": 1, "uniqueItems": true,
-          "items": {"$ref": "#/definitions/name"}
+          "items": {"oneOf": [{"$ref": "#/definitions/name"}, {"$ref": "#/definitions/remote"}]}
         }
       }
     },
@@ -190,6 +214,7 @@
       }
     },
     "space": {"type": "string", "pattern": "^[1-9][0-9]*(MiB|GiB)$"},
+    "remote": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}/[a-z][a-z0-9_]{0,62}$"},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
     "prefix": {"type": "string", "pattern": "^[^/].*/$"},
@@ -284,7 +309,11 @@
       "properties": {
         "server": {"$ref": "#/definitions/server"},
         "s3": {"$ref": "#/definitions/s3"},
-        "to": {"$ref": "#/definitions/name"},
+        "to": {"oneOf": [
+          {"$ref": "#/definitions/name"},
+          {"type": "object", "required": ["parent"], "additionalProperties": false,
+           "properties": {"parent": {"$ref": "#/definitions/name"}}}
+        ]},
         "schedule": {"$ref": "#/definitions/schedule"},
         "limits": {"$ref": "#/definitions/sourceLimits"},
         "guard": {"$ref": "#/definitions/guard"},
