@@ -1,8 +1,13 @@
 # Safe
 
-Schedule server file backups and S3 bucket snapshots in YAML. Keep encrypted, deduplicated snapshots in an independent S3 store. The proposed Go engine owns the storage format and restore path.
+Schedule server file backups and S3 bucket snapshots in YAML. Keep encrypted, deduplicated snapshots in an independent S3 store. The Go engine owns the storage format and restore path.
 
-**Design draft.** This repository describes the proposed configuration for a small Go application. There is no backup or restore executable yet.
+**Pre-release.** Build the CLI with `go build -o safe ./cmd/safe` or embed `github.com/xlsft/safe`. Read the [deployment and recovery guide](docs/runbook.md) before using the image. Run a clean-host recovery drill on test data first.
+
+```sh
+go run ./cmd/safe validate -c examples/fleet/safe.yaml
+docker run --rm ghcr.io/xlsft/safe:edge version
+```
 
 ```yaml
 stores:

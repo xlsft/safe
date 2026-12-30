@@ -2,7 +2,7 @@
 
 **Accepted design for v1.** The examples describe the intended behavior of Safe.
 
-The [editor schema](../safe.schema.json) checks the structure of each file, including partial files. The proposed Go loader would also resolve includes and references, validate cron ranges and check paths after normalization.
+The [editor schema](../safe.schema.json) checks the structure of each file, including partial files. The Go loader also resolves includes and references, validates cron ranges and checks paths after normalization.
 
 ## Files
 

@@ -10,7 +10,7 @@ Start with one operator, four Linux servers, several S3 buckets and one independ
 
 ## Docker and embedded Go
 
-The primary distribution is a versioned multi-architecture image at `ghcr.io/xlsft/safe` for Linux amd64 and arm64. Publish the Go module `github.com/xlsft/safe` from the same release tag. Neither artifact exists yet.
+The primary distribution is a versioned multi-architecture image at `ghcr.io/xlsft/safe` for Linux amd64 and arm64. Publish the Go module `github.com/xlsft/safe` from the same release tag. The current development image uses the `edge` tag. See the [runbook](runbook.md) for implemented behavior and limitations.
 
 The image bundles Safe, the OpenSSH client, time zone data and CA certificates. One Go engine reads sources, persists encrypted objects and restores them directly. Ship a read-only root filesystem, a private writable state volume, read-only configuration and separate secret mounts. Validate tool capabilities at startup. Pin deployed images by digest. Expose no listener by default. An optional private [metrics endpoint](operations.md#metrics) is separate from the gateway. Never require the Docker socket or privileged mode by default.
 
@@ -18,7 +18,7 @@ An optional [download gateway](sharing.md) uses a separate process from the same
 
 The host running Docker can itself be an SSH source. This is the simplest approach for host-side hooks. For direct access, bind the intended tree under `/host`, set `root: /host`, validate [recursive read-only mounts](https://docs.docker.com/engine/storage/bind-mounts/) and fail closed on missing mounts or unreadable files. A process inside a container cannot assume its root is the host. Exclude the state volume's backing path, mounted secrets, active sockets and caches from self-backup. If their locations cannot be established, refuse capture until the operator supplies safe paths. A read-only mount can still disclose all readable host credentials.
 
-### Proposed public API
+### Embedded API
 
 ```go
 cfg, err := config.Load("safe.yaml")
@@ -35,7 +35,7 @@ return app.Serve(ctx)
 
 `app.Reload(ctx, cfg)` replaces the plan using the same checks as SIGHUP. `Open` validates options and injects dependencies. It never starts timers, runs hooks or creates a repository. A host application can call `app.Run(ctx, "web")` directly without starting `Serve`. CLI commands and Go methods return the same typed run IDs, snapshot IDs and errors. An embedded application needs OpenSSH only for SSH sources and user executables only for configured hooks. It can provide credential resolvers and an event sink without setting process-global environment variables. Require an explicit opt-in (`--allow-hooks` or `Options.AllowHooks`) for trusted configurations. Reject configured hooks when disabled.
 
-| Proposed CLI | Go entry point | Effect |
+| CLI | Go entry point | Effect |
 | --- | --- | --- |
 | `safe validate` | `config.Load` | Compile offline |
 | `safe plan web` | `app.Plan` | Inspect access and mount selection without hooks or writes |
