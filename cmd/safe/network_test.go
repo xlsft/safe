@@ -56,8 +56,12 @@ sources:
 	rejected(t, "node", "add", "bad")
 	rejected(t, "network", "create", "new")
 	token := invoke(t, "network", "create", "demo", "-c", "parent.yaml")
+	var vault network.Reply
+	must(t, json.Unmarshal(invoke(t, "network", "identity", "-c", "parent.yaml"), &vault))
 	stdin(t, string(token))
-	invoke(t, "login", "https://"+addr)
+	rejected(t, "login", "https://"+addr, "--pin", "wrong")
+	stdin(t, string(token))
+	invoke(t, "login", "https://"+addr, "--pin", vault.Device)
 	if string(invoke(t, "network", "ls")) != "[\"demo\"]\n" {
 		t.Fatal("client profiles")
 	}
@@ -67,7 +71,7 @@ sources:
 	must(t, json.Unmarshal(invoke(t, "network", "identity", "-c", "child.yaml"), &r))
 	ticket := invoke(t, "network", "invite", "web", "--id", r.Device)
 	stdin(t, string(ticket))
-	invoke(t, "network", "join", "-c", "child.yaml")
+	invoke(t, "network", "join", "-c", "child.yaml", "--pin", vault.Device)
 	invoke(t, "nodes")
 	invoke(t, "run", "tree", "-c", "child.yaml")
 	invoke(t, "status", "web/tree")

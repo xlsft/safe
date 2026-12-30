@@ -105,6 +105,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	fs.StringVar(&nf.on, "on", "", "resource scope")
 	fs.StringVar(&nf.allow, "allow", "", "comma-separated permissions")
 	fs.StringVar(&nf.device, "id", "", "node fingerprint")
+	fs.StringVar(&nf.pin, "pin", "", "expected parent device fingerprint")
 	fs.StringVar(&nf.profile, "network", "", "network profile")
 	fs.StringVar(&nf.access, "access", "30d", "membership lifetime")
 	fs.BoolVar(&nf.remote, "remote", false, "use selected network")

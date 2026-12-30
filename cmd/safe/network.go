@@ -39,19 +39,26 @@ func clientFiles() (secret.Chain, string, error) {
 	}
 	return secret.Chain{File: filepath.Join(dir, "client.age"), Key: key}, dir, nil
 }
-func tokenInput() (string, error) {
+func tokenInput(pin string) (string, error) {
 	fd := int(os.Stdin.Fd())
 	if term.IsTerminal(fd) {
 		fmt.Fprint(os.Stderr, "Invitation: ")
 		b, e := term.ReadPassword(fd)
 		fmt.Fprintln(os.Stderr)
-		return strings.TrimSpace(string(b)), e
+		return verified(b, e, pin)
 	}
 	b, e := secret.Read(os.Stdin, 16<<10)
-	return strings.TrimSpace(string(b)), e
+	return verified(b, e, pin)
 }
-func saveLogin(ctx context.Context, endpoint string, out io.Writer) error {
-	token, e := tokenInput()
+func verified(b []byte, e error, pin string) (string, error) {
+	token := strings.TrimSpace(string(b))
+	if e == nil && pin != "" {
+		e = network.CheckTicket(token, pin)
+	}
+	return token, e
+}
+func saveLogin(ctx context.Context, endpoint, pin string, out io.Writer) error {
+	token, e := tokenInput(pin)
 	if e != nil {
 		return e
 	}
@@ -145,8 +152,8 @@ func accessDuration(s string) (time.Duration, error) {
 }
 
 type netFlags struct {
-	on, allow, device, access, profile string
-	remote                             bool
+	on, allow, device, access, profile, pin string
+	remote                                  bool
 }
 
 func (f netFlags) handles(cmd, first string) bool {
@@ -163,7 +170,7 @@ func (f netFlags) handles(cmd, first string) bool {
 func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg func(int) string, path, ttl, sub, into string, all, apply bool) error {
 	first := arg(0)
 	if cmd == "login" {
-		return saveLogin(ctx, first, out)
+		return saveLogin(ctx, first, f.pin, out)
 	}
 	if cmd == "network" && (first == "ls" || first == "use") {
 		return profiles(first, arg(1), out)
@@ -198,7 +205,7 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 			}
 			c = network.Local(cfg)
 			if first == "join" {
-				q.Token, e = tokenInput()
+				q.Token, e = tokenInput(f.pin)
 				if e != nil {
 					return e
 				}

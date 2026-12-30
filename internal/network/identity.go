@@ -70,6 +70,24 @@ type Client struct {
 	http *http.Client
 }
 
+// CheckTicket verifies an out-of-band fingerprint before contacting a host.
+// The ticket itself is still a secret even when the fingerprint is public.
+func CheckTicket(ticket, pin string) error {
+	var t Ticket
+	if decode(ticket, &t) != nil {
+		return denied
+	}
+	cert, e := x509.ParseCertificate(t.Certificate)
+	if e != nil {
+		return denied
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok || hash(pub) != pin {
+		return denied
+	}
+	return nil
+}
+
 func Connect(p Profile, id Identity) (*Client, error) {
 	u, e := url.Parse(p.URL)
 	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || !id.valid() || !nameRE.MatchString(p.Network) || !nameRE.MatchString(p.Parent) {
