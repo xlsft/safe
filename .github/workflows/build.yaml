@@ -31,6 +31,20 @@ jobs:
         with:
           go-version-file: go.mod
       - run: VERSION="$GITHUB_SHA" sh scripts/build.sh
+      - name: Round trip a 48 MiB tree on an 8 MiB worker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moto"
+          . "$RUNNER_TEMP/moto/bin/activate"
+          pip install --quiet 'moto[server,s3]==5.2.7'
+          moto_server -H 127.0.0.1 -p 15983 > "$RUNNER_TEMP/moto.log" 2>&1 &
+          trap 'kill "$!" || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:15983/
+          AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test aws --endpoint-url http://127.0.0.1:15983 --region us-east-1 s3 mb s3://safe-loop-test
+          SAFE_TEST_S3=http://127.0.0.1:15983 go test -count=1 -run TestS3RoundTrip .
+          docker build -f Dockerfile -t safe-smoke dist
+          docker run --rm -i --read-only --network host --memory 256m \
+            --tmpfs /small:size=8m,mode=1777 --tmpfs /source:size=56m,mode=1777 \
+            --tmpfs /output:size=56m,mode=1777 --entrypoint /bin/sh safe-smoke < scripts/small-disk.sh
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Build and publish GHCR image
