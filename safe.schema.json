@@ -24,7 +24,7 @@
         "type": "object",
         "required": ["s3"],
         "additionalProperties": false,
-        "properties": {"s3": {"$ref": "#/definitions/s3"}}
+        "properties": {"s3": {"$ref": "#/definitions/destination"}}
       }
     },
     "sources": {
@@ -37,6 +37,11 @@
   "definitions": {
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
+    "prefix": {"type": "string", "pattern": "^[^/].*/$"},
+    "prefixes": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"$ref": "#/definitions/prefix"}
+    },
     "s3": {
       "type": "object",
       "required": ["profile", "bucket"],
@@ -44,8 +49,16 @@
       "properties": {
         "profile": {"type": "string", "pattern": "\\S"},
         "bucket": {"type": "string", "pattern": "^[^/:\\s]+$"},
-        "prefix": {"type": "string", "pattern": "^[^/].*/$"}
+        "prefix": {"$ref": "#/definitions/prefix"},
+        "include": {"$ref": "#/definitions/prefixes"},
+        "exclude": {"$ref": "#/definitions/prefixes"}
       }
+    },
+    "destination": {
+      "allOf": [
+        {"$ref": "#/definitions/s3"},
+        {"type": "object", "not": {"anyOf": [{"required": ["include"]}, {"required": ["exclude"]}]}}
+      ]
     },
     "command": {
       "type": "array",
@@ -81,8 +94,15 @@
         "user": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"},
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "root": {"$ref": "#/definitions/path"},
+        "include": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/definitions/path"}
+        },
         "exclude": {
           "type": "array",
+          "minItems": 1,
           "uniqueItems": true,
           "items": {"allOf": [{"$ref": "#/definitions/path"}, {"not": {"const": "/"}}]}
         }

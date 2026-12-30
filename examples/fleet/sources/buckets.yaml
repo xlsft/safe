@@ -7,7 +7,12 @@ sources:
     keep: {last: 8, daily: 30, monthly: 12}
 
   uploads:
-    s3: {profile: production, bucket: example-uploads}
+    s3:
+      profile: production
+      bucket: example-uploads
+      prefix: app/
+      include: [media/, docs/]
+      exclude: [media/tmp/]
     to: archive
     schedule: {every: 6h}
     keep: {last: 8, daily: 30, monthly: 12}

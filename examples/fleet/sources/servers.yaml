@@ -13,7 +13,10 @@ sources:
     keep: {daily: 14, weekly: 8, monthly: 12}
 
   proxy:
-    server: {host: proxy.example.org}
+    server:
+      host: proxy.example.org
+      include: [/etc, /srv, /root/services]
+      exclude: [/srv/cache, /srv/logs]
     to: archive
     schedule: {cron: "0 2 * * *"}
     keep: {daily: 14, weekly: 8, monthly: 12}

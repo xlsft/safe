@@ -35,7 +35,12 @@ Choose exactly one access method. Use `server: {local: true}` to read files on t
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
 | `hooks` | Optional commands around capture. Omit to run neither. See [capture hooks](#capture-hooks). |
-| `exclude` | Optional list of distinct absolute paths relative to the selected root, default none. Each excludes the named entry and descendants. No globs. |
+| `include` | Optional nonempty list of distinct paths anchored at the selected root. Omit to take the entire tree. |
+| `exclude` | Optional nonempty list of distinct paths to omit from the selection. Defaults to no additional exclusions. |
+
+Match a file or a directory and its descendants at path boundaries. With `root: /host`, `include: [/srv]` and `exclude: [/srv/logs]`, Safe reads `/host/srv/data`, skips `/host/srv/logs` and still includes `/host/srv/logstash`. Walk necessary ancestors without including their siblings. Do not follow symlink components to resolve filters. Missing explicit includes fail the run. An absent exclusion is harmless.
+
+Exclusions win regardless of order. Reject relative paths, traversal, globs and a selection entirely masked by exclusions. Apply mandatory mount and self-exclusion rules even when explicitly included. The top-level `include` loads YAML files and is independent of these filters.
 
 Local reads use the process identity and mount namespace. In a container, mount the intended host tree read-only and use an explicit root such as `server: {local: true, root: /host}`. An exclusion of `/var/tmp` then skips `/host/var/tmp`. Check the mount before scanning. The container's own root is a different tree.
 
@@ -69,13 +74,15 @@ The example assumes a prepared mount. Its preparation script must verify the exp
 
 ### S3 objects
 
-Use the same fields under `sources.<name>.s3` and `stores.<name>.s3`. Only S3 stores are proposed for v1.
+Use these shared connection fields under `sources.<name>.s3` and `stores.<name>.s3`. Only S3 stores are proposed for v1.
 
 | Field | Meaning |
 | --- | --- |
 | `profile` | Required shared AWS configuration profile. Resolve credentials, region and any custom S3 endpoint outside YAML. |
 | `bucket` | Required bucket name without a scheme or path |
 | `prefix` | Optional literal key prefix ending in `/`, without a leading slash. Omit for the entire bucket. |
+
+Only an S3 source accepts `include` and `exclude`. Each is an optional nonempty list of distinct literal prefixes relative to `prefix`, with the same slash rules. Omit `include` for all keys and `exclude` for no exclusions. Exclusions win. Reject a fully masked selection. Never normalize keys as filesystem paths. For example, `prefix: app/`, `include: [media/, docs/]` and `exclude: [media/tmp/]` select `app/media/a.jpg` and `app/docs/a.pdf` while skipping `app/media/tmp/a.jpg`. Overlapping includes never duplicate objects.
 
 A source needs list and read permissions. Use separate credentials for the destination. Reject a destination that overlaps any source on the same S3 service, even across different profiles. Resolve endpoints and verify separation before writing. For example, a whole-bucket source overlaps every prefix in that bucket.
 
