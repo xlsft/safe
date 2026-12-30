@@ -97,9 +97,16 @@ func TestOpenSSH(t *testing.T) {
 				if e = Read(ctx, ch, ch); e != nil {
 					return e
 				}
-				ch.CloseWrite()
 				_, e = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-				return e
+				if e != nil {
+					return e
+				}
+				// Keep the transport alive until OpenSSH acknowledges channel close.
+				if e = ch.Close(); e != nil {
+					return e
+				}
+				ssh.DiscardRequests(reqs)
+				return nil
 			}
 			return io.ErrUnexpectedEOF
 		}()
