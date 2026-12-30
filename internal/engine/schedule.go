@@ -164,11 +164,7 @@ func (a *App) Serve(parent context.Context) error {
 			if halt != nil {
 				halt()
 			}
-			var child context.Context
-			child, halt = context.WithCancel(ctx)
-			for name := range c.Integrations {
-				wg.Go(func() { a.deliver(child, name) })
-			}
+			halt = a.startAdapters(ctx, c, &wg)
 			previous = c
 		}
 		jobs := map[string]config.Schedule{}
@@ -280,4 +276,12 @@ func (a *App) Serve(parent context.Context) error {
 			}
 		}
 	}
+}
+
+func (a *App) startAdapters(ctx context.Context, c *config.Config, wg *sync.WaitGroup) context.CancelFunc {
+	child, stop := context.WithCancel(ctx)
+	for name := range c.Integrations {
+		wg.Go(func() { a.deliver(child, name) })
+	}
+	return stop
 }
