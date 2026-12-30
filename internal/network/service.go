@@ -29,7 +29,7 @@ func Activate(ctx context.Context, ticket, url string, id Identity, node *config
 		return Profile{}, denied
 	}
 	if node != nil {
-		if t.Role != "node" || node.Network != t.Network || node.Name != t.Name || node.Parent != t.Parent {
+		if t.Role != "node" || node.Network != t.Network || node.Name != t.Name || node.Parent != "" && node.Parent != t.Parent {
 			return Profile{}, denied
 		}
 	} else if t.Role == "node" {
@@ -50,7 +50,7 @@ func Activate(ctx context.Context, ticket, url string, id Identity, node *config
 func parent(c *config.Config) (*Client, error) {
 	b, e := secret.File(filepath.Join(dir(c), "parent"), true)
 	var p Profile
-	if e != nil || decode(string(b), &p) != nil || p.Network != c.Node.Network || p.Parent != c.Node.Parent {
+	if e != nil || decode(string(b), &p) != nil || p.Network != c.Node.Network || c.Node.Parent != "" && p.Parent != c.Node.Parent {
 		return nil, errors.New("parent unavailable, join the network first")
 	}
 	b, e = secret.File(filepath.Join(dir(c), "identity"), true)
@@ -219,7 +219,7 @@ func Serve(ctx context.Context, a *engine.App) error {
 			return e
 		}
 		jobs = append(jobs, h.serve)
-		if c.Node.Parent != "" {
+		if c.Node.Network != "" {
 			jobs = append(jobs, h.watch)
 		}
 	}

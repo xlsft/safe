@@ -269,3 +269,25 @@ func TestInvalidProtocol(t *testing.T) {
 	_, e := Activate(t.Context(), "bad", "", NewIdentity(), nil)
 	reject(t, e)
 }
+
+func TestJoinDoesNotCreateRoutes(t *testing.T) {
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	must(t, e)
+	addr := l.Addr().String()
+	l.Close()
+	vault := plan(t, "node: {name: vault, listen: '"+addr+"'}")
+	member := plan(t, "node: {name: private, network: lab}")
+	a, e := engine.Open(t.Context(), vault, engine.Options{})
+	must(t, e)
+	parent := start(t, a)
+	call(t, parent, Request{Action: "create", Name: "lab"})
+	b, e := engine.Open(t.Context(), member, engine.Options{})
+	must(t, e)
+	local := start(t, b)
+	id := call(t, local, Request{Action: "identity"}).Device
+	ticket := call(t, parent, Request{Action: "invite", Name: "private", Role: "node", Device: id, TTL: time.Minute, Access: time.Hour})
+	call(t, local, Request{Action: "join", Token: ticket.Token})
+	if nodes := call(t, parent, Request{Action: "nodes"}).Members; len(nodes) != 1 || nodes[id].Name != "private" || member.Node.Parent != "" || len(member.Stores) != 0 {
+		t.Fatal("membership changed plan")
+	}
+}

@@ -31,8 +31,8 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("node.listen: invalid address")
 			}
 		}
-		if (n.Network == "") != (n.Parent == "") || n.Name == n.Parent {
-			return fmt.Errorf("node: specify network and a distinct parent together")
+		if n.Parent != "" && (n.Network == "" || n.Name == n.Parent) || n.Network != "" && n.Listen != "" {
+			return fmt.Errorf("node: choose a listener or a network member with an optional distinct parent")
 		}
 	}
 	for name, v := range c.Receive {
