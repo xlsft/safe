@@ -1,0 +1,12 @@
+targets:
+  web:
+    server: {host: web.example.org}
+  dev:
+    server: {host: dev.example.org, port: 2222, user: backup}
+  proxy:
+    server: {host: proxy.example.org}
+  gitlab:
+    server:
+      host: gitlab.example.org
+      root: /
+      exclude: [/var/cache, /var/tmp]

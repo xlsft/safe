@@ -1,0 +1,21 @@
+include: [targets/*.yaml]
+
+stores:
+  archive:
+    s3:
+      profile: offsite
+      bucket: example-backups
+      prefix: safe/
+
+backups:
+  servers:
+    targets: [web, dev, proxy, gitlab]
+    to: archive
+    cron: "0 2 * * *"
+    keep: {daily: 14, weekly: 8, monthly: 12}
+
+  buckets:
+    targets: [registry, uploads]
+    to: archive
+    every: 6h
+    keep: {last: 8, daily: 30, monthly: 12}

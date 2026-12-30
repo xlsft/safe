@@ -1,0 +1,5 @@
+targets:
+  registry:
+    s3: {profile: production, bucket: example-services, prefix: registry/}
+  uploads:
+    s3: {profile: production, bucket: example-uploads}
