@@ -1,6 +1,7 @@
 package safe_test
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -104,6 +105,23 @@ sources:
 	if second.Uploaded != 0 || second.Reused != int64(len(data)) {
 		t.Fatal("dedup")
 	}
+	exp, e := app.Export(ctx, "web@latest", "/file")
+	must(e)
+	var full, tail bytes.Buffer
+	must(exp.WriteRange(ctx, &full, 0, exp.Size))
+	must(exp.WriteRange(ctx, &tail, 4097, exp.Size-4097))
+	if !bytes.Equal(full.Bytes()[4097:], tail.Bytes()) {
+		t.Fatal("range mismatch")
+	}
+	tr := tar.NewReader(&full)
+	header, e := tr.Next()
+	must(e)
+	gotData, e := io.ReadAll(tr)
+	must(e)
+	if header.Name != "file" || !bytes.Equal(gotData, data) {
+		t.Fatal("tar mismatch")
+	}
+	exp.Close()
 	must(os.Remove(d + "/source/file"))
 	held, e := app.Run(ctx, "web")
 	if !errors.Is(e, safe.ErrHeld) {
