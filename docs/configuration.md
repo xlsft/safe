@@ -27,11 +27,13 @@ Choose exactly one input for each source, either `server` or `s3`. Set `to`, `sc
 
 | Under `sources.<name>.server` | Meaning |
 | --- | --- |
-| `host` | Required SSH hostname, address or host alias |
-| `user` | Optional SSH user, defaults to SSH configuration |
+| `host` | Required SSH destination, either `host` or `user@host`. The host can be a hostname, IP address or SSH alias. |
+| `user` | Optional SSH login for a bare host. Omit when using `user@host`. If neither specifies a user, SSH selects one. |
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
 | `exclude` | Optional list of distinct absolute paths relative to the selected root, default none. Each excludes the named entry and descendants. No globs. |
+
+For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `backup`. Set the port separately. Reject a login supplied twice, even if both values match. Never embed passwords or private keys in the destination.
 
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 

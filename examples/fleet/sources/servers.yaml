@@ -7,7 +7,7 @@ sources:
     keep: {daily: 14, weekly: 8, monthly: 12}
 
   dev:
-    server: {host: dev.example.org, port: 2222, user: backup}
+    server: {host: backup@dev.example.org, port: 2222}
     to: archive
     schedule: {cron: "0 2 * * *"}
     keep: {daily: 14, weekly: 8, monthly: 12}
@@ -20,7 +20,7 @@ sources:
 
   gitlab:
     server:
-      host: gitlab.example.org
+      host: root@gitlab.example.org
       root: /
       exclude: [/var/cache, /var/tmp]
     to: archive

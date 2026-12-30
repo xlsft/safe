@@ -11,7 +11,7 @@ stores:
 
 sources:
   web:
-    server: {host: web.example.org}
+    server: {host: backup@web.example.org}
     to: archive
     schedule: {cron: "0 2 * * *"}
     keep: {daily: 14, weekly: 8, monthly: 12}
