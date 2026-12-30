@@ -216,11 +216,11 @@ func (r *registryFile) redeem(token, device, role, name string) error {
 		if !ok || m.Role != role || m.Name != name || i.Device != "" && i.Device != device {
 			return denied
 		}
-		if _, exists := d.Members[device]; exists {
+		if _, exists := d.Members[device]; exists && time.Now().Before(d.Members[device].Until) {
 			return denied
 		}
 		for _, v := range d.Members {
-			if m.Role == "node" && v.Role == "node" && v.Name == name {
+			if m.Role == "node" && v.Role == "node" && v.Name == name && time.Now().Before(v.Until) {
 				return denied
 			}
 		}
