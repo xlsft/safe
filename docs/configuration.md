@@ -18,6 +18,7 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `keychain` | Optional [encrypted secrets](recovery.md#keychain), root only | File and environment references only |
 | `recovery` | Optional [offline recovery](recovery.md#loss-of-the-coordinator), root only | Manual recovery material |
 | `integrations` | Named [independent integrations](integrations.md), may be split across includes | None |
+| `metrics` | [Private Prometheus endpoint](operations.md#metrics), root only | Disabled |
 | `sources` | Named sources | Required across the loaded files |
 | `stores` | Named S3 destinations | Required across the loaded files |
 

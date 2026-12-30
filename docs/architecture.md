@@ -12,7 +12,7 @@ Start with one operator, four Linux servers, several S3 buckets and one independ
 
 The primary distribution is a versioned multi-architecture image at `ghcr.io/xlsft/safe` for Linux amd64 and arm64. Publish the Go module `github.com/xlsft/safe` from the same release tag. Neither artifact exists yet.
 
-The image bundles Safe, the OpenSSH client, time zone data and CA certificates. One Go engine reads sources, persists encrypted objects and restores them directly. Ship a read-only root filesystem, a private writable state volume, read-only configuration and separate secret mounts. Validate tool capabilities at startup. Pin deployed images by digest. Do not expose a network listener, mount the Docker socket or grant privileged mode by default.
+The image bundles Safe, the OpenSSH client, time zone data and CA certificates. One Go engine reads sources, persists encrypted objects and restores them directly. Ship a read-only root filesystem, a private writable state volume, read-only configuration and separate secret mounts. Validate tool capabilities at startup. Pin deployed images by digest. Expose no listener by default. An optional private [metrics endpoint](operations.md#metrics) is separate from the gateway. Never require the Docker socket or privileged mode by default.
 
 An optional [download gateway](sharing.md) uses a separate process from the same image. Only the gateway receives public traffic.
 

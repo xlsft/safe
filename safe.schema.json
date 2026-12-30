@@ -32,6 +32,7 @@
     "keychain": {"$ref": "#/definitions/keychain"},
     "recovery": {"$ref": "#/definitions/recovery"},
     "integrations": {"$ref": "#/definitions/integrations"},
+    "metrics": {"$ref": "#/definitions/metrics"},
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -175,6 +176,12 @@
           "type": "array", "minItems": 1, "uniqueItems": true,
           "items": {"enum": ["completed", "failed", "held", "expired", "recovered", "verify_failed", "verify_recovered", "recovery_failed", "cleanup_failed"]}
         }
+      }
+    },
+    "metrics": {
+      "type": "object", "additionalProperties": false, "required": ["listen"],
+      "properties": {
+        "listen": {"type": "string", "pattern": "^([a-zA-Z0-9.-]*|\\[[a-fA-F0-9:]+\\]):([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"}
       }
     },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},

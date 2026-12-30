@@ -49,3 +49,21 @@ Use the last approved snapshot of this source. On a first run or empty baseline,
 Run guards after cleanup and before publication. For a complete but anomalous capture, store and verify one encrypted candidate, then record a durable hold with its ID, counts and baseline. No normal receipt, hash tag, `latest`, share, successful heartbeat or retention advance. Protect the candidate and baseline from pruning. Pause further runs for this source until review. Other sources continue.
 
 The proposed local commands `safe holds`, `safe approve SOURCE ID` and `safe reject SOURCE ID` require operator access. Approval rechecks the candidate, baseline and source identity under the publication lock and publishes once. Rejection retains the old baseline and releases the candidate for separate maintenance. Both actions are audited. A crashed review must resume without double publication. No anomaly may auto-approve on retry.
+
+## Metrics
+
+Omit `metrics` to disable HTTP. When present, `metrics.listen` requires a host and port (1–65535), for example `127.0.0.1:9090`. Expose only `GET /metrics` with Prometheus text exposition. This is an unauthenticated operator endpoint. In Docker, loopback belongs to the container. For a separate scraper, bind `:9090` only on an isolated network with no public port mapping. Never route it through the download gateway. Embedded hosts may mount a dedicated metrics handler instead.
+
+| Series | Labels | Meaning |
+| --- | --- | --- |
+| `safe_backup_runs_total` | source, result | Count of completed, failed or held runs |
+| `safe_backup_last_success_timestamp_seconds` | source | Unix time of latest approved capture, zero before first success |
+| `safe_backup_last_duration_seconds` | source | Duration of the last attempt including cleanup |
+| `safe_backup_last_logical_bytes`, `safe_backup_last_uploaded_bytes` | source | Selected logical bytes and new payload bytes sent on the last success |
+| `safe_backup_last_reused_bytes` | source | Logical block bytes reused before compression |
+| `safe_snapshots`, `safe_holds` | source | Retained snapshot count and unresolved holds |
+| `safe_verify_last_success_timestamp_seconds` | store, scope | Last successful partial or full check, distinguished by scope |
+| `safe_integration_errors_total`, `safe_integration_dropped_total` | integration | Delivery errors and dropped events |
+| `safe_runs_active`, `safe_runs_queued` | none | Current worker pressure |
+
+Keep label values bounded by configuration and fixed enums. Never expose keys, URLs, snapshot hashes or run IDs. Rebuild durable success gauges from receipts after restart. Compute age with `time() - safe_backup_last_success_timestamp_seconds`. Handle zero and missing series separately. Use reused bytes divided by logical bytes for the deduplication ratio when nonzero. Upload volume also reflects compression and cannot measure deduplication alone.
