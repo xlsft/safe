@@ -36,6 +36,7 @@ type Status struct {
 	Pending             string
 }
 type Reply struct {
+	Grants                 []share.Info      `json:",omitempty"`
 	Error, Token, ID, Path string            `json:",omitempty"`
 	Ready                  bool              `json:",omitempty"`
 	Device, Network        string            `json:",omitempty"`
@@ -160,6 +161,16 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 	switch q.Action {
 	case "nodes", "members", "invite", "revoke":
 		return h.membership(id, q)
+	case "shares", "unshare":
+		if q.Action == "unshare" && q.Device == "" {
+			return out, denied
+		}
+		key := ""
+		if q.Action == "unshare" {
+			key = q.Device
+		}
+		grants, e := h.shares.Grants(id, m.Role == "admin", key)
+		return Reply{Grants: grants}, e
 	case "status":
 		for _, receiver := range h.app.Config().Receive {
 			for _, src := range receiver.Allow {

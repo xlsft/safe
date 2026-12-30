@@ -162,7 +162,7 @@ func (f netFlags) handles(cmd, first string) bool {
 		return true
 	case "run", "snapshots", "holds", "share", "approve", "reject", "restore":
 		return strings.Contains(first, "/")
-	case "prune":
+	case "prune", "shares", "revoke":
 		return f.remote
 	}
 	return false
@@ -242,6 +242,9 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 		if into != "" {
 			return errors.New("network restore uses the receiver's configured restore root")
 		}
+	case "revoke":
+		q.Action = "unshare"
+		q.Device = first
 	case "download":
 		q.Action = "read"
 	}

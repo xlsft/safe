@@ -200,6 +200,12 @@ sources:
 		t.Fatal("wrong pinned grant")
 	}
 
+	if len(call(t, reader, Request{Action: "shares"}).Grants) != 1 || len(call(t, user, Request{Action: "shares"}).Grants) != 0 {
+		t.Fatal("leaked private grants")
+	}
+	fail(t, user, Request{Action: "unshare", Device: link.Share.Grant.ID})
+	call(t, reader, Request{Action: "unshare", Device: link.Share.Grant.ID})
+	call(t, reader, Request{Action: "share", Source: source, Selector: "latest", All: true, TTL: time.Minute})
 	fail(t, admin, Request{Action: "prune", Source: "backup"})
 	call(t, admin, Request{Action: "revoke", Device: readerID.ID()})
 	call(t, admin, Request{Action: "prune", Source: "backup"})

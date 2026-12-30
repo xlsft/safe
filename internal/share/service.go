@@ -140,6 +140,31 @@ func (s *Service) RevokeOwner(owner string) {
 		}
 	}
 }
+
+// Grants never returns a link, code or session token. An optional revoke
+// is performed under the same owner check as a listing.
+func (s *Service) Grants(owner string, admin bool, revoke string) ([]Info, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Info
+	for _, g := range s.grants {
+		if !admin && (owner == "" || owner != g.owner) {
+			continue
+		}
+		if revoke != "" && revoke == g.info.ID {
+			s.drop(g)
+			return nil, nil
+		}
+		if s.allowed(g) {
+			out = append(out, g.info)
+		}
+	}
+	if revoke != "" {
+		return nil, errors.New("unknown grant")
+	}
+	return out, nil
+}
+
 func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
 	var q Request
 	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q) != nil {
@@ -157,23 +182,24 @@ func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
 		}
 		enc.Encode(v)
 	case "shares", "revoke":
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		if q.Action == "revoke" && q.ID == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if q.Action == "shares" {
+			q.ID = ""
+		}
+		out, e := s.Grants("", true, q.ID)
+		if e != nil {
+			http.NotFound(w, r)
+			return
+		}
 		if q.Action == "revoke" {
-			g := s.grants[q.ID]
-			if g == nil {
-				http.NotFound(w, r)
-				return
-			}
-			s.drop(g)
 			enc.Encode(true)
 			return
 		}
-		out := []Info{}
-		for _, g := range s.grants {
-			if s.allowed(g) {
-				out = append(out, g.info)
-			}
+		if out == nil {
+			out = []Info{}
 		}
 		enc.Encode(out)
 	default:
