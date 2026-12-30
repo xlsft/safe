@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -295,5 +296,71 @@ func TestJoinDoesNotCreateRoutes(t *testing.T) {
 	call(t, local, Request{Action: "join", Token: ticket.Token})
 	if nodes := call(t, parent, Request{Action: "nodes"}).Members; len(nodes) != 1 || nodes[id].Name != "private" || member.Node.Parent != "" || len(member.Stores) != 0 {
 		t.Fatal("membership changed plan")
+	}
+}
+
+// Exercise simultaneous enrollment and registry restart without running jobs
+// or provisioning a store. Each client proves a different private key.
+func TestFleetReconnect(t *testing.T) {
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	must(t, e)
+	addr := l.Addr().String()
+	l.Close()
+	cfg := plan(t, "node: {name: vault, listen: '"+addr+"'}")
+	const count = 32
+	clients := make(chan *Client, count)
+	t.Run("enroll", func(t *testing.T) {
+		ctx := t.Context()
+		a, e := engine.Open(ctx, cfg, engine.Options{})
+		must(t, e)
+		local := start(t, a)
+		boot := call(t, local, Request{Action: "create", Name: "fleet"})
+		id := NewIdentity()
+		p, e := Activate(ctx, boot.Token, "", id, nil)
+		must(t, e)
+		admin, e := Connect(p, id)
+		must(t, e)
+		var wg sync.WaitGroup
+		for n := range count {
+			wg.Go(func() {
+				device := NewIdentity()
+				name := fmt.Sprintf("worker_%02d", n)
+				invite, e := admin.Do(ctx, Request{Action: "invite", Role: "node", Name: name, Device: device.ID(), Access: time.Hour, TTL: time.Minute}, nil)
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				info, e := Activate(ctx, invite.Token, "", device, &config.Node{Name: name, Network: "fleet"})
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				client, e := Connect(info, device)
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				if _, e = client.Do(ctx, Request{Action: "poll"}, nil); e != nil {
+					t.Error(e)
+				}
+				clients <- client
+			})
+		}
+		wg.Wait()
+		if len(call(t, admin, Request{Action: "nodes"}).Members) != count {
+			t.Fatal("lost members")
+		}
+	})
+	close(clients)
+	a, e := engine.Open(t.Context(), cfg, engine.Options{})
+	must(t, e)
+	local := start(t, a)
+	if len(call(t, local, Request{Action: "nodes"}).Members) != count {
+		t.Fatal("registry lost after restart")
+	}
+	for client := range clients {
+		client.http.CloseIdleConnections()
+		call(t, client, Request{Action: "poll"})
+		client.http.CloseIdleConnections()
 	}
 }
