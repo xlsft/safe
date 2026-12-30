@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../../safe.schema.json
 sources:
   web:
-    server: {host: web.example.org}
+    server: {local: true}
     to: archive
     schedule: {cron: "0 2 * * *"}
     keep: {daily: 14, weekly: 8, monthly: 12}

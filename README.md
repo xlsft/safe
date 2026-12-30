@@ -26,6 +26,8 @@ sources:
 - **Stores** name S3 destinations. Use a separate S3 account and keep credentials outside YAML.
 - **Sources** define what to read, where to send it (`to`), when to run (`schedule`) and which snapshots to retain (`keep`). Each source has its own history.
 
+For a server running Safe directly, replace the SSH line with `server: {local: true}`. Both methods support `root` and `exclude`.
+
 The example runs at 02:00 UTC for the server and every six hours for uploads. Deleting a source object leaves earlier snapshots intact. A file walk of a running database needs extra care. See [consistency limits](docs/configuration.md#consistency-and-recovery).
 
 Start with [one file](safe.yaml) or [a fleet with separate source files](examples/fleet/safe.yaml). Read the [YAML reference](docs/configuration.md).

@@ -25,13 +25,18 @@ Choose exactly one input for each source, either `server` or `s3`. Set `to`, `sc
 
 ### Server files
 
+Choose exactly one access method. Use `server: {local: true}` to read files on the machine running Safe, or set `server.host` for SSH. Even a hostname that resolves to this machine uses SSH. A missing host never implies local access.
+
 | Under `sources.<name>.server` | Meaning |
 | --- | --- |
-| `host` | Required SSH destination, either `host` or `user@host`. The host can be a hostname, IP address or SSH alias. |
+| `local` | Literal `true` for direct reads. Cannot be combined with `host`, `user` or `port`. |
+| `host` | SSH destination, either `host` or `user@host`. The host can be a hostname, IP address or SSH alias. |
 | `user` | Optional SSH login for a bare host. Omit when using `user@host`. If neither specifies a user, SSH selects one. |
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
 | `exclude` | Optional list of distinct absolute paths relative to the selected root, default none. Each excludes the named entry and descendants. No globs. |
+
+Local reads use the process identity and mount namespace. In a container, mount the intended host tree read-only and use an explicit root such as `server: {local: true, root: /host}`. An exclusion of `/var/tmp` then skips `/host/var/tmp`. Check the mount before scanning. The container's own root is a different tree.
 
 For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `backup`. Set the port separately. Reject a login supplied twice, even if both values match. Never embed passwords or private keys in the destination.
 
