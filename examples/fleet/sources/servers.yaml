@@ -4,13 +4,15 @@ sources:
     server: {local: true}
     to: archive
     schedule: {cron: "0 2 * * *"}
-    keep: {daily: 14, weekly: 8, monthly: 12}
+    tags: 30
+    keep: {weekly: 8, monthly: 12}
 
   dev:
     server: {host: backup@dev.example.org, port: 2222}
     to: archive
     schedule: {cron: "0 2 * * *"}
-    keep: {daily: 14, weekly: 8, monthly: 12}
+    tags: 30
+    keep: {weekly: 8, monthly: 12}
 
   proxy:
     server:
@@ -19,7 +21,8 @@ sources:
       exclude: [/srv/cache, /srv/logs]
     to: archive
     schedule: {cron: "0 2 * * *"}
-    keep: {daily: 14, weekly: 8, monthly: 12}
+    tags: 30
+    keep: {weekly: 8, monthly: 12}
 
   gitlab:
     server:
@@ -32,4 +35,5 @@ sources:
         after: [/usr/local/sbin/finish-backup, gitlab]
     to: archive
     schedule: {cron: "0 2 * * *"}
-    keep: {daily: 14, weekly: 8, monthly: 12}
+    tags: 30
+    keep: {weekly: 8, monthly: 12}

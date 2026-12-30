@@ -4,7 +4,8 @@ sources:
     s3: {profile: production, bucket: example-services, prefix: registry/}
     to: archive
     schedule: {every: 6h}
-    keep: {last: 8, daily: 30, monthly: 12}
+    tags: 8
+    keep: {daily: 30, monthly: 12}
 
   uploads:
     s3:
@@ -15,4 +16,5 @@ sources:
       exclude: [media/tmp/]
     to: archive
     schedule: {every: 6h}
-    keep: {last: 8, daily: 30, monthly: 12}
+    tags: 8
+    keep: {daily: 30, monthly: 12}

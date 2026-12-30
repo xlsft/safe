@@ -25,7 +25,7 @@ share:
 | `sources.gitlab.to` | Resolves `archive` in `stores`. Source name scopes the history. |
 | `stores.archive.s3` | Resolves the profile, bucket and optional prefix on the private worker. |
 | `stores.archive.repository` | Uses deduplication scope to find the repository and the password file to unlock it. The repository handles decoding existing data. |
-| `@latest` | Resolves once to the newest committed snapshot of this source by completion time. Display its exact ID, capture time, age and size before confirmation. Accept an explicit snapshot ID in the same history. |
+| `@latest`, `@91c8f0a94e21` | Resolve a [snapshot selector](configuration.md#snapshot-selectors) once. Display its full ID, capture time, age and size before confirmation. |
 
 The local CLI talks to the worker over a permissions-restricted Unix socket. The worker's loaded configuration is authoritative. No public issue, list or revoke routes. Recheck policy inside the engine for embedded callers too. Fail closed on an unknown source, stale repository identity, incomplete snapshot or inaccessible data. Never fall back to a different backup.
 

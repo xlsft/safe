@@ -22,7 +22,7 @@ Compile the entire configuration before opening connections. Reject unknown keys
 
 ## Sources
 
-Choose exactly one input for each source, either `server` or `s3`. Set `to`, `schedule` and optional `keep` alongside the input. Each source runs independently.
+Choose exactly one input for each source, either `server` or `s3`. Set `to`, `schedule` and optional `tags` and `keep` alongside the input. Each source runs independently.
 
 ### Server files
 
@@ -112,11 +112,27 @@ Each `sources.<name>` entry has one destination and one schedule. To copy the sa
 | `to` | Required reference to a named store |
 | `schedule.cron` | Five numeric cron fields in UTC, for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
 | `schedule.every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
-| `keep` | Optional retention rules. Omit to retain every successful snapshot. |
+| `tags` | Optional positive integer. Expose hash tags for the newest N successful snapshots of this source. Omit for all retained snapshots. |
+| `keep` | Optional archive retention rules. With neither field, retain all successful snapshots. |
 
 Require exactly one of `schedule.cron` and `schedule.every`. Keep the interval anchor across restarts. Coalesce missed ticks into one run and never overlap runs for the same source.
 
 The store location and source name identify a snapshot history. Changing the schedule or retention policy preserves that history. Renaming the source or moving to a different store location starts a new history. Removing a definition leaves existing data intact.
+
+### Snapshot selectors
+
+Each source has exactly two kinds of tag. Safe generates both. The YAML only sets the size of the hash tag window, for example `tags: 30`. Custom tag names, templates, lists, zero and negative counts are invalid.
+
+| Selector | Meaning |
+| --- | --- |
+| `gitlab@latest` | Alias of the newest successful hash tag. It costs no extra slot. |
+| `gitlab@91c8f0a94e21` | A specific snapshot, identified by its restic ID prefix. |
+
+Use the full snapshot ID internally. Display at least 12 lowercase hexadecimal characters, extending to disambiguate. Never reuse a displayed short tag for a different ID within that source. Keep an issuance ledger of reserved prefixes in the store, including retired tags. A retired or ambiguous short tag fails closed. An exact full ID can address any retained snapshot of the same source, including one archived outside the tag window. Only authorized operators can resolve these references. A tag alone grants no access.
+
+Order committed receipts by completion time, breaking ties by full ID. Compute `latest` and the visible window together. Before the first success, `latest` is absent. Failed runs, duplicate receipts and incomplete uploads cannot advance the window. New snapshots from other sources never affect it. Resolve a download once to the full ID before preparing the export.
+
+With `tags: 2`, after successes A, B and C, the tagged snapshots are C and B, and `latest` points to C. A becomes eligible for a separate cleanup unless protected by `keep` or an active operation. A prepared download of A keeps its original bytes until revocation or expiry. Reducing the count changes visibility immediately. It never directly deletes repository objects.
 
 ### Retention
 
@@ -130,7 +146,7 @@ Each specified count must be a positive integer. An empty `keep` is invalid. App
 | `monthly` | Latest snapshot in each of the last N populated calendar months |
 | `yearly` | Latest snapshot in each of the last N populated calendar years |
 
-Keep the union. With `{last: 8, daily: 30}`, a snapshot can satisfy both rules. Never prune on failure. Respect storage locks and retain all objects referenced by retained snapshots. Only a separate authorized cleanup operation may remove expired data.
+Keep the union of the hash window (when configured) and all specified rules. If only `keep` is set, it determines retention. With `{last: 8, daily: 30}`, a snapshot can satisfy both rules. Never prune on failure. Respect storage locks and retain all objects referenced by retained snapshots. Only a separate authorized cleanup operation may remove expired data.
 
 ## Consistency and recovery
 

@@ -18,19 +18,22 @@ sources:
     server: {host: backup@web.example.org}
     to: archive
     schedule: {cron: "0 2 * * *"}
-    keep: {daily: 14, weekly: 8, monthly: 12}
+    tags: 30
 
   uploads:
     s3: {profile: production, bucket: example-uploads}
     to: archive
     schedule: {every: 6h}
-    keep: {last: 8, daily: 30}
+    tags: 8
+    keep: {daily: 30}
 ```
 
 - **Stores** name S3 destinations. Use a separate S3 account and keep credentials outside YAML.
-- **Sources** define what to read, where to send it (`to`), when to run (`schedule`) and which snapshots to retain (`keep`). Each source has its own history.
+- **Sources** define what to read, where to send it (`to`), when to run (`schedule`) and how many hash tags to expose (`tags`). Optional `keep` rules preserve older recovery points. Each source has its own history.
 
 For a server running Safe directly, replace the SSH line with `server: {local: true}`. Both methods support `root` and `exclude`.
+
+The server has 30 hash tags. `web@latest` points at the newest, and a reference such as `web@91c8f0a94e21` selects a specific snapshot. See [snapshot selectors](docs/configuration.md#snapshot-selectors).
 
 The example runs at 02:00 UTC for the server and every six hours for uploads. Deleting a source object leaves earlier snapshots intact. A file walk of a running database needs extra care. See [consistency limits](docs/configuration.md#consistency-and-recovery).
 

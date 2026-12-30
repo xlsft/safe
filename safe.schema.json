@@ -149,6 +149,7 @@
         "s3": {"$ref": "#/definitions/s3"},
         "to": {"$ref": "#/definitions/name"},
         "schedule": {"$ref": "#/definitions/schedule"},
+        "tags": {"type": "integer", "minimum": 1},
         "keep": {"$ref": "#/definitions/keep"}
       }
     },
