@@ -218,17 +218,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				}
 			}
 		}()
-		if c.Share == nil {
-			return app.Serve(ctx)
-		}
-		child, done := context.WithCancel(ctx)
-		defer done()
-		results := make(chan error, 2)
-		go func() { results <- share.New(app).Serve(child) }()
-		go func() { results <- app.Serve(child) }()
-		first := <-results
-		done()
-		return errors.Join(first, <-results)
+		return safe.Serve(ctx, app)
 	case "recovery-export":
 		return print(app.ExportRecovery(ctx))
 	case "plan":

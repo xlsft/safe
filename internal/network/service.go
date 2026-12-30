@@ -1,0 +1,233 @@
+package network
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/internal/engine"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/share"
+	"github.com/xlsft/safe/internal/state"
+)
+
+func dir(c *config.Config) string { return filepath.Join(c.Runtime.State, "network") }
+func Local(c *config.Config) *Client {
+	return &Client{Profile{URL: "http://local"}, &http.Client{Transport: share.Dial(filepath.Join(dir(c), "control.sock")), Timeout: 30 * time.Second}}
+}
+func Activate(ctx context.Context, ticket, url string, id Identity, node *config.Node) (Profile, error) {
+	var t Ticket
+	if decode(ticket, &t) != nil || t.Secret == "" {
+		return Profile{}, denied
+	}
+	if node != nil {
+		if t.Role != "node" || node.Network != t.Network || node.Name != t.Name || node.Parent != t.Parent {
+			return Profile{}, denied
+		}
+	} else if t.Role == "node" {
+		return Profile{}, denied
+	}
+	if url != "" {
+		t.URL = url
+	}
+	c, e := Connect(t.Profile, id)
+	if e != nil {
+		return Profile{}, e
+	}
+	defer c.http.CloseIdleConnections()
+	_, e = c.Do(ctx, Request{Action: "join", Token: t.Secret, Name: t.Name, Role: t.Role}, nil)
+	return t.Profile, e
+}
+
+func parent(c *config.Config) (*Client, error) {
+	b, e := secret.File(filepath.Join(dir(c), "parent"), true)
+	var p Profile
+	if e != nil || decode(string(b), &p) != nil || p.Network != c.Node.Network || p.Parent != c.Node.Parent {
+		return nil, errors.New("parent unavailable, join the network first")
+	}
+	b, e = secret.File(filepath.Join(dir(c), "identity"), true)
+	var id Identity
+	if e != nil || decode(string(b), &id) != nil {
+		return nil, denied
+	}
+	return Connect(p, id)
+}
+
+func Sender(c *config.Config) engine.Forward {
+	return func(ctx context.Context, q engine.Offer, capture engine.Capture) (repo.Snapshot, error) {
+		client, e := parent(c)
+		if e != nil {
+			return repo.Snapshot{}, e
+		}
+		defer client.http.CloseIdleConnections()
+		return client.Forward(ctx, q, capture)
+	}
+}
+
+func (h *hub) local(ctx context.Context, q Request) (Reply, error) {
+	c := h.app.Config()
+	if q.Action == "identity" {
+		return Reply{Device: h.id.ID(), Network: h.profile().Network}, nil
+	}
+	if q.Action == "join" {
+		p, e := Activate(ctx, q.Token, q.Path, h.id, c.Node)
+		if e != nil {
+			return Reply{}, e
+		}
+		return Reply{Network: p.Network, Device: h.id.ID()}, secret.Atomic(filepath.Join(dir(c), "parent"), []byte(encode(p)), false)
+	}
+	if c.Node.Listen == "" {
+		return Reply{}, denied
+	}
+	return h.membership("", q)
+}
+
+func (h *hub) step(ctx context.Context, c *Client) error {
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	reply, e := c.Do(bounded, Request{Action: "poll"}, nil)
+	cancel()
+	if e != nil || reply.ID == "" {
+		return e
+	}
+	if h.app.Config().Sources[reply.Path].Parent == "" {
+		return denied
+	}
+	_, e = h.app.RunOccurrence(ctx, reply.Path, reply.ID)
+	if e != nil && !errors.Is(e, engine.ErrHeld) {
+		return e
+	}
+	bounded, cancel = context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, e = c.Do(bounded, Request{Action: "poll", Source: reply.Path, Selector: reply.ID}, nil)
+	return e
+}
+func (h *hub) watch(ctx context.Context) error {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	var client *Client
+	for {
+		if client == nil {
+			client, _ = parent(h.app.Config())
+		}
+		if client != nil {
+			if e := h.step(ctx, client); e != nil {
+				client.http.CloseIdleConnections()
+				client = nil
+				if ctx.Err() == nil {
+					slog.Warn("network poll or remote run failed")
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			if client != nil {
+				client.http.CloseIdleConnections()
+			}
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+func openHub(a *engine.App, s *share.Service) (*hub, error) {
+	c := a.Config()
+	id, e := identityFile(filepath.Join(dir(c), "identity"))
+	if e != nil {
+		return nil, e
+	}
+	r, e := openRegistry(filepath.Join(dir(c), "registry.json"))
+	if e != nil {
+		return nil, e
+	}
+	h := &hub{registryFile: r, app: a, shares: s, id: id, seen: map[string]time.Time{}, slots: map[string]chan struct{}{}}
+	for k, v := range c.Receive {
+		h.slots[k] = make(chan struct{}, v.Concurrency)
+	}
+	return h, nil
+}
+
+func (h *hub) serve(ctx context.Context) error {
+	c := h.app.Config()
+	path := filepath.Join(dir(c), "control.sock")
+	if st, e := os.Lstat(path); e == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return errors.New("control socket path occupied")
+		}
+		if e = os.Remove(path); e != nil {
+			return e
+		}
+	}
+	l, e := net.Listen("unix", path)
+	if e != nil {
+		return e
+	}
+	defer l.Close()
+	base := func(net.Listener) context.Context { return ctx }
+	control := &http.Server{Handler: h, BaseContext: base, ReadHeaderTimeout: 5 * time.Second}
+	defer control.Close()
+	done := make(chan error, 2)
+	go func() { done <- control.Serve(l) }()
+	if address := c.Node.Listen; address != "" {
+		remote, e := net.Listen("tcp", address)
+		if e != nil {
+			return e
+		}
+		defer remote.Close()
+		// TLS proves possession of the private key. The registry authorizes
+		// the exact public key per request, including on reused connections.
+		cfg := &tls.Config{Certificates: []tls.Certificate{h.id.pair()}, MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAnyClientCert}
+		srv := &http.Server{Handler: h, BaseContext: base, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 64 << 10}
+		defer srv.Close()
+		go func() { done <- srv.ServeTLS(remote, "", "") }()
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case e := <-done:
+		return e
+	}
+}
+
+// Serve ties the worker, network and optional download gateway to one lifetime.
+func Serve(ctx context.Context, a *engine.App) error {
+	c := a.Config()
+	s := share.New(a)
+	jobs := []func(context.Context) error{a.Serve}
+	if c.Share != nil {
+		jobs = append(jobs, s.Serve)
+	}
+	if c.Node != nil {
+		unlock, e := state.Lock(c.Runtime.State, "network", true)
+		if e != nil {
+			return e
+		}
+		defer unlock()
+		h, e := openHub(a, s)
+		if e != nil {
+			return e
+		}
+		jobs = append(jobs, h.serve)
+		if c.Node.Parent != "" {
+			jobs = append(jobs, h.watch)
+		}
+	}
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, len(jobs))
+	for _, job := range jobs {
+		go func() { done <- job(child) }()
+	}
+	first := <-done
+	cancel()
+	for i := 1; i < len(jobs); i++ {
+		first = errors.Join(first, <-done)
+	}
+	return first
+}
