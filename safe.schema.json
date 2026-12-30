@@ -85,6 +85,13 @@
     "limits": {
       "type": "object", "minProperties": 1, "additionalProperties": false,
       "properties": {
+        "disk": {
+          "type": "object", "minProperties": 1, "additionalProperties": false,
+          "properties": {
+            "max": {"$ref": "#/definitions/space"},
+            "reserve": {"$ref": "#/definitions/space"}
+          }
+        },
         "concurrency": {"type": "integer", "minimum": 1},
         "bandwidth": {"$ref": "#/definitions/rate"},
         "timeout": {"$ref": "#/definitions/interval"},
@@ -182,6 +189,7 @@
         "parts": {"type": "integer", "minimum": 1, "maximum": 256}
       }
     },
+    "space": {"type": "string", "pattern": "^[1-9][0-9]*(MiB|GiB)$"},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
     "path": {"type": "string", "pattern": "^/(?!.*(?:^|/)\\.\\.(?:/|$))(?!\\.\\.(?:/|$)).*$"},
     "prefix": {"type": "string", "pattern": "^[^/].*/$"},

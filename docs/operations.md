@@ -1,6 +1,6 @@
 # Operating Safe
 
-**Design draft.** The [fleet example](../examples/fleet/safe.yaml) illustrates these optional settings. They describe the planned CLI and Go API. The JSON Schema checks individual files. The proposed engine must also check references, credentials, normalized paths and provider capabilities.
+**Accepted design.** The [fleet example](../examples/fleet/safe.yaml) illustrates these optional settings. They describe the planned CLI and Go API. The JSON Schema checks individual files. The proposed engine must also check references, credentials, normalized paths and provider capabilities.
 
 ## Runtime
 
@@ -70,7 +70,7 @@ Keep label values bounded by configuration and fixed enums. Never expose keys, U
 
 ## Verification
 
-Proposal for review. The mandatory publication check validates manifest structure and the inventory of referenced blocks. Scheduled verification separately retrieves encrypted content from S3 to detect corruption that a list or metadata check would miss.
+The mandatory publication check validates manifest structure and the inventory of referenced blocks. Scheduled verification separately retrieves encrypted content from S3 to detect corruption that a list or metadata check would miss.
 
 Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts` to an integer from 1 to 256. Both fields are required when enabled. Omission disables scheduled checks. Run at repository scope across all retained histories, protected holds and pinned snapshots. Shared blocks count once per scope.
 
@@ -80,3 +80,9 @@ Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts
 4. After all partitions succeed, record complete coverage for that fixed inventory, release its pins and start a new cycle next time. Recheck live references on every run. If the cursor or inventory is lost, restart at part one. Changing `parts` resets the cycle. A successful full check of the affected live scope clears the maintenance hold after an error.
 
 With four parts every Sunday, four successful checks cover the initial inventory once. `parts: 1` reads everything each run. The proposed `safe verify archive --full` checks all current data immediately. Budget S3 retrieval costs and timeouts. Even a clean full check cannot prove an application starts. Test a clean-host restore separately.
+
+## Disk budget
+
+`limits.disk.max` defaults to 256MiB for total disposable work across concurrent jobs. `limits.disk.reserve` defaults to 512MiB free on each Safe volume. Both accept positive whole MiB or GiB. Keep durable state separate. Never evict keys, pending cleanup or live work. Check available bytes and inodes before hooks and during writes. Reserve capacity atomically across workers. Reclaim stale scratch first. Refuse new work or interrupt safely under pressure, run cleanup and leave the previous snapshot intact.
+
+A small coordinator holds only bounded block buffers, metadata pages and journals. Upload blocks directly to S3. Verify incrementally and restore directly to the requested destination. Use bounded metadata batches or repeated scans when indexes cannot fit. Never spool an entire file, repository or export. User-selected restore destinations require their own capacity. A full restore to the coordinator itself still needs room for the restored files.

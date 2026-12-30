@@ -1,6 +1,6 @@
 # Independent integrations
 
-**Proposed contract.** The engine publishes typed events. Each named entry under `integrations` selects one adapter. An installation may omit them all, configure several instances of one adapter or replace one without touching the others. Use the [fleet YAML](../examples/fleet/safe.yaml) as a complete example.
+**Accepted contract.** The engine publishes typed events. Each named entry under `integrations` selects one adapter. An installation may omit them all, configure several instances of one adapter or replace one without touching the others. Use the [fleet YAML](../examples/fleet/safe.yaml) as a complete example.
 
 | Adapter | Required fields | Behavior |
 | --- | --- | --- |

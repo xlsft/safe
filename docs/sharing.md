@@ -1,6 +1,6 @@
 # Temporary downloads
 
-**ADR 002 · Proposed · 2026-12-30.** Let an operator share one prepared export with a recipient who has only a browser. There are no user accounts in this mode. Anyone with both secrets can claim the export. This does not establish a person's identity or provide independent authentication factors.
+**ADR 002 · Accepted · 2026-12-30.** Let an operator share one pinned export with a recipient who has only a browser. There are no user accounts in this mode. Anyone with both secrets can claim the export. This does not establish a person's identity or provide independent authentication factors.
 
 ## One operator command
 
@@ -34,9 +34,9 @@ Sharing does not contact the original server or bucket, run hooks, evaluate sche
 ## Issue and revoke
 
 1. Use `safe share gitlab@latest --path /srv/gitlab/logs --ttl 15m` for a subtree. A request for the entire snapshot requires an interactive warning and confirmation or explicit `--all` in automation. Assume full trees include secrets. Inspect the selected paths before sharing. Never follow symlinks or hard links outside a selected subtree. Reject traversal and unsafe archive entries. Omit special files from browser exports and report omissions.
-2. Pin the selected snapshot against concurrent pruning. Prepare a portable archive in private, encrypted scratch storage. For S3, include the key catalog and payloads. A full fidelity server restore uses the private restore path. Check capacity, write to a random file, verify the result and publish atomically. Release the pin after preparation. Failed preparation issues no link.
+2. Pin the exact snapshot for the grant lifetime. Build a deterministic, uncompressed tar stream on demand. Compute length from manifest metadata. Support single HTTP ranges by regenerating headers and skipping preceding extents. Never write the export to local disk. S3 exports contain opaque payload IDs and a key catalog. A failed preparation issues no link. Cancel reads on disconnect, expiry or revocation. Release the pin after all streams terminate.
 3. Generate a 256-bit link token and an independent 128-bit copyable secret with Go's `crypto/rand`. Store only their verifiers. Start the TTL when the export is ready. Show the grant ID, expiry, link and secret once in the issuing terminal. Send the secret through a different channel. Keep secrets out of arguments, shell history, logs and audit records.
-4. `safe shares` lists grant IDs, scope, state and expiry locally. `safe revoke ID` invalidates the claim and session, aborts active streams and removes the temporary export. A lost secret requires a fresh grant. Revocation cannot erase bytes already delivered.
+4. `safe shares` lists grant IDs, scope, state and expiry locally. `safe revoke ID` invalidates the claim and session, aborts active streams and releases its snapshot pin. A lost secret requires a fresh grant. Revocation cannot erase bytes already delivered.
 
 ## Browser and service boundaries
 
@@ -46,6 +46,6 @@ Run `safe gateway` in a separate container behind TLS on a dedicated origin. It 
 - Check the exact origin and restrict requests to the same origin. Rate-limit by grant and client, return uniform failures and use constant-time verifier comparisons. Atomically exchange a valid pair for one random server-side session. No second redemption. Session verifiers expire no later than the original grant.
 - Send a [host-only cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie) with the `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Strict` and `Path=/`. Use a strict CSP, frame denial, `no-store`, `no-referrer` and attachment disposition. Disable proxy caching, response buffering and sensitive request logging. Never redirect to a raw S3 URL.
 - One session may retry and resume a download with HTTP Range until expiry. Only one stream per grant at a time. Enforce a hard deadline even during an active stream. Budget enough TTL for a large archive. This limits redemption to one session. It cannot prevent a recipient from copying the resulting file.
-- Keep grant state in the worker. For v1, invalidate outstanding grants on worker restart and remove abandoned exports before accepting new requests. Record issue, redemption, failure, expiry and revocation by opaque ID. Removing a source from policy revokes its grants.
+- Keep grant state in the worker. For v1, invalidate outstanding grants on worker restart and release expired pins before accepting new requests. Record issue, redemption, failure, expiry and revocation by opaque ID. Removing a source from policy revokes its grants.
 
 Test simultaneous claims, link scanners, invalid codes, range requests after expiry, cancellation during transfer, worker restart, archive traversal, wrong source IDs and changes to `latest` after issue. Production use depends on these tests. If named-recipient identity is needed later, require verified authentication before redemption and bind the grant to that identity.

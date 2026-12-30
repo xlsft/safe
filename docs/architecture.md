@@ -1,6 +1,6 @@
 # How Safe runs a backup
 
-**ADR 001 · Proposed · 2026-12-30.** Review this design before implementing the Go service. Commands below describe the intended CLI. The [configuration reference](configuration.md) defines the YAML.
+**ADR 001 · Accepted · 2026-12-30.** This is the target contract for the Go service. Commands below describe the intended CLI. The [configuration reference](configuration.md) defines the YAML.
 
 ## The recovery requirement
 
@@ -140,7 +140,7 @@ v1/<scope>/retired/<history>/<run>    explicit retirement record
 
 Incremental storage saves destination traffic. A local or SSH capture can still read the entire selection. With SSH this can transfer the whole tree to the coordinator. Reuse a prior S3 block list only for the same pinned, immutable source version and verified destination references. Otherwise perform conditional reads. A failed transfer retries the buffered block within the run deadline. A lost process starts a fresh capture after reconciling cleanup and receipts. Existing blocks remain reusable.
 
-The steady-state path requires a small journal, bounded block buffers and metadata space. It keeps no full local mirror. [Temporary downloads](sharing.md) still require export space. Streaming ties hook duration to network throughput. For databases prefer an externally mounted consistent snapshot. Direct service stops require an independent on-host restart timer.
+The steady-state path requires a small journal, bounded block buffers and metadata space. It keeps no full local mirror. The [disk budget](operations.md#disk-budget) covers temporary metadata. [Downloads](sharing.md) stream deterministic archives from a pinned snapshot without creating a local archive. Streaming ties hook duration to network throughput. For databases prefer an externally mounted consistent snapshot. Direct service stops require an independent on-host restart timer.
 
 ### Maintenance and operator control
 

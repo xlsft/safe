@@ -1,6 +1,6 @@
 # Keys and disaster recovery
 
-**Proposal.** Data recovery and restarting scheduled backups have different dependencies. Recovering existing data must work without SSH, incoming bucket credentials, the original machine or access to its identity provider.
+**Accepted design.** Data recovery and restarting scheduled backups have different dependencies. Recovering existing data must work without SSH, incoming bucket credentials, the original machine or access to its identity provider.
 
 ## Keychain
 

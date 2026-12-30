@@ -1,6 +1,6 @@
 # YAML reference
 
-**Proposed v1.** These are design decisions for review. The examples describe the intended behavior of Safe.
+**Accepted design for v1.** The examples describe the intended behavior of Safe.
 
 The [editor schema](../safe.schema.json) checks the structure of each file, including partial files. The proposed Go loader would also resolve includes and references, validate cron ranges and check paths after normalization.
 

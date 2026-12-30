@@ -8,6 +8,7 @@ runtime:
   log: {level: info, format: json}
 
 limits:
+  disk: {max: 256MiB, reserve: 512MiB}
   concurrency: 2
   bandwidth: 50MB/s
   timeout: 3h
