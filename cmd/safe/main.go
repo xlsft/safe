@@ -21,12 +21,16 @@ import (
 	"github.com/xlsft/safe/internal/engine"
 	"github.com/xlsft/safe/internal/secret"
 	"github.com/xlsft/safe/internal/server"
+	"github.com/xlsft/safe/internal/share"
 )
 
 var version = "dev"
 
 const help = `safe COMMAND [arguments] [-c safe.yaml]
 
+  gateway --socket PATH         dedicated download frontend behind HTTPS
+  share SOURCE@TAG --all        prepare a link (--path /dir for a subtree, --ttl 15m)
+  shares | revoke ID            list or revoke local grants
   serve                         run scheduler and reload on SIGHUP
   validate                      compile YAML offline
   init STORE                    create a new encrypted repository
@@ -77,6 +81,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	apply := fs.Bool("apply", false, "apply a retention plan")
 	full := fs.Bool("full", false, "read all referenced data")
 	maint := fs.String("maintenance-file", "", "separate S3 maintenance credential file")
+	ttl := fs.String("ttl", "", "duration within policy")
+	subtree := fs.String("path", "", "archive subtree")
+	all := fs.Bool("all", false, "explicitly approve whole snapshot")
+	socket := fs.String("socket", "/var/lib/safe/gateway/safe.sock", "download socket")
+	listen := fs.String("listen", "127.0.0.1:8080", "gateway listener")
 	var pos []string
 	for len(args) > 0 {
 		if e := fs.Parse(args); e != nil {
@@ -114,6 +123,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		_, e = fmt.Fprintln(out, id.Recipient())
 		return e
 	}
+	if command == "gateway" {
+		return gateway(ctx, *socket, *listen)
+	}
 	load := config.Load
 	switch command {
 	case "recover", "restore", "snapshots", "verify", "keychain", "init":
@@ -122,6 +134,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	c, e := load(*path)
 	if e != nil {
 		return e
+	}
+	if command == "share" || command == "shares" || command == "revoke" {
+		return manage(ctx, out, c.Runtime.State, share.Request{Action: command, Ref: arg(0), ID: arg(0), TTL: *ttl, Path: *subtree, All: *all})
 	}
 	if command == "validate" {
 		return print(map[string]int{"sources": len(c.Sources), "stores": len(c.Stores)}, nil)
@@ -201,7 +216,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				}
 			}
 		}()
-		return app.Serve(ctx)
+		if c.Share == nil {
+			return app.Serve(ctx)
+		}
+		child, done := context.WithCancel(ctx)
+		defer done()
+		results := make(chan error, 2)
+		go func() { results <- share.New(app).Serve(child) }()
+		go func() { results <- app.Serve(child) }()
+		first := <-results
+		done()
+		return errors.Join(first, <-results)
 	case "recovery-export":
 		return print(app.ExportRecovery(ctx))
 	case "plan":

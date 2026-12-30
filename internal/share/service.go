@@ -1,0 +1,329 @@
+// Package share exposes separate local administrator and restricted download sockets.
+package share
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xlsft/safe/internal/engine"
+	"golang.org/x/time/rate"
+)
+
+const cookie = "__Host-safe"
+
+type Request struct {
+	Action, Ref, Path, TTL, ID string
+	All                        bool
+}
+type Info struct {
+	ID, Source, Snapshot, Path string
+	Expires                    time.Time
+	Size                       int64
+	Claimed                    bool
+}
+type Issued struct {
+	Grant        Info
+	Link, Secret string
+}
+type stream interface {
+	WriteRange(context.Context, io.Writer, int64, int64) error
+	Close()
+}
+type grant struct {
+	info                 Info
+	token, code, session [32]byte
+	data                 stream
+	cancel               context.CancelFunc
+	revoked              bool
+}
+type Service struct {
+	App      *engine.App
+	mu       sync.Mutex
+	grants   map[string]*grant
+	attempts *rate.Limiter
+}
+
+func New(a *engine.App) *Service {
+	return &Service{App: a, grants: map[string]*grant{}, attempts: rate.NewLimiter(3, 12)}
+}
+func random(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+func digest(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+func same(a, b [32]byte) bool  { return subtle.ConstantTimeCompare(a[:], b[:]) == 1 }
+func (s *Service) allowed(g *grant) bool {
+	p := s.App.Config().Share
+	return !g.revoked && p != nil && slices.Contains(p.Sources, g.info.Source) && time.Now().Before(g.info.Expires)
+}
+func (s *Service) drop(g *grant) {
+	delete(s.grants, g.info.ID)
+	g.revoked = true
+	if g.cancel != nil {
+		g.cancel()
+	} else {
+		g.data.Close()
+	}
+}
+func (s *Service) sweep(all bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range s.grants {
+		if all || !s.allowed(g) {
+			s.drop(g)
+		}
+	}
+}
+func (s *Service) issue(ctx context.Context, q Request) (Issued, error) {
+	p := s.App.Config().Share
+	src, _, ok := strings.Cut(q.Ref, "@")
+	if !ok || p == nil || !slices.Contains(p.Sources, src) || q.All == (q.Path != "") {
+		return Issued{}, errors.New("source disabled or select exactly one of --all and --path")
+	}
+	maxTTL, _ := time.ParseDuration(p.TTL)
+	ttl := maxTTL
+	if q.TTL != "" {
+		ttl, _ = time.ParseDuration(q.TTL)
+	}
+	if ttl <= 0 || ttl > maxTTL {
+		return Issued{}, errors.New("duration outside policy")
+	}
+	x, e := s.App.Export(ctx, q.Ref, q.Path)
+	if e != nil {
+		return Issued{}, e
+	}
+	tok, code := random(32), random(16)
+	g := &grant{info: Info{ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path, Size: x.Size, Expires: time.Now().UTC().Add(ttl)}, data: x, token: digest(tok), code: digest(code)}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.allowed(g) || len(s.grants) >= 128 {
+		x.Close()
+		return Issued{}, errors.New("grant unavailable")
+	}
+	s.grants[g.info.ID] = g
+	return Issued{g.info, p.URL + "/#" + tok, code}, nil
+}
+func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
+	var q Request
+	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q) != nil {
+		http.Error(w, "invalid request", 400)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	enc := json.NewEncoder(w)
+	switch q.Action {
+	case "share":
+		v, e := s.issue(r.Context(), q)
+		if e != nil {
+			http.Error(w, e.Error(), 400)
+			return
+		}
+		enc.Encode(v)
+	case "shares", "revoke":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if q.Action == "revoke" {
+			g := s.grants[q.ID]
+			if g == nil {
+				http.NotFound(w, r)
+				return
+			}
+			s.drop(g)
+			enc.Encode(true)
+			return
+		}
+		out := []Info{}
+		for _, g := range s.grants {
+			if s.allowed(g) {
+				out = append(out, g.info)
+			}
+		}
+		enc.Encode(out)
+	default:
+		http.NotFound(w, r)
+	}
+}
+func deny(w http.ResponseWriter) { http.Error(w, "Unavailable", http.StatusForbidden) }
+func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
+	p := s.App.Config().Share
+	if p == nil || r.Header.Get("Origin") != p.URL || !s.attempts.Allow() {
+		deny(w)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if e := r.ParseForm(); e != nil {
+		deny(w)
+		return
+	}
+	a, b := digest(r.PostForm.Get("token")), digest(r.PostForm.Get("code"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range s.grants {
+		if !g.info.Claimed && same(a, g.token) && same(b, g.code) && s.allowed(g) {
+			v := random(32)
+			g.session = digest(v)
+			g.info.Claimed = true
+			http.SetCookie(w, &http.Cookie{Name: cookie, Value: v, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", Expires: g.info.Expires})
+			http.Redirect(w, r, "/file", http.StatusSeeOther)
+			return
+		}
+	}
+	deny(w)
+}
+func parseRange(header string, size int64) (int64, int64, error) {
+	if header == "" {
+		return 0, size, nil
+	}
+	a, b, ok := strings.Cut(strings.TrimPrefix(header, "bytes="), "-")
+	start, err := strconv.ParseInt(a, 10, 64)
+	if !ok || !strings.HasPrefix(header, "bytes=") || err != nil || start < 0 || start >= size {
+		return 0, 0, errors.New("invalid range")
+	}
+	last := size - 1
+	if b != "" {
+		last, err = strconv.ParseInt(b, 10, 64)
+		if err != nil || last < start {
+			return 0, 0, errors.New("invalid range")
+		}
+	}
+	return start, min(last, size-1) - start + 1, nil
+}
+func (s *Service) file(w http.ResponseWriter, r *http.Request) {
+	v, e := r.Cookie(cookie)
+	if e != nil {
+		deny(w)
+		return
+	}
+	h := digest(v.Value)
+	s.mu.Lock()
+	var g *grant
+	for _, j := range s.grants {
+		if j.info.Claimed && same(j.session, h) && s.allowed(j) && j.cancel == nil {
+			g = j
+			break
+		}
+	}
+	if g == nil {
+		s.mu.Unlock()
+		deny(w)
+		return
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), g.info.Expires)
+	g.cancel = cancel
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		g.cancel = nil
+		if g.revoked {
+			g.data.Close()
+		}
+	}()
+	header := r.Header.Get("Range")
+	start, n, e := parseRange(header, g.info.Size)
+	if e != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", g.info.Size))
+		w.WriteHeader(416)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tar")
+	w.Header().Set("Content-Disposition", "attachment; filename=snapshot.tar")
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Length", fmt.Sprint(n))
+	if header != "" {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+n-1, g.info.Size))
+		w.WriteHeader(206)
+	}
+	if r.Method == "GET" {
+		if e = g.data.WriteRange(ctx, w, start, n); e != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+func (s *Service) Public() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /claim", s.claim)
+	mux.HandleFunc("GET /file", s.file)
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		nonce := random(20)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		fmt.Fprintf(w, landing, nonce, nonce)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	})
+}
+func Dial(file string) *http.Transport {
+	return &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", file)
+	}}
+}
+func (s *Service) Serve(ctx context.Context) error {
+	dir := s.App.Config().Runtime.State
+	done := make(chan error, 2)
+	defer s.sweep(true)
+	for name, h := range map[string]http.Handler{"operator": http.HandlerFunc(s.admin), "gateway": s.Public()} {
+		path := filepath.Join(dir, name, "safe.sock")
+		if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			return e
+		}
+		if st, e := os.Lstat(path); e == nil {
+			if st.Mode()&os.ModeSocket == 0 {
+				return errors.New("socket path occupied")
+			}
+			if c, e := net.DialTimeout("unix", path, time.Second); e == nil {
+				c.Close()
+				return errors.New("socket already active")
+			}
+			if e = os.Remove(path); e != nil {
+				return e
+			}
+		}
+		l, e := net.Listen("unix", path)
+		if e != nil {
+			return e
+		}
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
+		defer srv.Close()
+		go func() { done <- srv.Serve(l) }()
+	}
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case e := <-done:
+			return e
+		case <-t.C:
+			s.sweep(false)
+		}
+	}
+}
+
+const landing = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Safe · Private download</title>
+<style nonce="%s">body{margin:0;background:#f3f5f2;color:#132a25;font:16px system-ui}main{max-width:24rem;margin:15vh auto;padding:2rem}strong{letter-spacing:.15em}h1{font-size:2.2rem;margin-top:2em}input,button{box-sizing:border-box;width:100%%;font:inherit;padding:1rem;border:1px solid #526961;border-radius:.5rem;margin:.6rem 0}button{background:#11493b;color:white;cursor:pointer}</style>
+<main><strong>SAFE</strong><h1>Private download</h1><p>Enter the separate code you received. This link opens one download session.</p><form method="post" action="/claim"><input type="hidden" id="token" name="token"><label>Download code<input required type="password" name="code" autocomplete="off" maxlength="128"></label><button>Download archive</button></form></main>
+<script nonce="%s">document.getElementById("token").value=location.hash.slice(1);history.replaceState(null,"","/")</script></html>`
