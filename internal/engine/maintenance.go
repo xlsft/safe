@@ -111,6 +111,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		return nil, e
 	}
 	defer release()
+	verified := ""
 	if apply {
 		if maintenance == (config.Secret{}) || maintenance == store.S3.Credentials {
 			return nil, errors.New("separate maintenance credentials required")
@@ -124,10 +125,14 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 {
 			return nil, errors.New("complete a healthy verification cycle before pruning")
 		}
+		verified = st.ID
 	}
 	r, e := a.repository(ctx, c, name, nil)
 	if e != nil {
 		return nil, e
+	}
+	if apply && r.ID != verified {
+		return nil, errors.New("repository changed since verification")
 	}
 	rows, e := r.History(ctx, "", false)
 	if e != nil {
