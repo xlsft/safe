@@ -1,0 +1,314 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"filippo.io/age"
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/internal/bucket"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/server"
+	"golang.org/x/sys/unix"
+	"golang.org/x/time/rate"
+)
+
+type Options struct {
+	AllowHooks bool
+	Resolve    secret.Resolver
+	OnEvent    func(event.Event)
+}
+type App struct {
+	mu        sync.RWMutex
+	cfg       *config.Config
+	opts      Options
+	available chan struct{}
+	global    *rate.Limiter
+	stop      context.CancelFunc
+	life      context.Context
+}
+
+func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {
+	if e := c.Validate(); e != nil {
+		return nil, e
+	}
+	if !o.AllowHooks {
+		for _, s := range c.Sources {
+			if hooks(s) {
+				return nil, errors.New("hooks disabled: opt in only for trusted configuration")
+			}
+		}
+	}
+	life, stop := context.WithCancel(ctx)
+	return &App{cfg: c, opts: o, available: make(chan struct{}, c.Limits.Concurrency), global: limiter(c.Limits.Bandwidth), life: life, stop: stop}, nil
+}
+func (a *App) Close() error           { a.stop(); return nil }
+func (a *App) Config() *config.Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
+func (a *App) resolver(c *config.Config) secret.Resolver {
+	if a.opts.Resolve != nil {
+		return a.opts.Resolve
+	}
+	return secret.From(c).Resolve
+}
+func (a *App) emit(v event.Event) {
+	if a.opts.OnEvent != nil {
+		v.At = time.Now().UTC()
+		v.Version = 1
+		v.ID = repo.Nonce()
+		a.opts.OnEvent(v)
+	}
+}
+func hooks(s config.Source) bool {
+	return s.Server != nil && (len(s.Server.Hooks.Before) > 0 || len(s.Server.Hooks.After) > 0)
+}
+func limiter(s string) *rate.Limiter {
+	if n := config.Bytes(s); n > 0 {
+		return rate.NewLimiter(rate.Limit(n), 128<<10)
+	}
+	return nil
+}
+func (a *App) wait(l *rate.Limiter) func(context.Context, int) error {
+	return func(ctx context.Context, n int) error {
+		for n > 0 {
+			m := min(n, 128<<10)
+			for _, lim := range []*rate.Limiter{a.global, l} {
+				if lim != nil {
+					if e := lim.WaitN(ctx, m); e != nil {
+						return e
+					}
+				}
+			}
+			n -= m
+		}
+		return ctx.Err()
+	}
+}
+func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*bucket.Client, *age.X25519Identity, error) {
+	st, ok := c.Stores[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown store %q", name)
+	}
+	res := a.resolver(c)
+	raw, e := res(st.Repository.Identity)
+	if e != nil {
+		return nil, nil, e
+	}
+	id, e := secret.Identity(raw)
+	if e != nil {
+		return nil, nil, e
+	}
+	client, e := bucket.New(ctx, st.S3, res)
+	if e != nil {
+		return nil, nil, e
+	}
+	client.Wait = a.wait(lim)
+	return client, id, nil
+}
+func (a *App) repository(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*repo.Repo, error) {
+	b, id, e := a.store(ctx, c, name, lim)
+	if e != nil {
+		return nil, e
+	}
+	return repo.Open(ctx, b, c.Stores[name], id)
+}
+func (a *App) Init(ctx context.Context, name string) error {
+	c := a.Config()
+	b, id, e := a.store(ctx, c, name, nil)
+	if e != nil {
+		return e
+	}
+	recipients := []age.Recipient{id.Recipient()}
+	if c.Recovery != nil {
+		v, e := secret.Public(c.Recovery.Recipient)
+		if e != nil {
+			return e
+		}
+		if v.(*age.X25519Recipient).String() == id.Recipient().String() {
+			return errors.New("use independent recovery identity")
+		}
+		recipients = append(recipients, v)
+	}
+	if e = repo.Init(ctx, b, c.Stores[name], recipients...); e != nil {
+		return e
+	}
+	if _, e = a.repository(ctx, c, name, nil); e != nil {
+		return e
+	}
+	if c.Recovery != nil && c.Recovery.To == name {
+		_, e = a.ExportRecovery(ctx)
+	}
+	return e
+}
+
+type Recovery struct {
+	Config  *config.Config
+	Entries map[string][]byte
+	Stores  map[string]string
+}
+
+func (a *App) ExportRecovery(ctx context.Context) (string, error) {
+	c := a.Config()
+	v := c.Recovery
+	if v == nil {
+		return "", errors.New("recovery policy missing")
+	}
+	target, e := secret.Public(v.Recipient)
+	if e != nil {
+		return "", e
+	}
+	bundle := Recovery{Config: c, Stores: map[string]string{}}
+	if v.Keychain {
+		bundle.Entries, e = secret.From(c).Entries()
+		if e != nil {
+			return "", e
+		}
+	}
+	for k := range c.Stores {
+		r, e := a.repository(ctx, c, k, nil)
+		if e != nil {
+			return "", e
+		}
+		bundle.Stores[k] = r.ID
+	}
+	b, e := json.Marshal(bundle)
+	if e != nil {
+		return "", e
+	}
+	if len(b) > 16<<20 {
+		return "", errors.New("recovery bundle exceeds limit")
+	}
+	sealed, e := secret.Seal(b, target)
+	if e != nil {
+		return "", e
+	}
+	client, e := bucket.New(ctx, c.Stores[v.To].S3, a.resolver(c))
+	if e != nil {
+		return "", e
+	}
+	key := fmt.Sprintf("v1/recovery/%x.age", sha256.Sum256(sealed))
+	if e = client.Create(ctx, key, sealed); e != nil {
+		return "", e
+	}
+	check, e := client.Get(ctx, key, 17<<20)
+	if e != nil {
+		return "", e
+	}
+	if !bytes.Equal(check, sealed) {
+		return "", repo.ErrCorrupt
+	}
+	return key, nil
+}
+func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Snapshot, error) {
+	r, e := a.repository(ctx, a.Config(), store, nil)
+	if e != nil {
+		return nil, e
+	}
+	rows, e := r.History(ctx, "", held)
+	if e != nil {
+		return nil, e
+	}
+	counts := map[string]int{}
+	for i, v := range rows {
+		counts[v.Source]++
+		n := a.Config().Sources[v.Source].Tags
+		if n > 0 && counts[v.Source] > n {
+			rows[i].Tag = ""
+		}
+	}
+	return rows, nil
+}
+func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.Snapshot, error) {
+	c := a.Config()
+	var s repo.Snapshot
+	if strings.Contains(ref, "@") {
+		src, sel, e := repo.Split(ref)
+		if e != nil {
+			return nil, s, e
+		}
+		source, ok := c.Sources[src]
+		if !ok {
+			return nil, s, repo.ErrMissing
+		}
+		r, e := a.repository(ctx, c, source.To, nil)
+		if e != nil {
+			return nil, s, e
+		}
+		s, e = r.Resolve(ctx, src, sel, source.Tags)
+		return r, s, e
+	}
+	r, e := a.repository(ctx, c, store, nil)
+	if e != nil {
+		return nil, s, e
+	}
+	rows, e := r.History(ctx, "", false)
+	if e != nil {
+		return nil, s, e
+	}
+	for _, row := range rows {
+		if row.ID == ref {
+			return r, row, r.ValidateRoot(ctx, row)
+		}
+	}
+	return nil, s, repo.ErrMissing
+}
+func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
+	r, s, e := a.Lookup(ctx, store, ref)
+	if e != nil {
+		return e
+	}
+	if s.Kind == "server" {
+		return server.Restore(ctx, dest, func(add server.Sink) error { return r.Each(ctx, s, add) })
+	}
+	if !strings.HasPrefix(dest, "s3://") {
+		return errors.New("object restore requires s3://bucket/prefix/")
+	}
+	name, prefix, _ := strings.Cut(strings.TrimPrefix(dest, "s3://"), "/")
+	if name == "" || prefix != "" && !strings.HasSuffix(prefix, "/") {
+		return errors.New("invalid destination")
+	}
+	c := a.Config()
+	dst := config.S3{Profile: "default", Bucket: name, Prefix: prefix}
+	for _, st := range c.Stores {
+		if config.Overlap(dst, st.S3) {
+			return errors.New("destination overlaps archive")
+		}
+	}
+	b, e := bucket.New(ctx, dst, a.resolver(c))
+	if e != nil {
+		return e
+	}
+	if e = b.Walk(ctx, "", func(string, time.Time) error { return errors.New("destination is not empty") }); e != nil {
+		return e
+	}
+	return r.Each(ctx, s, func(v repo.Entry, rd io.Reader) error { return b.Restore(ctx, v, rd, s.Prefix) })
+}
+func Lock(dir, name string, exclusive bool) (func(), error) {
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return nil, e
+	}
+	f, e := os.OpenFile(filepath.Join(dir, name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return nil, e
+	}
+	mode := unix.LOCK_SH
+	if exclusive {
+		mode = unix.LOCK_EX
+	}
+	if e = unix.Flock(int(f.Fd()), mode|unix.LOCK_NB); e != nil {
+		f.Close()
+		return nil, fmt.Errorf("%s busy: %w", name, e)
+	}
+	return func() { f.Close() }, nil
+}
