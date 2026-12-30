@@ -40,23 +40,7 @@ func Read(ctx context.Context, in io.Reader, out io.Writer) error {
 		return e
 	}
 	e = Capture(ctx, config.Server{Root: req.Root, Include: req.Include, Exclude: req.Exclude}, func(v repo.Entry, r io.Reader) error {
-		b, e := json.Marshal(v)
-		if e != nil {
-			return e
-		}
-		if len(b) > 4<<20 {
-			return errors.New("metadata too large")
-		}
-		if e = binary.Write(out, binary.BigEndian, uint32(len(b))); e != nil {
-			return e
-		}
-		if _, e = out.Write(b); e != nil {
-			return e
-		}
-		if v.Size > 0 {
-			_, e = io.CopyN(out, r, v.Size)
-		}
-		return e
+		return writeEntry(out, v, r)
 	})
 	if e != nil {
 		return e
@@ -206,4 +190,24 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 		quoted = append(quoted, "'"+strings.ReplaceAll(s, "'", "'\\''")+"'")
 	}
 	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
+}
+
+func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error {
+	b, e := json.Marshal(v)
+	if e != nil {
+		return e
+	}
+	if len(b) > 4<<20 {
+		return errors.New("metadata too large")
+	}
+	if e = binary.Write(out, binary.BigEndian, uint32(len(b))); e != nil {
+		return e
+	}
+	if _, e = out.Write(b); e != nil {
+		return e
+	}
+	if v.Size > 0 {
+		_, e = io.CopyN(out, r, v.Size)
+	}
+	return e
 }

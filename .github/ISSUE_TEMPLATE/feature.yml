@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a source, command or improvement to a backup workflow.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the backup or recovery task and where you get stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Proposed behavior
+      description: Show the command or YAML you would like to use. Use example names and omit secrets.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Platforms and alternatives
+      description: Which storage providers or resource limits matter? How do you handle this today?

@@ -14,11 +14,13 @@ import (
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
-	"github.com/xlsft/safe/internal/bucket"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
-	"github.com/xlsft/safe/internal/server"
-	"golang.org/x/sys/unix"
+	"github.com/xlsft/safe/internal/sources/bucket"
+	"github.com/xlsft/safe/internal/sources/server"
+	local "github.com/xlsft/safe/internal/state"
+	"github.com/xlsft/safe/internal/transport"
+	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
 var ErrHeld = errors.New("snapshot on hold")
@@ -45,21 +47,6 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 		}
 	}
 	return Plan{name, s.To, r.ID, config.Bytes(r.Config.Repository.Block), hooks(s)}, nil
-}
-func Disk(c *config.Config) error {
-	for _, d := range []string{c.Runtime.State, c.Runtime.Cache} {
-		if e := os.MkdirAll(d, 0700); e != nil {
-			return e
-		}
-		var fs unix.Statfs_t
-		if e := unix.Statfs(d, &fs); e != nil {
-			return e
-		}
-		if int64(fs.Bavail)*int64(fs.Bsize) < config.Bytes(c.Limits.Disk.Reserve) || fs.Files > 0 && fs.Ffree < 16 {
-			return errors.New("insufficient free space or inodes")
-		}
-	}
-	return nil
 }
 func selection(s config.Source) string {
 	var v any
@@ -89,7 +76,7 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	case <-a.life.Done():
 		return snap, a.life.Err()
 	}
-	ctx = bucket.WithRetries(ctx, *s.Limits.Retries)
+	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -107,15 +94,15 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 		}
 		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.Bytes, Reason: snap.Reason})
 	}()
-	if e := Disk(c); e != nil {
+	if e := local.CheckDisk(c); e != nil {
 		return snap, e
 	}
-	unlock, e := Lock(c.Runtime.State, "store-"+s.To, false)
+	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
 	if e != nil {
 		return snap, e
 	}
 	defer unlock()
-	release, e := Lock(c.Runtime.State, "run-"+name, true)
+	release, e := local.Lock(c.Runtime.State, "run-"+name, true)
 	if e != nil {
 		return snap, e
 	}
@@ -150,30 +137,30 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	last := time.Now()
 	add := func(v repo.Entry, rd io.Reader) error {
 		if time.Since(last) > time.Second {
-			if e := Disk(c); e != nil {
+			if e := local.CheckDisk(c); e != nil {
 				return e
 			}
 			last = time.Now()
 		}
 		if s.Server != nil && !s.Server.Local {
-			rd = bucket.Throttled{Ctx: ctx, R: rd, Wait: a.wait(limit)}
+			rd = transport.Throttled{Ctx: ctx, R: rd, Wait: a.wait(limit)}
 		}
 		return w.Add(v, rd)
 	}
 	if s.S3 != nil {
 		w.SetPrefix(s.S3.Prefix)
-		src, e := bucket.New(ctx, *s.S3, a.resolver(c))
+		src, e := s3client.New(ctx, *s.S3, a.resolver(c))
 		if e != nil {
 			return snap, e
 		}
 		src.Wait = a.wait(limit)
-		if e = src.Capture(ctx, add); e != nil {
+		if e = bucket.Capture(ctx, src, add); e != nil {
 			return snap, e
 		}
 	} else if e = a.capture(ctx, c, name, s, add); e != nil {
 		return snap, e
 	}
-	if e = Disk(c); e != nil {
+	if e = local.CheckDisk(c); e != nil {
 		return snap, e
 	}
 	snap, e = w.Finish()
@@ -218,7 +205,7 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	}
 	if len(v.Hooks.After) > 0 {
 		raw, _ := json.Marshal(v)
-		if e := writeState(c, journal, raw, true); e != nil {
+		if e := local.Write(c, journal, raw, true); e != nil {
 			return e
 		}
 		defer func() {
@@ -245,7 +232,7 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 	if !ok || s.Server == nil || !a.opts.AllowHooks {
 		return errors.New("unknown source or hooks disabled")
 	}
-	unlock, e := Lock(c.Runtime.State, "run-"+name, true)
+	unlock, e := local.Lock(c.Runtime.State, "run-"+name, true)
 	if e != nil {
 		return e
 	}
@@ -274,7 +261,7 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if !ok {
 		return errors.New("unknown source")
 	}
-	unlock, e := Lock(c.Runtime.State, "store-"+s.To, true)
+	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, true)
 	if e != nil {
 		return e
 	}

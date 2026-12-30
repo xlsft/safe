@@ -1,0 +1,33 @@
+name: Commitlint
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  messages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: .github/commitlint
+      - name: Check commit messages and PR title
+        working-directory: .github/commitlint
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [[ -n "$PR_TITLE" ]]; then
+            printf '%s\n' "$PR_TITLE" | npx --no-install commitlint
+          fi
+          npx --no-install commitlint --from "$BASE" --to "$HEAD_SHA"

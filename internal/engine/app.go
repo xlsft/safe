@@ -8,21 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"filippo.io/age"
+	"golang.org/x/time/rate"
+
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
-	"github.com/xlsft/safe/internal/bucket"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
-	"github.com/xlsft/safe/internal/server"
-	"golang.org/x/sys/unix"
-	"golang.org/x/time/rate"
+	"github.com/xlsft/safe/internal/sources/server"
+	local "github.com/xlsft/safe/internal/state"
+	s3target "github.com/xlsft/safe/internal/targets/s3"
 )
 
 type Options struct {
@@ -97,7 +96,7 @@ func (a *App) wait(l *rate.Limiter) func(context.Context, int) error {
 		return ctx.Err()
 	}
 }
-func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*bucket.Client, *age.X25519Identity, error) {
+func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*s3target.Store, *age.X25519Identity, error) {
 	st, ok := c.Stores[name]
 	if !ok {
 		return nil, nil, fmt.Errorf("unknown store %q", name)
@@ -111,7 +110,7 @@ func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rat
 	if e != nil {
 		return nil, nil, e
 	}
-	client, e := bucket.New(ctx, st.S3, res)
+	client, e := s3target.New(ctx, st.S3, res)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -119,7 +118,7 @@ func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rat
 	last := time.Now()
 	client.Wait = func(ctx context.Context, n int) error {
 		if time.Since(last) > time.Second {
-			if e := Disk(c); e != nil {
+			if e := local.CheckDisk(c); e != nil {
 				return e
 			}
 			last = time.Now()
@@ -205,7 +204,7 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	client, e := bucket.New(ctx, c.Stores[v.To].S3, a.resolver(c))
+	client, e := s3target.New(ctx, c.Stores[v.To].S3, a.resolver(c))
 	if e != nil {
 		return "", e
 	}
@@ -289,7 +288,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if _, ok := cfg.Stores[store]; !ok {
 		return errors.New("unknown store")
 	}
-	release, e := Lock(cfg.Runtime.State, "store-"+store, false)
+	release, e := local.Lock(cfg.Runtime.State, "store-"+store, false)
 	if e != nil {
 		return e
 	}
@@ -315,7 +314,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 			return errors.New("destination overlaps archive")
 		}
 	}
-	b, e := bucket.New(ctx, dst, a.resolver(c))
+	b, e := s3target.New(ctx, dst, a.resolver(c))
 	if e != nil {
 		return e
 	}
@@ -323,22 +322,4 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 		return e
 	}
 	return r.Each(ctx, s, func(v repo.Entry, rd io.Reader) error { return b.Restore(ctx, v, rd, s.Prefix) })
-}
-func Lock(dir, name string, exclusive bool) (func(), error) {
-	if e := os.MkdirAll(dir, 0700); e != nil {
-		return nil, e
-	}
-	f, e := os.OpenFile(filepath.Join(dir, name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return nil, e
-	}
-	mode := unix.LOCK_SH
-	if exclusive {
-		mode = unix.LOCK_EX
-	}
-	if e = unix.Flock(int(f.Fd()), mode|unix.LOCK_NB); e != nil {
-		f.Close()
-		return nil, fmt.Errorf("%s busy: %w", name, e)
-	}
-	return func() { f.Close() }, nil
 }

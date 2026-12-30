@@ -30,12 +30,15 @@ func File(path string, private bool) ([]byte, error) {
 		return nil, e
 	}
 	defer f.Close()
+	return readRegular(f, private)
+}
+func readRegular(f *os.File, private bool) ([]byte, error) {
 	info, e := f.Stat()
 	if e != nil {
 		return nil, e
 	}
 	if !info.Mode().IsRegular() || private && info.Mode().Perm()&0077 != 0 {
-		return nil, fmt.Errorf("expected a private regular file (0600): %s", path)
+		return nil, fmt.Errorf("expected a private regular file (0600): %s", f.Name())
 	}
 	return Read(f, 16<<20)
 }
@@ -55,17 +58,20 @@ func Public(path string) (age.Recipient, error) {
 }
 func Seal(data []byte, recipients ...age.Recipient) ([]byte, error) {
 	var b bytes.Buffer
-	w, e := age.Encrypt(&b, recipients...)
-	if e != nil {
-		return nil, e
-	}
-	if _, e = w.Write(data); e != nil {
-		return nil, e
-	}
-	if e = w.Close(); e != nil {
+	if e := sealTo(&b, data, recipients...); e != nil {
 		return nil, e
 	}
 	return b.Bytes(), nil
+}
+func sealTo(dst io.Writer, data []byte, recipients ...age.Recipient) error {
+	w, e := age.Encrypt(dst, recipients...)
+	if e != nil {
+		return e
+	}
+	if _, e = w.Write(data); e != nil {
+		return e
+	}
+	return w.Close()
 }
 func Open(data []byte, id age.Identity) ([]byte, error) {
 	r, e := age.Decrypt(bytes.NewReader(data), id)
@@ -85,15 +91,12 @@ func Atomic(path string, b []byte, create bool) error {
 	if e != nil {
 		return e
 	}
+	return commitTemp(f, path, b, create)
+}
+func commitTemp(f *os.File, path string, b []byte, create bool) error {
 	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, e = f.Write(b); e != nil {
-		return e
-	}
-	if e = f.Sync(); e != nil {
-		return e
-	}
-	if e = f.Close(); e != nil {
+	var e error
+	if e = writeDurable(f, b); e != nil {
 		return e
 	}
 	if create {
@@ -104,6 +107,28 @@ func Atomic(path string, b []byte, create bool) error {
 	if e != nil {
 		return e
 	}
+	return syncDir(filepath.Dir(path))
+}
+
+type durableWriter interface {
+	io.WriteCloser
+	Sync() error
+}
+
+// Report writeback and close errors before making the replacement visible.
+func writeDurable(f durableWriter, b []byte) (err error) {
+	defer func() { err = errors.Join(err, f.Close()) }()
+	n, err := f.Write(b)
+	if err != nil {
+		return err
+	}
+	if n != len(b) {
+		return io.ErrShortWrite
+	}
+	return f.Sync()
+}
+
+func syncDir(dir string) error {
 	d, e := os.Open(dir)
 	if e != nil {
 		return e

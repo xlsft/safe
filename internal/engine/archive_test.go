@@ -1,0 +1,239 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"filippo.io/age"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+)
+
+// Each case uses a unique bucket. Intercept specific operations without
+// replacing the SDK, repository format, or encryption.
+type archive struct {
+	*App
+	dir             string
+	online, offline *age.X25519Identity
+	fault           atomic.Pointer[http.HandlerFunc]
+}
+
+func (f *archive) deny(method, match string) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == method && strings.Contains(r.URL.Path+r.URL.Query().Get("prefix"), match) {
+			http.Error(w, "denied", 403)
+		}
+	})
+	f.fault.Store(&h)
+}
+
+type interceptor struct {
+	http.ResponseWriter
+	handled bool
+}
+
+func (w *interceptor) WriteHeader(code int) { w.handled = true; w.ResponseWriter.WriteHeader(code) }
+func newArchive(t *testing.T) *archive {
+	t.Helper()
+	endpoint := os.Getenv("SAFE_TEST_S3")
+	if endpoint == "" {
+		t.Skip("set SAFE_TEST_S3 to an isolated loopback S3 server")
+	}
+	u, e := url.Parse(endpoint)
+	must(t, e)
+	if u.Hostname() != "127.0.0.1" || u.Scheme != "http" || u.User != nil {
+		t.Fatal("loopback required")
+	}
+	d := t.TempDir()
+	f := &archive{dir: d}
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := f.fault.Load(); h != nil {
+			out := &interceptor{ResponseWriter: w}
+			(*h)(out, r)
+			if out.handled {
+				return
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	for k, v := range map[string]string{"AWS_CONFIG_FILE": d + "/aws", "AWS_SHARED_CREDENTIALS_FILE": d + "/none", "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_EC2_METADATA_DISABLED": "true", "AWS_ENDPOINT_URL_S3": srv.URL, "AWS_REGION": "us-east-1"} {
+		t.Setenv(k, v)
+	}
+	write := func(name, text string) { must(t, os.WriteFile(d+"/"+name, []byte(text), 0600)) }
+	write("aws", "[default]\nregion=us-east-1\naws_access_key_id=test\naws_secret_access_key=test\nendpoint_url="+srv.URL+"\n")
+	f.online, e = age.GenerateX25519Identity()
+	must(t, e)
+	f.offline, e = age.GenerateX25519Identity()
+	must(t, e)
+	write("offline.pub", f.offline.Recipient().String())
+	write("key", f.online.String())
+	write("maintenance", `{"access_key_id":"maintenance","secret_access_key":"test"}`)
+	must(t, os.Mkdir(d+"/tree", 0700))
+	write("tree/item", "abc")
+	name := "engine-" + repository.Nonce()
+	write("safe.yaml", fmt.Sprintf(`runtime: {state: %[1]s/state, cache: %[1]s/cache}
+keychain: {identity: %[1]s/unlock}
+limits: {concurrency: 1, retries: 0}
+stores:
+  archive:
+    s3: {profile: default, bucket: %[2]s, prefix: backup/}
+    repository: {identity: {file: %[1]s/key}, block: 1MiB, deduplication: store}
+    verify: {schedule: {every: 1h}, parts: 2}
+recovery: {to: archive, recipient: %[1]s/offline.pub, keychain: true}
+sources:
+  web:
+    server: {local: true, root: %[1]s/tree}
+    schedule: {every: 1h}
+    guard: {min_size: 3B}
+    to: archive
+    tags: 1
+  files:
+    s3: {profile: default, bucket: %[2]s, prefix: files/}
+    schedule: {every: 1h}
+    to: archive
+`, d, name))
+	c, e := config.Load(d + "/safe.yaml")
+	must(t, e)
+	ctx := t.Context()
+	f.App, e = Open(ctx, c, Options{AllowHooks: true})
+	must(t, e)
+	t.Cleanup(func() { f.Close() })
+	chain := secret.From(c)
+	must(t, chain.Init())
+	must(t, chain.Put("sample", []byte("test-value")))
+	b, _, e := f.store(ctx, c, "archive", nil)
+	must(t, e)
+	_, e = b.API.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &name})
+	must(t, e)
+	key := "files/test"
+	_, e = b.API.PutObject(ctx, &s3.PutObjectInput{Bucket: &name, Key: &key, Body: strings.NewReader("abc")})
+	must(t, e)
+	must(t, f.Init(ctx, "archive"))
+	return f
+}
+
+func TestRecoverOnFreshMachine(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	key, e := f.ExportRecovery(ctx)
+	must(t, e)
+	id := strings.TrimSuffix(filepath.Base(key), ".age")
+	dest := t.TempDir() + "/restored"
+	reject(t, f.RecoverBundle(ctx, "archive", "broken", dest))
+	reject(t, f.RecoverBundle(ctx, "archive", id, "relative"))
+	reject(t, f.RecoverBundle(ctx, "unknown", id, dest))
+	reject(t, f.RecoverBundle(ctx, "archive", strings.Repeat("0", 64), dest))
+	reject(t, f.RecoverBundle(ctx, "archive", id, dest))
+	must(t, os.Remove(c.Keychain.File))
+	must(t, os.Remove(c.Keychain.Identity))
+	must(t, os.WriteFile(f.dir+"/key", []byte(f.offline.String()), 0600))
+	must(t, f.RecoverBundle(ctx, "archive", id, dest))
+	chain := secret.Chain{File: dest + "/keychain.age", Key: dest + "/private/safe.agekey"}
+	value, e := chain.Resolve(config.Secret{Key: "sample"})
+	must(t, e)
+	if string(value) != "test-value" {
+		t.Fatal("lost recovered key")
+	}
+	reject(t, f.RecoverBundle(ctx, "archive", id, dest))
+	b, _, e := f.store(ctx, c, "archive", nil)
+	must(t, e)
+	bad := strings.Repeat("1", 64)
+	must(t, b.Create(ctx, "v1/recovery/"+bad+".age", []byte("substituted")))
+	reject(t, f.RecoverBundle(ctx, "archive", bad, t.TempDir()+"/new"))
+	r, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	for _, raw := range []string{"invalid", `{"Plan":"YQ=="}`, fmt.Sprintf(`{"Plan":"YQ==","Stores":{"archive":%q}}`, r.ID)} {
+		sealed, e := secret.Seal([]byte(raw), f.offline.Recipient())
+		must(t, e)
+		digest := fmt.Sprintf("%x", sha256.Sum256(sealed))
+		must(t, b.Create(ctx, "v1/recovery/"+digest+".age", sealed))
+		reject(t, f.RecoverBundle(ctx, "archive", digest, t.TempDir()+"/new"))
+	}
+}
+
+func TestRecoveryPublicationFailures(t *testing.T) {
+	f := newArchive(t)
+	c, ctx := f.Config(), t.Context()
+	failed := func() {
+		t.Helper()
+		key, e := f.ExportRecovery(ctx)
+		if e == nil || key != "" {
+			t.Fatal("unverified generation published")
+		}
+	}
+	f.deny("PUT", "/recovery/")
+	failed()
+	f.deny("GET", "/recovery/")
+	failed()
+	substitute := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.Contains(r.URL.Path, "/recovery/") {
+			w.WriteHeader(200)
+			fmt.Fprint(w, "wrong")
+		}
+	})
+	f.fault.Store(&substitute)
+	failed()
+	f.fault.Store(nil)
+	must(t, os.Remove(c.Keychain.Identity))
+	failed()
+	must(t, os.Remove(c.Recovery.Recipient))
+	failed()
+	reject(t, f.Init(ctx, "archive"))
+	must(t, os.WriteFile(c.Recovery.Recipient, []byte(f.online.Recipient().String()), 0600))
+	reject(t, f.Init(ctx, "archive"))
+	c.Recovery = nil
+	failed()
+	f.deny("GET", "store.json")
+	reject(t, f.Init(ctx, "archive"))
+}
+
+func TestInvalidCredentials(t *testing.T) {
+	f := newArchive(t)
+	c, ctx := f.Config(), t.Context()
+	st := c.Stores["archive"]
+	st.S3.Credentials = config.Secret{File: f.dir + "/key"}
+	c.Stores["archive"] = st
+	reject(t, f.Init(ctx, "archive"))
+	must(t, os.WriteFile(f.dir+"/key", []byte("invalid"), 0600))
+	reject(t, f.Init(ctx, "archive"))
+	must(t, os.Remove(f.dir+"/key"))
+	reject(t, f.Init(ctx, "archive"))
+	_, e := f.Plan(ctx, "web")
+	reject(t, e)
+	_, e = f.Run(ctx, "web")
+	reject(t, e)
+	_, e = f.Snapshots(ctx, "archive", false)
+	reject(t, e)
+	_, _, e = f.Lookup(ctx, "archive", "web@latest")
+	reject(t, e)
+	_, _, e = f.Lookup(ctx, "archive", "invalid")
+	reject(t, e)
+	reject(t, f.Review(ctx, "web", "id", false))
+	reject(t, f.Verify(ctx, "archive", true))
+	_, e = f.Prune(ctx, "archive", config.Secret{}, false)
+	reject(t, e)
+	f.refresh(ctx, c)
+}
+
+func TestCancelledWait(t *testing.T) {
+	a := &App{global: limiter("1MB/s")}
+	wait := a.wait(limiter("1MB/s"))
+	must(t, wait(t.Context(), 1024))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	reject(t, wait(ctx, 1<<20))
+}

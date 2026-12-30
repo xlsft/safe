@@ -16,12 +16,13 @@ import (
 	"syscall"
 
 	"filippo.io/age"
+
 	"github.com/xlsft/safe"
 	"github.com/xlsft/safe/config"
-	"github.com/xlsft/safe/internal/engine"
 	"github.com/xlsft/safe/internal/secret"
-	"github.com/xlsft/safe/internal/server"
 	"github.com/xlsft/safe/internal/share"
+	"github.com/xlsft/safe/internal/sources/server"
+	"github.com/xlsft/safe/internal/state"
 )
 
 var version = "dev"
@@ -144,7 +145,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if command == "keychain" {
 		ch := secret.From(c)
-		unlock, e := engine.Lock(c.Runtime.State, "keychain", true)
+		unlock, e := state.Lock(c.Runtime.State, "keychain", true)
 		if e != nil {
 			return e
 		}

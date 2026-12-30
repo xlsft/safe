@@ -17,7 +17,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/xlsft/safe"
 	"github.com/xlsft/safe/config"
-	"github.com/xlsft/safe/internal/bucket"
+	"github.com/xlsft/safe/internal/transport/s3client"
+
 	"github.com/xlsft/safe/internal/repository"
 )
 
@@ -58,7 +59,7 @@ func TestS3RoundTrip(t *testing.T) {
 	write("recovery.pub", []byte(offline.Recipient().String()))
 	suf := repository.Nonce()[:12]
 	ctx := t.Context()
-	client, e := bucket.New(ctx, config.S3{Profile: "default"}, nil)
+	client, e := s3client.New(ctx, config.S3{Profile: "default"}, nil)
 	must(e)
 	for _, p := range []string{"archive", "files", "restore"} {
 		_, e = client.API.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(p + suf)})

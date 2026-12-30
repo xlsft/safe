@@ -1,0 +1,69 @@
+// Package s3 implements the encrypted repository target and bucket restore destination.
+package s3
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/transport/s3client"
+	"strings"
+)
+
+type Store struct{ *s3client.Client }
+
+func New(ctx context.Context, s config.S3, res secret.Resolver) (*Store, error) {
+	c, e := s3client.New(ctx, s, res)
+	if e != nil {
+		return nil, e
+	}
+	return &Store{c}, nil
+}
+func status(e error) error {
+	var x smithy.APIError
+	if errors.As(e, &x) {
+		switch x.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return repo.ErrMissing
+		case "PreconditionFailed", "ConditionalRequestConflict":
+			return repo.ErrExists
+		}
+	}
+	return e
+}
+func (c *Store) Head(ctx context.Context, k string) error {
+	_, e := c.API.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k)})
+	return status(e)
+}
+func (c *Store) Get(ctx context.Context, k string, limit int64) ([]byte, error) {
+	v, e := c.API.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k)})
+	if e != nil {
+		return nil, status(e)
+	}
+	defer v.Body.Close()
+	if n := aws.ToInt64(v.ContentLength); n > limit {
+		return nil, repo.ErrCorrupt
+	} else if e = c.Charge(ctx, int(n)); e != nil {
+		return nil, e
+	}
+	return secret.Read(v.Body, limit)
+}
+func (c *Store) Create(ctx context.Context, k string, b []byte) error {
+	if e := c.Charge(ctx, len(b)); e != nil {
+		return e
+	}
+	_, e := c.API.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k), Body: bytes.NewReader(b), IfNoneMatch: aws.String("*")})
+	return status(e)
+}
+func (c *Store) Delete(ctx context.Context, k string) error {
+	if !strings.HasPrefix(k, "v1/") {
+		return errors.New("invalid deletion prefix")
+	}
+	_, e := c.API.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k)})
+	return e
+}

@@ -23,8 +23,11 @@ import (
 type Sink func(repo.Entry, io.Reader) error
 
 func mounts(root string) (map[string]bool, error) {
+	return loadMounts(root, "/proc/self/mountinfo")
+}
+func loadMounts(root, table string) (map[string]bool, error) {
 	out := map[string]bool{}
-	f, e := os.Open("/proc/self/mountinfo")
+	f, e := os.Open(table)
 	if os.IsNotExist(e) {
 		return out, nil
 	}
@@ -56,7 +59,10 @@ func mounts(root string) (map[string]bool, error) {
 	return out, sc.Err()
 }
 func attrs(path string) (map[string][]byte, error) {
-	n, e := unix.Llistxattr(path, nil)
+	return readAttrs(path, unix.Llistxattr, unix.Lgetxattr)
+}
+func readAttrs(path string, list func(string, []byte) (int, error), get func(string, string, []byte) (int, error)) (map[string][]byte, error) {
+	n, e := list(path, nil)
 	if errors.Is(e, unix.ENOTSUP) {
 		return nil, nil
 	}
@@ -64,7 +70,7 @@ func attrs(path string) (map[string][]byte, error) {
 		return nil, e
 	}
 	b := make([]byte, n)
-	n, e = unix.Llistxattr(path, b)
+	n, e = list(path, b)
 	if e != nil {
 		return nil, e
 	}
@@ -73,12 +79,12 @@ func attrs(path string) (map[string][]byte, error) {
 		if name == "" {
 			continue
 		}
-		size, e := unix.Lgetxattr(path, name, nil)
+		size, e := get(path, name, nil)
 		if e != nil {
 			return nil, e
 		}
 		val := make([]byte, size)
-		n, e = unix.Lgetxattr(path, name, val)
+		n, e = get(path, name, val)
 		if e != nil {
 			return nil, e
 		}
@@ -87,6 +93,9 @@ func attrs(path string) (map[string][]byte, error) {
 	return out, nil
 }
 func Capture(ctx context.Context, v config.Server, sink Sink) error {
+	return captureTree(ctx, v, sink, mounts)
+}
+func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error)) error {
 	abs, e := filepath.EvalSymlinks(v.Root)
 	if e != nil {
 		return e
@@ -96,7 +105,7 @@ func Capture(ctx context.Context, v config.Server, sink Sink) error {
 		return e
 	}
 	defer root.Close()
-	skip, e := mounts(abs)
+	skip, e := inventory(abs)
 	if e != nil {
 		return e
 	}
@@ -158,31 +167,7 @@ func Capture(ctx context.Context, v config.Server, sink Sink) error {
 				}
 				links[k] = ent.Path
 			}
-			f, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-			if e != nil {
-				return e
-			}
-			defer f.Close()
-			before, e := f.Stat()
-			if e != nil {
-				return e
-			}
-			if !os.SameFile(before, info) {
-				return errors.New("source replaced")
-			}
-			ent.Kind = "file"
-			ent.Size = info.Size()
-			if e = sink(ent, f); e != nil {
-				return e
-			}
-			after, e := f.Stat()
-			if e != nil {
-				return e
-			}
-			if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
-				return fmt.Errorf("file changed during capture: %s", rel)
-			}
-			return nil
+			return captureFile(root, rel, info, ent, sink)
 		default:
 			return fmt.Errorf("unsupported file type: %s", rel)
 		}
@@ -313,4 +298,33 @@ func writeFile(f *os.File, r io.Reader, size int64) error {
 		left -= int64(len(b))
 	}
 	return f.Truncate(size)
+}
+
+// A file can be renamed or removed between traversal and open.
+func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, sink Sink) error {
+	f, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	before, e := f.Stat()
+	if e != nil {
+		return e
+	}
+	if !os.SameFile(before, info) {
+		return errors.New("source replaced")
+	}
+	ent.Kind = "file"
+	ent.Size = info.Size()
+	if e = sink(ent, f); e != nil {
+		return e
+	}
+	after, e := f.Stat()
+	if e != nil {
+		return e
+	}
+	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		return fmt.Errorf("file changed during capture: %s", rel)
+	}
+	return nil
 }

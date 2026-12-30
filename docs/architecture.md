@@ -84,9 +84,15 @@ Use one active coordinator per store. A local lock covers the daemon and one-sho
 | `config` | Strict YAML, relative includes, typed sources, store references and offline validation with locations |
 | `event` | Typed, versioned operational events shared with embedded clients |
 | `integration/telegram`, `integration/webhook`, `integration/heartbeat` | Independent optional [adapters](integrations.md) with separate dependencies and retry state |
-| `internal/engine` | Scheduling, run IDs, concurrency, cancellation, retry policy and success criteria |
-| `internal/server` | Shared filesystem selection, local and SSH execution, file metadata and tree restore |
-| `internal/bucket` | Paginated S3 reads, conditional fetches, object metadata and S3 restore |
+| `internal/engine` | Coordinate runs, cancellation, retry policy and success criteria |
+| `internal/schedule` | Cron calculation, interval anchors and missed occurrences |
+| `internal/state` | Local journals, file locks and scratch budgets |
+| `internal/secret` | Secret resolution, keychain and age envelopes |
+| `internal/share` | Download grants, private sockets and HTTP redemption |
+| `internal/sources/server` | Shared filesystem selection, local and SSH execution, file metadata and tree restore |
+| `internal/sources/bucket` | Conditional object capture and metadata |
+| `internal/targets/s3` | Repository object writes, deletion and multipart restore |
+| `internal/transport/s3client` | Credentials, prefix handling and pagination for both roles |
 | `internal/repository` | Snapshot publication, history lookup, verification and retention planning |
 
 Keep the Go boundary small. The runner requests one snapshot from one source. Each producer streams entries, metadata and bytes. An explicit final capture result and successful cleanup are required before publication. The repository adapter owns the commit decision. The scheduler never interprets SSH output or constructs object keys. A future input needs a reader, a matching restore path and validation for its YAML key.

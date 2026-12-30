@@ -16,6 +16,7 @@ import (
 
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
+	local "github.com/xlsft/safe/internal/state"
 )
 
 // Export pins an immutable snapshot until Close. It never stages an archive.
@@ -42,7 +43,7 @@ func (a *App) Export(ctx context.Context, ref, sub string) (*Export, error) {
 	if sub != "" && (!strings.HasPrefix(sub, "/") || sub != path.Clean(sub) || sub == "/") {
 		return nil, errors.New("invalid subtree")
 	}
-	done, e := Lock(c.Runtime.State, "store-"+s.To, false)
+	done, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
 	if e != nil {
 		return nil, e
 	}

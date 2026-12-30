@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/xlsft/safe/config"
-	"github.com/xlsft/safe/event"
-	"github.com/xlsft/safe/internal/bucket"
-	repo "github.com/xlsft/safe/internal/repository"
-	"github.com/xlsft/safe/internal/secret"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	local "github.com/xlsft/safe/internal/state"
+	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
 type verification struct {
@@ -24,12 +26,12 @@ type verification struct {
 
 func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 	c := a.Config()
-	ctx = bucket.WithRetries(ctx, *c.Limits.Retries)
+	ctx = s3client.WithRetries(ctx, *c.Limits.Retries)
 	v, ok := c.Stores[name]
 	if !ok {
 		return errors.New("unknown store")
 	}
-	release, e := Lock(c.Runtime.State, "store-"+name, true)
+	release, e := local.Lock(c.Runtime.State, "store-"+name, true)
 	if e != nil {
 		return e
 	}
@@ -71,7 +73,7 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		if e != nil {
 			return e
 		}
-		return writeState(c, path, b, false)
+		return local.Write(c, path, b, false)
 	}
 	state.ID = r.ID
 	state.Failed = true
@@ -116,7 +118,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if !ok {
 		return nil, errors.New("unknown store")
 	}
-	release, e := Lock(c.Runtime.State, "store-"+name, true)
+	release, e := local.Lock(c.Runtime.State, "store-"+name, true)
 	if e != nil {
 		return nil, e
 	}
