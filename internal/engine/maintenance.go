@@ -66,6 +66,18 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 			a.emit(event.Event{Kind: "verify_recovered", Store: name})
 		}
 	}()
+	save := func() error {
+		b, e := json.Marshal(state)
+		if e != nil {
+			return e
+		}
+		return writeState(c, path, b, false)
+	}
+	state.ID = r.ID
+	state.Failed = true
+	if e = save(); e != nil {
+		return e
+	}
 	rows, e := r.History(ctx, "", false)
 	if e != nil {
 		return e
@@ -75,29 +87,20 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		return e
 	}
 	rows = append(rows, held...)
-	if state.Parts != parts || state.Rows == nil {
+	if parts == 1 || state.Parts != parts || state.Rows == nil {
 		state = verification{ID: r.ID, Parts: parts, Rows: rows, Failed: failed}
-	}
-	save := func() error {
-		b, e := json.Marshal(state)
-		if e != nil {
-			return e
-		}
-		return writeState(c, path, b, false)
 	}
 	state.Failed = true
 	if e = save(); e != nil {
 		return e
 	}
-	for _, s := range rows {
-		if e = r.Check(ctx, s, 0, 0); e != nil {
+	if parts > 1 {
+		if e = r.CheckMany(ctx, rows, 0, 0); e != nil {
 			return e
 		}
 	}
-	for _, s := range state.Rows {
-		if e = r.Check(ctx, s, state.Cursor, parts); e != nil {
-			return e
-		}
+	if e = r.CheckMany(ctx, state.Rows, state.Cursor, parts); e != nil {
+		return e
 	}
 	state.Failed = failed && parts > 1
 	state.Cursor++

@@ -89,6 +89,21 @@ func (r *Repo) Resolve(ctx context.Context, source, key string, tags int) (Snaps
 	return Snapshot{}, ErrMissing
 }
 func (r *Repo) Check(ctx context.Context, s Snapshot, part, total int) error {
+	return r.check(ctx, s, part, total, nil)
+}
+
+// CheckMany bounds the reuse index independently of snapshot size. Eviction
+// can cause extra reads but cannot make an unchecked block look verified.
+func (r *Repo) CheckMany(ctx context.Context, rows []Snapshot, part, total int) error {
+	seen := make(map[string]int)
+	for _, s := range rows {
+		if e := r.check(ctx, s, part, total, seen); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func (r *Repo) check(ctx context.Context, s Snapshot, part, total int, seen map[string]int) error {
 	it, e := r.Iterator(ctx, s)
 	if e != nil {
 		return e
@@ -116,6 +131,13 @@ func (r *Repo) Check(ctx context.Context, s Snapshot, part, total int) error {
 		if left < 0 {
 			return ErrCorrupt
 		}
+		key := r.blockPath(s.Source, ref.ID)
+		if size, ok := seen[key]; ok {
+			if size != ref.Length {
+				return ErrCorrupt
+			}
+			continue
+		}
 		id, _ := hex.DecodeString(ref.ID[:8])
 		if total > 0 && int(binary.BigEndian.Uint32(id))%total == part {
 			_, e = r.ReadBlock(ctx, s.Source, ref)
@@ -124,6 +146,12 @@ func (r *Repo) Check(ctx context.Context, s Snapshot, part, total int) error {
 		}
 		if e != nil {
 			return fmt.Errorf("verify block %s: %w", ref.ID, e)
+		}
+		if seen != nil {
+			if len(seen) >= 32768 {
+				clear(seen)
+			}
+			seen[key] = ref.Length
 		}
 	}
 	if left != 0 || count != s.Count || size != s.Bytes {
