@@ -169,6 +169,17 @@ func (r *Repo) Review(ctx context.Context, source, id string, approve bool) erro
 			if !approve {
 				return r.put(ctx, r.record(s, "rejected"), []byte(s.ID))
 			}
+			approved, e := r.History(ctx, source, false)
+			if e != nil {
+				return e
+			}
+			var baseline string
+			if len(approved) > 0 {
+				baseline = approved[0].ID
+			}
+			if baseline != s.Baseline {
+				return errors.New("approval baseline changed")
+			}
 			if e = r.Check(ctx, s, 0, 1); e != nil {
 				return e
 			}

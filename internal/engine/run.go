@@ -184,6 +184,9 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	if e != nil {
 		return snap, e
 	}
+	if len(rows) > 0 {
+		snap.Baseline = rows[0].ID
+	}
 	snap, e = r.Commit(ctx, snap, reason)
 	if e != nil {
 		return snap, e
@@ -279,6 +282,17 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	r, e := a.repository(ctx, c, s.To, nil)
 	if e != nil {
 		return e
+	}
+	if approve {
+		holds, e := r.History(ctx, source, true)
+		if e != nil {
+			return e
+		}
+		for _, hold := range holds {
+			if hold.ID == id && hold.Selection != selection(s) {
+				return errors.New("source configuration changed since hold")
+			}
+		}
 	}
 	return r.Review(ctx, source, id, approve)
 }

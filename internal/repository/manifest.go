@@ -132,7 +132,8 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 }
 
 type Snapshot struct {
-	ID string
+	Baseline string `json:",omitempty"`
+	ID       string
 	Root
 	Completed time.Time
 	Reason    string `json:",omitempty"`
