@@ -21,6 +21,12 @@ import (
 	"time"
 )
 
+type retryKey struct{}
+
+func WithRetries(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, retryKey{}, n)
+}
+
 type Client struct {
 	API    *s3.Client
 	Config config.S3
@@ -29,6 +35,9 @@ type Client struct {
 
 func New(ctx context.Context, s config.S3, res secret.Resolver) (*Client, error) {
 	opts := []func(*awscfg.LoadOptions) error{awscfg.WithSharedConfigProfile(s.Profile)}
+	if n, ok := ctx.Value(retryKey{}).(int); ok {
+		opts = append(opts, awscfg.WithRetryMaxAttempts(n+1))
+	}
 	var provider aws.CredentialsProvider
 	if s.Credentials != (config.Secret{}) {
 		b, e := res(s.Credentials)

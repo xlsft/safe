@@ -89,6 +89,7 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	case <-a.life.Done():
 		return snap, a.life.Err()
 	}
+	ctx = bucket.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

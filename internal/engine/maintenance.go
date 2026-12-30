@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/internal/bucket"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
 	"os"
@@ -23,6 +24,7 @@ type verification struct {
 
 func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 	c := a.Config()
+	ctx = bucket.WithRetries(ctx, *c.Limits.Retries)
 	v, ok := c.Stores[name]
 	if !ok {
 		return errors.New("unknown store")
