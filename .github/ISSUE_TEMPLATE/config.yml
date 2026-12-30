@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Quick start
+    url: https://github.com/xlsft/safe#quick-start
+    about: Validate a backup plan and restore your first snapshot.
+  - name: Recover a backup
+    url: https://github.com/xlsft/safe/blob/main/docs/runbook.md#clean-machine-recovery
+    about: Restore files on a clean host with the offline identity.

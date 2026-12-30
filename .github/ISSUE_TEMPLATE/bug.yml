@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a problem with the CLI, a backup or a restore.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [existing issues](https://github.com/xlsft/safe/issues) first.
+        Use test data. Never paste credentials, recovery keys, download links, secret codes or private paths.
+  - type: input
+    id: version
+    attributes:
+      label: Safe version
+      description: Run `safe version` or paste the container image digest.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and architecture
+      placeholder: Linux amd64 in Docker, macOS on Apple Silicon
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source
+      options:
+        - Local files
+        - SSH server
+        - S3 bucket
+        - Other
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the command and the smallest YAML that reproduces the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include the exit status and redacted output. For restores, describe what changed.
+    validations:
+      required: true
