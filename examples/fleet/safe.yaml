@@ -22,6 +22,24 @@ recovery:
   recipient: /etc/safe/recovery.pub
   keychain: true
 
+integrations:
+  alerts:
+    telegram:
+      token: {key: telegram_bot}
+      chat: "-1001234567890"
+    events: [failed, held, expired, recovered, verify_failed, verify_recovered, recovery_failed, cleanup_failed]
+
+  audit:
+    webhook:
+      url: https://hooks.example.org/safe
+      token: {key: webhook_token}
+    events: [completed, failed, held]
+
+  uptime:
+    heartbeat:
+      url: {key: heartbeat_url}
+      every: 5m
+
 stores:
   archive:
     s3:

@@ -5,6 +5,7 @@
   "additionalProperties": false,
   "anyOf": [
     {"required": ["include"]},
+    {"required": ["integrations"]},
     {"required": ["stores"]},
     {"required": ["sources"]}
   ],
@@ -30,6 +31,7 @@
     "limits": {"$ref": "#/definitions/limits"},
     "keychain": {"$ref": "#/definitions/keychain"},
     "recovery": {"$ref": "#/definitions/recovery"},
+    "integrations": {"$ref": "#/definitions/integrations"},
     "share": {
       "type": "object",
       "required": ["url", "ttl", "sources"],
@@ -134,6 +136,45 @@
         "to": {"$ref": "#/definitions/name"},
         "recipient": {"$ref": "#/definitions/absolutePath"},
         "keychain": {"type": "boolean", "default": false}
+      }
+    },
+    "integrations": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {"$ref": "#/definitions/integration"}
+    },
+    "integration": {
+      "type": "object", "additionalProperties": false,
+      "oneOf": [{"required": ["telegram"]}, {"required": ["webhook"]}, {"required": ["heartbeat"]}],
+      "if": {"required": ["heartbeat"]},
+      "then": {"not": {"required": ["events"]}},
+      "else": {"required": ["events"]},
+      "properties": {
+        "telegram": {
+          "type": "object", "additionalProperties": false, "required": ["token", "chat"],
+          "properties": {
+            "token": {"$ref": "#/definitions/secret"},
+            "chat": {"type": "string", "pattern": "^-?[1-9][0-9]*$"}
+          }
+        },
+        "webhook": {
+          "type": "object", "additionalProperties": false, "required": ["url"],
+          "properties": {
+            "url": {"type": "string", "pattern": "^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/[^?#\\s]*)?$"},
+            "token": {"$ref": "#/definitions/secret"}
+          }
+        },
+        "heartbeat": {
+          "type": "object", "additionalProperties": false, "required": ["url", "every"],
+          "properties": {
+            "url": {"$ref": "#/definitions/secret"},
+            "every": {"$ref": "#/definitions/interval"}
+          }
+        },
+        "events": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["completed", "failed", "held", "expired", "recovered", "verify_failed", "verify_recovered", "recovery_failed", "cleanup_failed"]}
+        }
       }
     },
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},

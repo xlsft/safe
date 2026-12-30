@@ -82,6 +82,8 @@ Use one active coordinator per store. A local lock covers the daemon and one-sho
 | `safe.go` | Thin embedded facade with `Open`, `App`, option types and typed results |
 | `cmd/safe` | Flags, process signals, exit status and dependency wiring |
 | `config` | Strict YAML, relative includes, typed sources, store references and offline validation with locations |
+| `event` | Typed, versioned operational events shared with embedded clients |
+| `integration/telegram`, `integration/webhook`, `integration/heartbeat` | Independent optional [adapters](integrations.md) with separate dependencies and retry state |
 | `internal/engine` | Scheduling, run IDs, concurrency, cancellation, retry policy and success criteria |
 | `internal/server` | Shared filesystem selection, local and SSH execution, file metadata and tree restore |
 | `internal/bucket` | Paginated S3 reads, conditional fetches, object metadata and S3 restore |
