@@ -168,6 +168,10 @@ func (a *App) Serve(parent context.Context) error {
 				halt()
 			}
 			halt = a.startAdapters(ctx, c, &wg)
+			if c.Metrics != nil {
+				plan := c
+				wg.Go(func() { a.refresh(ctx, plan) })
+			}
 			previous = c
 		}
 		jobs := map[string]config.Schedule{}

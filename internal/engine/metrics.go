@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"context"
 	"fmt"
+	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
 	"net/http"
 	"strings"
@@ -65,4 +67,31 @@ func (a *App) Metrics() http.Handler {
 		fmt.Fprintf(&b, "safe_runs_active %d\n", len(a.available))
 		_, _ = w.Write([]byte(b.String()))
 	})
+}
+
+func (m *counters) history(source string, rows []repo.Snapshot, held int) {
+	label := fmt.Sprintf("{source=%q}", source)
+	m.record("safe_snapshots"+label, float64(len(rows)), false)
+	m.record("safe_holds"+label, float64(held), false)
+	stamp := 0.0
+	if len(rows) > 0 {
+		stamp = float64(rows[0].Completed.Unix())
+	}
+	m.record("safe_backup_last_success_timestamp_seconds"+label, stamp, false)
+}
+func (a *App) refresh(ctx context.Context, c *config.Config) {
+	for name, v := range c.Sources {
+		r, e := a.repository(ctx, c, v.To, nil)
+		if e != nil {
+			continue
+		}
+		rows, e := r.History(ctx, name, false)
+		if e != nil {
+			continue
+		}
+		held, e := r.History(ctx, name, true)
+		if e == nil {
+			a.metrics.history(name, rows, len(held))
+		}
+	}
 }

@@ -138,6 +138,7 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 	if e != nil {
 		return snap, e
 	}
+	a.metrics.history(name, rows, len(held))
 	if len(held) > 0 {
 		return held[0], ErrHeld
 	}
@@ -188,8 +189,10 @@ func (a *App) run(ctx context.Context, name, run string) (snap repo.Snapshot, er
 		return snap, e
 	}
 	if reason != "" {
+		a.metrics.history(name, rows, 1)
 		return snap, ErrHeld
 	}
+	a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
 	return snap, nil
 }
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {

@@ -53,6 +53,13 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		parts = v.Verify.Parts
 	}
 	defer func() {
+		if err == nil {
+			scope := "partial"
+			if parts == 1 {
+				scope = "full"
+			}
+			a.metrics.record(fmt.Sprintf("safe_verify_last_success_timestamp_seconds{store=%q,scope=%q}", name, scope), float64(time.Now().Unix()), false)
+		}
 		if err != nil {
 			a.emit(event.Event{Kind: "verify_failed", Store: name})
 		} else if failed && parts == 1 {
