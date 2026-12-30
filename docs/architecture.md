@@ -43,7 +43,7 @@ return app.Serve(ctx)
 | `safe serve` | `app.Serve` | Run schedules until canceled |
 | `safe run web` | `app.Run` | Run a named source once |
 | `safe snapshots archive` | `app.Snapshots` | List committed histories, including retired sources |
-| `safe verify archive` | `app.Verify` | Check repository integrity |
+| `safe verify archive --full` | `app.Verify` | Check repository integrity |
 | `safe restore archive ID --into /recovery` | `app.Restore` | Restore into an empty tree or explicit S3 destination |
 | `safe prune archive` | `app.Prune` | Preview retention. Require an explicit apply option and maintenance credentials for deletion |
 
@@ -144,7 +144,7 @@ The steady-state path requires a small journal, bounded block buffers and metada
 
 ### Maintenance and operator control
 
-Plan [retention](configuration.md#retention) from valid receipts per source. Require an explicit maintenance role and confirmation to apply. Exclude concurrent writes, reads and verification during collection. Record retirement before reclaiming data. Mark every block and page still reachable from a retained snapshot, unresolved hold, pinned export or active upload in **all** source histories within the scope. Keep unknown or corrupt histories and abort cleanup on incomplete enumeration. Delete only unreferenced objects after a grace interval and a second check. Retain short-ID reservations to prevent accidental reuse.
+Plan [retention](configuration.md#retention) from valid receipts per source. Require an explicit maintenance role and confirmation to apply. Exclude concurrent writes, reads and verification during collection. Record retirement before reclaiming data. Mark every block and page still reachable from a retained snapshot, unresolved hold, pinned export or active upload in **all** source histories within the scope. Follow the [verification policy](operations.md#verification). Keep unknown or corrupt histories and abort cleanup on incomplete enumeration. Delete only unreferenced objects after a grace interval and a second check. Retain short-ID reservations to prevent accidental reuse.
 
 Use separate credentials for reads, writes and destructive maintenance. Object Lock is an operator choice. Safe does not require, configure or certify it. Report denied deletions as deferred and never bypass retention. Without independently protected storage a compromised administrator can delete the archive. Authenticated data alone cannot detect a complete rollback to a previously valid generation. Keep a trusted checkpoint outside the worker for high-assurance recovery.
 

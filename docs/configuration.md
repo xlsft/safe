@@ -99,7 +99,7 @@ Each snapshot records the current keys, bytes and object metadata under the pref
 
 ## Repository settings
 
-Each `stores.<name>` requires an S3 connection and a `repository` block. The connection supplies access to the bucket. The repository identity opens an encrypted key envelope independently of S3 authentication.
+Each `stores.<name>` requires an S3 connection and a `repository` block. An optional [verify](operations.md#verification) block schedules data reads per store. The connection supplies access to the bucket. The repository identity opens an encrypted key envelope independently of S3 authentication.
 
 | Under `stores.<name>.repository` | Meaning |
 | --- | --- |

@@ -67,3 +67,16 @@ Omit `metrics` to disable HTTP. When present, `metrics.listen` requires a host a
 | `safe_runs_active`, `safe_runs_queued` | none | Current worker pressure |
 
 Keep label values bounded by configuration and fixed enums. Never expose keys, URLs, snapshot hashes or run IDs. Rebuild durable success gauges from receipts after restart. Compute age with `time() - safe_backup_last_success_timestamp_seconds`. Handle zero and missing series separately. Use reused bytes divided by logical bytes for the deduplication ratio when nonzero. Upload volume also reflects compression and cannot measure deduplication alone.
+
+## Verification
+
+Proposal for review. The mandatory publication check validates manifest structure and the inventory of referenced blocks. Scheduled verification separately retrieves encrypted content from S3 to detect corruption that a list or metadata check would miss.
+
+Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts` to an integer from 1 to 256. Both fields are required when enabled. Omission disables scheduled checks. Run at repository scope across all retained histories, protected holds and pinned snapshots. Shared blocks count once per scope.
+
+1. Read receipts, holds and manifest pages, check their authenticity and compare referenced block IDs against the store inventory. Freeze a verification inventory for the cycle and protect it from garbage collection. Report unreadable or missing objects immediately. Newly committed data joins the next cycle.
+2. Split distinct blocks deterministically by the first four ID bytes interpreted as an unsigned big-endian integer modulo `parts`. Each run downloads one partition from the store, bypassing local data caches. Authenticate, decompress within bounds, check length and recompute the content ID. Equal numbers of partitions need not mean equal bytes.
+3. Persist the cursor after each successful partition. On failure keep the same partition, alert and suspend destructive cleanup for that scope. A network failure indicates incomplete verification. Confirmed corruption also blocks promotion of affected data. No repair, fallback to a different snapshot or deletion is automatic.
+4. After all partitions succeed, record complete coverage for that fixed inventory, release its pins and start a new cycle next time. Recheck live references on every run. If the cursor or inventory is lost, restart at part one. Changing `parts` resets the cycle. A successful full check of the affected live scope clears the maintenance hold after an error.
+
+With four parts every Sunday, four successful checks cover the initial inventory once. `parts: 1` reads everything each run. The proposed `safe verify archive --full` checks all current data immediately. Budget S3 retrieval costs and timeouts. Even a clean full check cannot prove an application starts. Test a clean-host restore separately.

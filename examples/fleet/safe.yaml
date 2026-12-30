@@ -50,6 +50,9 @@ stores:
       credentials: {key: archive_writer}
       bucket: example-backups
       prefix: safe/
+    verify:
+      schedule: {cron: "0 5 * * 0"}
+      parts: 4
     repository:
       deduplication: store
       compression: auto
