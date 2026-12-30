@@ -63,7 +63,7 @@ server:
     after: [/usr/local/sbin/finish-backup, database]
 ```
 
-The operator installs these example programs. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
+The operator installs these example programs. The proposed runner requires `--allow-hooks` or the embedded equivalent to enable them. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
 
 1. Preflight credentials, capacity, executable access and the destination. Record the pending cleanup durably before attempting `before`.
 2. Run `before`, validate the resulting root and capture files to private staging. A nonzero exit, timeout or lost SSH session fails capture.
@@ -139,4 +139,4 @@ An S3 snapshot is a recoverable collection of objects observed during one scan. 
 
 Publish a snapshot only after all referenced data and its integrity checks are complete. Report failures per source. A failed run leaves earlier snapshots usable. Other sources continue on their own schedules.
 
-The archive format, encryption key management and restore commands remain open design decisions. Decide them and test recovery before using Safe with real data.
+The [architecture proposal](architecture.md) covers staging, repository publication and clean-machine recovery. Test recovery before using Safe with real data.
