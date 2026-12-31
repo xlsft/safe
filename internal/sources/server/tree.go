@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -179,17 +180,19 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			}
 			return nil
 		}
-		for _, inc := range v.Include {
-			if name == inc {
-				found[name] = true
+		explicit := slices.Contains(v.Include, name)
+		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
+			if explicit {
+				return fmt.Errorf("unsupported file type for include %q: %s", name, info.Mode().Type())
 			}
+			return nil
+		}
+		if explicit {
+			found[name] = true
 		}
 		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
 		if rel == "." {
 			ent.Mounts = boundaries
-		}
-		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
-			return nil
 		}
 		ent.Attrs, e = attrs(path)
 		if e != nil {
