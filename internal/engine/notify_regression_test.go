@@ -85,3 +85,84 @@ func TestHeartbeatCancellationAndTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestRetryAfterSurvivesSubscriptionChangeAndHeartbeatRestart(t *testing.T) {
+	for _, name := range []string{"audit", "uptime"} {
+		t.Run(name, func(t *testing.T) {
+			c := notificationPlan(t)
+			c.Integrations = map[string]config.Integration{name: c.Integrations[name]}
+			opts := Options{Resolve: func(config.Secret) ([]byte, error) { return []byte("https://monitor.example.org"), nil }}
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				a := &App{cfg: c, opts: opts}
+				a.emit(event.Event{Kind: "completed"})
+				time.Sleep(time.Millisecond)
+				a.emit(event.Event{Kind: "failed"})
+				count := 0
+				http.DefaultTransport = roundTrip(func(*http.Request) (*http.Response, error) {
+					count++
+					if count == 1 {
+						return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"600"}}, Body: http.NoBody}, nil
+					}
+					if d := time.Since(start); d < 600*time.Second {
+						t.Errorf("request #%d after %v, wanted >=600s", count, d)
+					}
+					return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				a.deliver(ctx, name)
+				if name == "audit" {
+					// Simulate the rejected entry being discarded independently
+					// of the worker that will deliver the next event.
+					file, err := nextQueued(filepath.Join(c.Runtime.State, "outbox", name))
+					must(t, err)
+					must(t, os.Remove(file))
+					v := c.Integrations[name]
+					v.Events = []string{"failed"}
+					c.Integrations[name] = v
+				}
+				must(t, c.Validate())
+				restarted := &App{cfg: c, opts: opts}
+				ctx2, cancel2 := context.WithTimeout(t.Context(), 601*time.Second)
+				defer cancel2()
+				restarted.deliver(ctx2, name)
+				if count != 2 {
+					t.Errorf("%d delivery attempts, want first attempt plus one after cooldown", count)
+				}
+			})
+		})
+	}
+}
+
+func TestInvalidIntegrationDeadline(t *testing.T) {
+	c := notificationPlan(t)
+	file := retryPath(c, "audit")
+	must(t, os.MkdirAll(filepath.Dir(file), 0700))
+	must(t, os.WriteFile(file, []byte("invalid"), 0600))
+	reject(t, waitRetry(t.Context(), c, "audit"))
+	must(t, os.Remove(file))
+	must(t, os.Mkdir(file, 0700))
+	reject(t, waitRetry(t.Context(), c, "audit"))
+}
+
+func TestUnsubscribedEventWithLegacyDeadline(t *testing.T) {
+	c := notificationPlan(t)
+	v := c.Integrations["audit"]
+	v.Events = []string{"failed"}
+	a := &App{cfg: c}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		ev := queuedEvent{Event: event.Event{Kind: "completed"}, RetryAt: time.Now().Add(time.Minute)}
+		_, err := a.sendQueued(ctx, c, v, "audit", "first.json", ev)
+		if err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+		_, err = a.sendQueued(t.Context(), c, v, "audit", "first.json", ev)
+		must(t, err)
+		if time.Now().Before(ev.RetryAt) {
+			t.Fatal("discarded event before its legacy deadline")
+		}
+	})
+}

@@ -357,7 +357,7 @@ func TestWebhookRequiresDurableReservation(t *testing.T) {
 	})
 	dir := t.TempDir()
 	for _, file := range []string{"gone.json", "bad.retry-invalid.json"} {
-		_, err = a.sendQueued(t.Context(), c, v, "audit", filepath.Join(dir, file), queuedEvent{})
+		_, err = a.sendQueued(t.Context(), c, v, "audit", filepath.Join(dir, file), queuedEvent{Event: event.Event{Kind: "completed"}})
 		reject(t, err)
 	}
 	src, dst := dir+"/source", dir+"/occupied"

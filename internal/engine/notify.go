@@ -64,8 +64,8 @@ func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, 
 	}
 }
 
-// Existing outbox files contain a bare event. Keep the provider deadline
-// alongside it locally and pass only the event to the integration.
+// Older queue entries may carry their own deadline. Preserve it even if a
+// subscription change means we will discard this event.
 type queuedEvent struct {
 	event.Event
 	RetryAt time.Time `json:"retry_at,omitzero"`
@@ -91,6 +91,50 @@ func moveQueued(src, dst string) error {
 	return dir.Sync()
 }
 
+func retryPath(c *config.Config, name string) string {
+	return filepath.Join(c.Runtime.State, "retry", name)
+}
+
+// Persist the minimum delay independently of the rejected event. The named
+// adapter can restart with a different event filter or no queue (heartbeat).
+func saveRetry(c *config.Config, name string, err error) time.Time {
+	rejection, ok := errors.AsType[*webhook.Rejection](err)
+	if !ok || rejection.RetryAfter <= 0 {
+		return time.Time{}
+	}
+	deadline := time.Now().UTC().Add(rejection.RetryAfter)
+	if local.Write(c, retryPath(c, name), []byte(deadline.Format(time.RFC3339Nano)), false) != nil {
+		slog.Warn("could not persist integration cooldown", "integration", name)
+	}
+	return deadline
+}
+
+func waitUntil(ctx context.Context, at time.Time) error {
+	if remaining := time.Until(at); remaining > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(remaining):
+		}
+	}
+	return nil
+}
+
+func waitRetry(ctx context.Context, c *config.Config, name string) error {
+	b, err := secret.File(retryPath(c, name), true)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	at, err := time.Parse(time.RFC3339Nano, string(b))
+	if err != nil {
+		return err
+	}
+	return waitUntil(ctx, at)
+}
+
 func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integration, name, file string, ev queuedEvent) (string, error) {
 	base, stamp, marked := strings.Cut(strings.TrimSuffix(filepath.Base(file), ".json"), ".retry-")
 	if marked {
@@ -102,12 +146,11 @@ func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integra
 			ev.RetryAt = at
 		}
 	}
-	if remaining := time.Until(ev.RetryAt); remaining > 0 {
-		select {
-		case <-ctx.Done():
-			return file, ctx.Err()
-		case <-time.After(remaining):
-		}
+	if err := waitUntil(ctx, ev.RetryAt); err != nil {
+		return file, err
+	}
+	if !slices.Contains(v.Events, ev.Kind) {
+		return file, nil
 	}
 	base = filepath.Join(filepath.Dir(file), base)
 	marker := func(at time.Time) string { return base + ".retry-" + at.UTC().Format(time.RFC3339Nano) + ".json" }
@@ -123,15 +166,8 @@ func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integra
 		return pending, nil
 	}
 	next := base + ".json"
-	if rejection, ok := errors.AsType[*webhook.Rejection](e); ok && rejection.RetryAfter > 0 {
-		ev.RetryAt = time.Now().UTC().Add(rejection.RetryAfter)
-		data, err := json.Marshal(ev)
-		if err == nil {
-			err = local.Write(c, pending, data, false)
-		}
-		if err != nil {
-			next = marker(ev.RetryAt)
-		}
+	if deadline := saveRetry(c, name, e); !deadline.IsZero() {
+		next = marker(deadline)
 	}
 	if err := moveQueued(pending, next); err != nil {
 		slog.Warn("could not finalize delivery cooldown", "integration", name)
@@ -165,12 +201,13 @@ func (a *App) deliver(ctx context.Context, name string) {
 		if !ok {
 			return
 		}
-		var e error
+		e := waitRetry(ctx, c, name)
 		wait := time.Second
-		if v.Heartbeat != nil {
+		if e == nil && v.Heartbeat != nil {
 			e = a.send(ctx, c, v, event.Event{})
+			saveRetry(c, name, e)
 			wait, _ = time.ParseDuration(v.Heartbeat.Every)
-		} else {
+		} else if e == nil {
 			dir := filepath.Join(c.Runtime.State, "outbox", name)
 			var file string
 			file, e = nextQueued(dir)
@@ -181,7 +218,7 @@ func (a *App) deliver(ctx context.Context, name string) {
 				if e == nil {
 					e = json.Unmarshal(b, &ev)
 				}
-				if e == nil && slices.Contains(v.Events, ev.Kind) {
+				if e == nil {
 					file, e = a.sendQueued(ctx, c, v, name, file, ev)
 				}
 				if e == nil {
