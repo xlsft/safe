@@ -145,6 +145,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
 	resuming := map[string]bool{}
+	reviewAt := map[string]time.Time{}
 	type result struct {
 		k    string
 		snap repo.Snapshot
@@ -195,16 +196,32 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				}
 				ticks[k] = t
 				resuming[k] = !t.Due.IsZero()
+				delete(reviewAt, k)
+				// Older journals only recorded the first missed occurrence.
+				if strings.HasPrefix(k, "run-") && t.LastAttempt == "" && !t.Missed.IsZero() && t.Due.IsZero() {
+					last := *t
+					last.Due = t.Missed
+					t.LastAttempt = last.ID()
+					t.ReviewRun = t.LastAttempt
+				}
 				delete(retryAt, k)
+			}
+			// Recheck the specific candidate before its deadline and after
+			// external review. Never let a probe postpone the next backup.
+			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
+				if !active && !reviewAt[k].After(now) {
+					ready = append(ready, t)
+				}
+				continue
 			}
 			// A crash can leave Due behind after publication. Let the Run
 			// lookup resolve it before testing the deadline.
-			if !resuming[k] && !t.Unconfirmed && a.expire(c, t, now) {
+			if !resuming[k] && !t.Unconfirmed && t.ReviewRun == "" && a.expire(c, t, now) {
 				if e = t.Save(c); e != nil {
 					return e
 				}
 			}
-			if t.Next.After(now) {
+			if t.Next.After(now) || active {
 				continue
 			}
 			if t.Due.IsZero() {
@@ -213,9 +230,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					return e
 				}
 			}
-			if !active {
-				ready = append(ready, t)
-			}
+			ready = append(ready, t)
 		}
 		sort.Slice(ready, func(i, j int) bool {
 			if ready[i].Due.Equal(ready[j].Due) {
@@ -239,6 +254,10 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			k, id, unconfirmed := t.Key, t.ID(), t.Unconfirmed
+			review := t.Due.IsZero()
+			if review {
+				id = t.ReviewRun
+			}
 			running[k] = use
 			queued--
 			c := c
@@ -246,7 +265,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				var err error
 				var snap repo.Snapshot
 				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					if unconfirmed {
+					if review {
+						snap, err = a.Probe(ctx, name, id)
+					} else if unconfirmed {
 						snap, err = a.ResolveOccurrence(ctx, name, id)
 					} else {
 						snap, err = a.run(ctx, name, id)
@@ -276,6 +297,16 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			if ctx.Err() != nil {
 				return nil
+			}
+			if t.Due.IsZero() {
+				before := *t
+				reviewAt[res.k] = a.reviewResult(c, t, res.snap, res.err)
+				if before != *t {
+					if e = t.Save(c); e != nil {
+						return e
+					}
+				}
+				continue
 			}
 			if errors.Is(res.err, ErrUnconfirmed) {
 				// Persist before the first read-only probe. A transport error
@@ -308,18 +339,19 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			t.Unconfirmed = false
 			delete(resuming, res.k)
+			delete(reviewAt, res.k)
+			t.ReviewRun = ""
 			if res.err != nil {
 				slog.Warn("scheduled operation failed", "job", res.k)
+				t.LastAttempt = t.ID()
+				if errors.Is(res.err, ErrHeld) {
+					t.ReviewRun = res.snap.Run
+				}
 				if t.Missed.IsZero() {
 					t.Missed = t.Due
 				}
 			} else {
-				a.expire(c, t, res.snap.Completed)
-				if t.Alert {
-					a.emit(event.Event{Source: strings.TrimPrefix(res.k, "run-"), Kind: "recovered"})
-					t.Alert = false
-				}
-				t.Missed = time.Time{}
+				a.recoverTick(c, t, res.snap.Completed)
 			}
 			// Preserve the journaled occurrence and original schedule anchor
 			// while the receiver is unreachable. Never retry hooks in this loop.
@@ -337,6 +369,41 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 		}
 	}
+}
+
+func (a *App) reviewResult(c *config.Config, t *schedule.Tick, snap repo.Snapshot, err error) time.Time {
+	now := time.Now()
+	if errors.Is(err, ErrUnconfirmed) {
+		return now.Add(5 * time.Second)
+	}
+	if !errors.Is(err, ErrHeld) {
+		// An unresolved candidate can block a later scheduled capture.
+		// Its eventual approval only satisfies its own occurrence.
+		if err == nil && snap.Run == t.LastAttempt {
+			a.recoverTick(c, t, snap.Completed)
+		}
+		t.ReviewRun = ""
+		return time.Time{}
+	}
+	a.expire(c, t, now)
+	next := now.Add(30 * time.Second)
+	timeout, _ := time.ParseDuration(c.Sources[strings.TrimPrefix(t.Key, "run-")].Limits.Timeout)
+	if t.Next.After(now) && t.Next.Before(next) {
+		next = t.Next
+	}
+	if deadline := t.Missed.Add(timeout).Add(time.Nanosecond); !t.Alert && deadline.Before(next) {
+		return deadline
+	}
+	return next
+}
+
+func (a *App) recoverTick(c *config.Config, t *schedule.Tick, completed time.Time) {
+	a.expire(c, t, completed)
+	if t.Alert {
+		a.emit(event.Event{Source: strings.TrimPrefix(t.Key, "run-"), Kind: "recovered"})
+		t.Alert = false
+	}
+	t.Missed, t.LastAttempt = time.Time{}, ""
 }
 
 func (a *App) expire(c *config.Config, t *schedule.Tick, at time.Time) bool {

@@ -20,7 +20,9 @@ type Tick struct {
 	Key, Revision     string
 	Next, Due, Missed time.Time
 	Alert             bool
-	Unconfirmed       bool `json:",omitempty"`
+	Unconfirmed       bool   `json:",omitempty"`
+	LastAttempt       string `json:",omitempty"`
+	ReviewRun         string `json:",omitempty"`
 }
 
 func (t Tick) ID() string {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -115,4 +116,77 @@ func TestUnconfirmedScheduleSurvivesRestartWithoutCapture(t *testing.T) {
 			t.Fatal(captures, probes, events, metricsText(a))
 		}
 	})
+}
+
+func TestScheduledReviewFromAnotherApp(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	c.Recovery = nil
+	delete(c.Sources, "files")
+	store := c.Stores["archive"]
+	store.Verify = nil
+	c.Stores["archive"] = store
+	src := c.Sources["web"]
+	src.Limits.Timeout = "1m"
+	c.Sources["web"] = src
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("a"), 0600))
+	tick, err := schedule.Load(c, "run-web", src.Schedule, time.Now().UTC().Add(-54*time.Second))
+	must(t, err)
+	var events []string
+	f.opts.OnEvent = func(ev event.Event) { events = append(events, ev.Kind) }
+	serveFor(t, f.App, 2*time.Second)
+	saved, err := schedule.Load(c, "run-web", src.Schedule, time.Now())
+	must(t, err)
+	tick.Due = tick.Next
+	if saved.ReviewRun != tick.ID() || saved.LastAttempt != tick.ID() || saved.Missed.IsZero() {
+		t.Fatal(saved, events)
+	}
+	reviewer, err := Open(t.Context(), c, Options{})
+	must(t, err)
+	defer reviewer.Close()
+	holds, err := reviewer.Snapshots(t.Context(), "archive", true)
+	must(t, err)
+	if len(holds) != 1 {
+		t.Fatal(holds)
+	}
+	must(t, reviewer.Review(t.Context(), "web", holds[0].ID, true))
+	deadline := tick.Next.Add(time.Minute)
+	if time.Now().After(deadline) {
+		t.Fatal("test approval missed deadline")
+	}
+	serveFor(t, f.App, time.Until(deadline.Add(2*time.Second)))
+	saved, err = schedule.Load(c, "run-web", src.Schedule, time.Now())
+	must(t, err)
+	if saved.Alert || !saved.Missed.IsZero() || saved.ReviewRun != "" || saved.LastAttempt != "" || strings.Join(events, ",") != "held" {
+		t.Fatal(saved, events)
+	}
+	if text := metricsText(f.App); !strings.Contains(text, `safe_holds{source="web"} 0`) || !strings.Contains(text, `safe_snapshots{source="web"} 1`) {
+		t.Fatal(text)
+	}
+}
+
+func TestReviewOnlyClosesMatchingMiss(t *testing.T) {
+	c := senderSchedule(t, "1h")
+	var events []string
+	a, err := Open(t.Context(), c, Options{OnEvent: func(ev event.Event) { events = append(events, ev.Kind) }})
+	must(t, err)
+	defer a.Close()
+	tick := schedule.Tick{Key: "run-system", Next: time.Now().Add(time.Hour), Missed: time.Now().Add(-2 * time.Minute), LastAttempt: "new", ReviewRun: "old"}
+	old := repo.Snapshot{Root: repo.Root{Run: "old"}, Completed: time.Now()}
+	if a.reviewResult(c, &tick, old, ErrUnconfirmed).IsZero() || tick.ReviewRun == "" {
+		t.Fatal(tick)
+	}
+	if a.reviewResult(c, &tick, old, ErrHeld).IsZero() || !tick.Alert {
+		t.Fatal(tick)
+	}
+	a.reviewResult(c, &tick, old, nil)
+	if !tick.Alert || tick.Missed.IsZero() || tick.ReviewRun != "" || strings.Join(events, ",") != "expired" {
+		t.Fatal(tick, events)
+	}
+	tick.ReviewRun = "new"
+	old.Run = "new"
+	a.reviewResult(c, &tick, old, nil)
+	if tick.Alert || !tick.Missed.IsZero() || strings.Join(events, ",") != "expired,recovered" {
+		t.Fatal(tick, events)
+	}
 }
