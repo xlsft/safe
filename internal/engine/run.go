@@ -97,7 +97,6 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if err := a.acquireWorker(ctx); err != nil {
 		return snap, err
 	}
-	defer func() { <-a.available }()
 	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -106,6 +105,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	defer stop()
 	start := time.Now()
 	defer func() {
+		<-a.available // A synchronous completion callback may start the next operation.
 		if errors.Is(err, local.ErrBusy) {
 			// A lock conflict precedes capture and is not a failed backup.
 			return

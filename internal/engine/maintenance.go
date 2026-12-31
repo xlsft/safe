@@ -25,7 +25,13 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if err := a.acquireWorker(ctx); err != nil {
 		return err
 	}
-	defer func() { <-a.available }()
+	var terminal string
+	defer func() {
+		<-a.available
+		if terminal != "" {
+			a.emit(event.Event{Kind: terminal, Store: name})
+		}
+	}()
 	// Scheduled verification gets its full budget once a worker is available.
 	if timeout > 0 {
 		bounded, done := context.WithTimeout(ctx, timeout)
@@ -59,9 +65,9 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 			a.metrics.record(fmt.Sprintf("safe_verify_last_success_timestamp_seconds{store=%q,scope=%q}", name, scope), float64(time.Now().Unix()), false)
 		}
 		if err != nil {
-			a.emit(event.Event{Kind: "verify_failed", Store: name})
+			terminal = "verify_failed"
 		} else if failed && parts == 1 {
-			a.emit(event.Event{Kind: "verify_recovered", Store: name})
+			terminal = "verify_recovered"
 		}
 	}()
 	if b, e := secret.File(path, true); e == nil {
