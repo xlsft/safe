@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -17,6 +21,7 @@ type verification struct {
 	ID, Inventory string
 	Parts, Cursor int
 	Rows          []repo.Snapshot
+	Generation    string   `json:",omitempty"`
 	Pages         []string `json:",omitempty"`
 	Failed        bool
 }
@@ -50,8 +55,30 @@ func (v verification) save(c *config.Config, path string) error {
 
 const journalLimit = 16 << 20 // secret.File read limit
 
-func pagePath(path string, i int) string {
-	return fmt.Sprintf("%s.%d", path, i)
+func (v verification) pagePath(path string, i int) string {
+	return fmt.Sprintf("%s.page-%s-%d", path, v.Generation, i)
+}
+
+var verificationPage = regexp.MustCompile(`^[0-9a-f]{32}-[0-9]+$`)
+
+// The exclusive store lock protects both publication and reclamation. A
+// crash can leave pages from either side of the atomic cursor replacement.
+func reclaimPages(path, active string) error {
+	dir, prefix := filepath.Dir(path), filepath.Base(path)+".page-"
+	files, e := os.ReadDir(dir)
+	if e != nil {
+		return e
+	}
+	for _, file := range files {
+		id, ok := strings.CutPrefix(file.Name(), prefix)
+		if !ok || !file.Type().IsRegular() || !verificationPage.MatchString(id) || strings.HasPrefix(id, active+"-") {
+			continue
+		}
+		if e := os.Remove(filepath.Join(dir, file.Name())); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 // Keep small inventories inline. Large inventories live in immutable pages
@@ -60,7 +87,10 @@ func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapsho
 	page := []byte{'['}
 	flush := func() error {
 		page = append(page, ']')
-		if e := local.Write(c, pagePath(path, len(v.Pages)), page, false); e != nil {
+		if v.Generation == "" {
+			v.Generation = repo.Nonce()
+		}
+		if e := local.Write(c, v.pagePath(path, len(v.Pages)), page, true); e != nil {
 			return e
 		}
 		v.Pages = append(v.Pages, fmt.Sprintf("%x", sha256.Sum256(page)))
@@ -99,8 +129,11 @@ func (v verification) eachPage(path string, check func([]repo.Snapshot) error) e
 		}
 		return check(v.Rows)
 	}
+	if !verificationPage.MatchString(v.Generation + "-0") {
+		return errors.New("invalid verification page generation")
+	}
 	for i, sum := range v.Pages {
-		b, e := secret.File(pagePath(path, i), true)
+		b, e := secret.File(v.pagePath(path, i), true)
 		if e != nil {
 			return e
 		}

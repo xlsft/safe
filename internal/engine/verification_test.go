@@ -43,14 +43,14 @@ func TestLargeVerificationInventory(t *testing.T) {
 		t.Fatal(total)
 	}
 	reject(t, resumed.eachPage(path, func([]repo.Snapshot) error { return errors.New("read failed") }))
-	must(t, os.WriteFile(pagePath(path, 0), []byte("[]"), 0600))
+	must(t, os.WriteFile(resumed.pagePath(path, 0), []byte("[]"), 0600))
 	reject(t, f.Verify(ctx, "archive", false))
-	must(t, os.Remove(pagePath(path, 0)))
+	must(t, os.Remove(resumed.pagePath(path, 0)))
 	reject(t, f.Verify(ctx, "archive", false))
 	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
 	reject(t, e)
 	must(t, f.Verify(ctx, "archive", true))
-	if _, e = os.Stat(pagePath(path, 1)); !os.IsNotExist(e) {
+	if _, e = os.Stat(resumed.pagePath(path, 1)); !os.IsNotExist(e) {
 		t.Fatal("obsolete verification page retained")
 	}
 
@@ -87,4 +87,42 @@ func TestVerificationInventoryErrors(t *testing.T) {
 	c.Limits.Disk.Max = "1B"
 	row := repo.Snapshot{Root: repo.Root{Prefix: strings.Repeat("x", journalLimit/4)}}
 	reject(t, v.freeze(c, path, []repo.Snapshot{row, row}))
+}
+
+func TestInterruptedVerificationPagePublication(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	path := c.Runtime.State + "/verify-archive.json"
+	r, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	row := repo.Snapshot{Root: repo.Root{Prefix: strings.Repeat("a", journalLimit/4)}}
+	rows := []repo.Snapshot{row, row}
+	current := verification{ID: r.ID, Cursor: 1, Parts: 2, Inventory: inventory(rows, nil)}
+	must(t, current.freeze(c, path, rows))
+	must(t, current.save(c, path))
+
+	// Stop between writing replacement pages and publishing their cursor.
+	row.Prefix = strings.Repeat("b", journalLimit/4)
+	next := verification{ID: r.ID, Parts: 3}
+	must(t, next.freeze(c, path, []repo.Snapshot{row, row}))
+	must(t, current.eachPage(path, func([]repo.Snapshot) error { return nil }))
+	other := next.pagePath(path+"-elsewhere", 0)
+	must(t, os.WriteFile(other, []byte("unrelated"), 0600))
+	budget := c.Limits.Disk.Max
+	c.Limits.Disk.Max = "1B"
+	reject(t, f.Verify(ctx, "archive", true))
+	c.Limits.Disk.Max = budget
+	if _, e = os.Stat(next.pagePath(path, 0)); !os.IsNotExist(e) {
+		t.Fatal("abandoned pages survived the disk reservation failure")
+	}
+	must(t, current.eachPage(path, func([]repo.Snapshot) error { return nil }))
+	_, e = os.Stat(other)
+	must(t, e)
+	must(t, f.Verify(ctx, "archive", true))
+	if _, e = os.Stat(current.pagePath(path, 0)); !os.IsNotExist(e) {
+		t.Fatal("obsolete generation retained after full verification")
+	}
+	current.Generation = "../invalid"
+	reject(t, current.eachPage(path, func([]repo.Snapshot) error { return nil }))
+	reject(t, reclaimPages(path+"/absent", ""))
 }

@@ -86,6 +86,8 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		state.Failed = true
 	}
+	// Reclaim abandoned writes before reserving space even for the failure flag.
+	cleanupErr := reclaimPages(path, state.Generation)
 	failed = state.Failed
 	// Invalidate the previous success before the first repository request.
 	state.Failed = true
@@ -101,6 +103,9 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	}
 	if failed {
 		_ = os.Remove(path + ".failed")
+	}
+	if cleanupErr != nil {
+		return cleanupErr
 	}
 	r, e := a.repository(ctx, c, name, nil)
 	if e != nil {
@@ -121,14 +126,16 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if rows == nil {
 		rows = []repo.Snapshot{}
 	}
-	oldPages := len(state.Pages)
+	active := state.Generation
 	if parts == 1 || state.Parts != parts || state.Rows == nil && len(state.Pages) == 0 || state.Inventory == "" {
 		state = verification{ID: r.ID, Parts: parts, Inventory: inventory(rows, nil), Failed: true}
 		if parts > 1 {
 			if e = state.freeze(c, path, rows); e != nil {
-				return e
+				return errors.Join(e, reclaimPages(path, active))
 			}
 			if e = state.save(c, path); e != nil {
+				// The rename may have succeeded before a directory sync error.
+				// Re-read the committed generation on the next attempt.
 				return e
 			}
 		}
@@ -149,12 +156,15 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		state.Cursor = 0
 		state.Rows = nil
 		state.Pages = nil
+		state.Generation = ""
 	}
 	if e = state.save(c, path); e != nil {
 		return e
 	}
-	for i := len(state.Pages); i < oldPages; i++ {
-		_ = os.Remove(pagePath(path, i))
+	if active != "" && active != state.Generation {
+		// The new cursor is durable. Retry cleanup on the next invocation
+		// if old pages cannot be removed now.
+		_ = reclaimPages(path, state.Generation)
 	}
 	return nil
 }
