@@ -63,6 +63,36 @@ func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, 
 		return webhook.Send(ctx, v.Webhook.URL, string(token), ev)
 	}
 }
+
+// Existing outbox files contain a bare event. Keep the provider deadline
+// alongside it locally and pass only the event to the integration.
+type queuedEvent struct {
+	event.Event
+	RetryAt time.Time `json:"retry_at,omitzero"`
+}
+
+func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integration, name, file string, ev queuedEvent) error {
+	if remaining := time.Until(ev.RetryAt); remaining > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(remaining):
+		}
+	}
+	e := a.send(ctx, c, v, ev.Event)
+	if rejection, ok := errors.AsType[*webhook.Rejection](e); ok && rejection.RetryAfter > 0 {
+		ev.RetryAt = time.Now().UTC().Add(rejection.RetryAfter)
+		data, err := json.Marshal(ev)
+		if err == nil {
+			err = local.Write(c, file, data, false)
+		}
+		if err != nil {
+			slog.Warn("could not persist retry deadline", "integration", name)
+		}
+	}
+	return e
+}
+
 func (a *App) deliver(ctx context.Context, name string) {
 	delay := time.Second
 	for ctx.Err() == nil {
@@ -81,14 +111,17 @@ func (a *App) deliver(ctx context.Context, name string) {
 			files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
 			if len(files) > 0 {
 				file := files[0]
-				var ev event.Event
+				var ev queuedEvent
 				var b []byte
 				b, e = secret.File(file, true)
 				if e == nil {
 					e = json.Unmarshal(b, &ev)
 				}
 				if e == nil && slices.Contains(v.Events, ev.Kind) {
-					e = a.send(ctx, c, v, ev)
+					e = a.sendQueued(ctx, c, v, name, file, ev)
+					if e != nil && e == ctx.Err() {
+						return // interrupted during a persisted cooldown
+					}
 				}
 				if e == nil {
 					e = os.Remove(file)

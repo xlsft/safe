@@ -193,3 +193,49 @@ func TestWebhookRetryAfter(t *testing.T) {
 		}
 	})
 }
+
+func TestWebhookRetryAfterSurvivesRestart(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	c.Integrations["audit"].Webhook.Token = config.Secret{}
+	a := &App{cfg: c}
+	a.emit(event.Event{Kind: "completed"})
+
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		start := time.Now()
+		var payload string
+		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			b, err := io.ReadAll(r.Body)
+			must(t, err)
+			if payload == "" {
+				payload = string(b)
+				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"30"}}, Body: http.NoBody}, nil
+			}
+			if elapsed := time.Since(start); elapsed != 30*time.Second {
+				t.Errorf("retry after %v, want 30s", elapsed)
+			}
+			if string(b) != payload {
+				t.Error("retry metadata leaked into the event")
+			}
+			cancel()
+			return &http.Response{StatusCode: 204, Header: http.Header{}, Body: http.NoBody}, nil
+		})
+		first, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		a.deliver(first, "audit")
+		// A second restart during the cooldown must not reset it either.
+		restarted := &App{cfg: c}
+		interrupted, stopAgain := context.WithTimeout(ctx, 10*time.Second)
+		defer stopAgain()
+		restarted.deliver(interrupted, "audit")
+		restarted.deliver(ctx, "audit")
+		if ctx.Err() != context.Canceled {
+			t.Fatal("retry never arrived")
+		}
+	})
+}
