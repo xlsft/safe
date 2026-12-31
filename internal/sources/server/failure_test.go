@@ -318,3 +318,17 @@ func TestInterruptedWalk(t *testing.T) {
 	e = writeEntry(io.Discard, repo.Entry{Attrs: map[string][]byte{"huge": make([]byte, 4<<20)}}, nil)
 	bad(t, e)
 }
+
+func TestCaptureRejectsLossyAttributeNames(t *testing.T) {
+	const names = "user.raw\xff\x00user.raw\ufffd\x00"
+	_, err := readAttrs("example", func(_ string, buf []byte) (int, error) {
+		copy(buf, names)
+		return len(names), nil
+	}, func(string, string, []byte) (int, error) {
+		t.Fatal("unrepresentable attribute reached value lookup")
+		return 0, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-UTF-8 extended attribute") {
+		t.Fatalf("expected attribute name error, got %v", err)
+	}
+}
