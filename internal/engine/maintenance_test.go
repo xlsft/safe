@@ -155,3 +155,45 @@ func TestVerificationJournalWriteFailureRevokesPrune(t *testing.T) {
 	_, e := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
 	reject(t, e)
 }
+
+func TestPruneRequiresVerifiedInventory(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	first, e := f.Run(ctx, "web")
+	must(t, e)
+	prune := func() ([]repository.Snapshot, error) {
+		return f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	}
+	must(t, f.Verify(ctx, "archive", true))
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("second"), 0600))
+	_, e = f.Run(ctx, "web")
+	must(t, e)
+	_, e = prune()
+	reject(t, e)
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("third"), 0600))
+	third, e := f.Run(ctx, "web")
+	must(t, e)
+	must(t, f.Verify(ctx, "archive", false))
+	_, e = prune()
+	reject(t, e)
+	rows, e := f.Snapshots(ctx, "archive", false)
+	must(t, e)
+	if len(rows) != 3 || rows[2].ID != first.ID {
+		t.Fatal("stale verification retired a snapshot")
+	}
+	must(t, f.Verify(ctx, "archive", true))
+	expired, e := prune()
+	must(t, e)
+	if len(expired) != 2 {
+		t.Fatal(expired)
+	}
+	// A later collection pass may use the verified survivors.
+	_, e = prune()
+	must(t, e)
+	rows, e = f.Snapshots(ctx, "archive", false)
+	must(t, e)
+	if len(rows) != 1 || rows[0].ID != third.ID {
+		t.Fatal(rows)
+	}
+}
