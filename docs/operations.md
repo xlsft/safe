@@ -72,7 +72,9 @@ Keep label values bounded by configuration and fixed enums. Never expose keys, U
 
 ## Verification
 
-The mandatory publication check validates manifest structure and the inventory of referenced blocks. Scheduled verification separately retrieves encrypted content from S3 to detect corruption that a list or metadata check would miss.
+Before publishing a receipt, Safe reads back and authenticates the manifest and all referenced payloads, including reused blocks. Budget S3 retrieval costs and job timeouts for reading the entire snapshot even after a small update. Scheduled verification checks for damage after publication.
+
+Preserve `runtime.state/.safe-verify` across restarts. Safe checks each source's receipt history against a durable checkpoint. A missing receipt blocks new captures of that source, verification and prune. Restore the missing records from an independent copy or object history, then run a full verification. A full check cannot erase evidence of a missing snapshot. On upgrade or with fresh state, the first checkpoint covers only the receipts still present. Compare with independent records before resuming maintenance.
 
 Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts` to an integer from 1 to 256. Both fields are required when enabled. Omission disables scheduled checks. Run at repository scope across all retained histories, protected holds and pinned snapshots. Shared blocks count once per scope.
 
