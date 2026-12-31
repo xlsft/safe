@@ -67,26 +67,32 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 			terminal = "verify_recovered"
 		}
 	}()
+	// Revoke approval before touching the cursor. A transient read error
+	// can leave the old success intact, and it may be unsafe to chmod it.
+	marker := verificationBase(path) + ".failed"
+	hasMarker, markerErr := verificationFallback(c, path, marker)
+	if markerErr == nil && !hasMarker {
+		markerErr = local.Write(c, marker, []byte(`{"ID":"pending"}`), true)
+	}
 	state, previous, e := readCursor(c, path, parts == 1)
 	if e != nil {
-		return e
+		return errors.Join(e, markerErr)
 	}
-	// The cursor lives outside the page directory. Invalidate it even
-	// when the directory itself is unavailable or its permissions changed.
-	marker := verificationBase(path) + ".failed"
-	hasMarker, err := verificationFallback(c, path, marker)
-	if err != nil {
+	// Reclaim abandoned pages even if space for the marker ran out.
+	var cleanupErr error
+	if markerErr == nil || prepareVerification(path) == nil {
+		cleanupErr = reclaimPages(c, path, state.Generation)
+	}
+	if markerErr != nil {
 		if state.ID != "" && !state.Failed {
 			state.Failed = true
 			if saveErr := state.save(c, path); saveErr != nil {
-				return errors.Join(err, saveErr, holdCursor(path, previous))
+				return errors.Join(markerErr, saveErr, holdCursor(path, previous))
 			}
 		}
-		return err
+		return markerErr
 	}
 	state.Failed = state.Failed || hasMarker
-	// Reclaim abandoned writes before reserving space even for the failure flag.
-	cleanupErr := reclaimPages(c, path, state.Generation)
 	failed = state.Failed
 	// A full check never resumes inline rows. Do not re-encode an older
 	// inventory merely to set the failure flag: it may exceed today's budget.
@@ -102,10 +108,8 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		return e
 	}
-	if hasMarker {
-		if err := os.Remove(marker); err != nil {
-			return err
-		}
+	if err := os.Remove(marker); err != nil {
+		return err
 	}
 	if cleanupErr != nil {
 		return cleanupErr
