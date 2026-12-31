@@ -239,16 +239,27 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if st.Inventory != inventory(rows, nil) {
 		return nil, errors.New("inventory changed or unresolved holds remain, verify again before pruning")
 	}
-	if e = r.Retire(ctx, rows, expired); e != nil {
+	live, e := r.Retire(ctx, rows, expired)
+	if e != nil {
 		return nil, fmt.Errorf("retirement: %w", e)
 	}
 	if len(expired) != 0 {
 		// Carry coverage forward only for the known survivors. Never bless
 		// newly discovered receipts when retrying delayed collection.
-		st.Inventory = inventory(rows, expired)
+		st.Inventory = inventory(live, nil)
 		if e = st.save(c, path); e != nil {
 			return expired, e
 		}
 	}
-	return expired, r.Collect(ctx, 24*time.Hour)
+	e = r.Collect(ctx, live, 24*time.Hour)
+	if errors.Is(e, repo.ErrInventoryChanged) {
+		// Even if the next listing agrees again, require a fresh verification.
+		// The cursor may have been replaced above when carrying coverage forward.
+		_, current, err := readCursor(c, path, false)
+		if err == nil && current != nil {
+			err = holdCursor(path, current)
+		}
+		return expired, errors.Join(e, err)
+	}
+	return expired, e
 }

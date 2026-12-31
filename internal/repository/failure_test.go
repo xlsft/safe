@@ -275,8 +275,9 @@ func TestHoldsAndRetirements(t *testing.T) {
 			hold := capture(t, r, "web", "candidate")
 			hold.Baseline = s.ID
 			hold = publish(t, r, hold, "guard")
-			failed(t, r.Retire(ctx, active, expired))
-			failed(t, r.Collect(ctx, 0))
+			_, err := r.Retire(ctx, active, expired)
+			failed(t, err)
+			failed(t, r.Collect(ctx, active, 0))
 			failed(t, r.Review(ctx, "web", "unknown", true))
 			for _, match := range []string{"holds", "commits"} {
 				r.Storage = brokenStore{m, "list", match}
@@ -286,7 +287,7 @@ func TestHoldsAndRetirements(t *testing.T) {
 			failed(t, r.Review(ctx, "web", hold.ID, true))
 			r.Storage = m
 			must(t, r.Review(ctx, "web", hold.ID, true))
-			active, err := r.History(ctx, "", false)
+			active, err = r.History(ctx, "", false)
 			must(t, err)
 			stale := publish(t, r, capture(t, r, "web", "stale"), "guard")
 			failed(t, r.Review(ctx, "web", stale.ID, true))
@@ -296,22 +297,24 @@ func TestHoldsAndRetirements(t *testing.T) {
 					tc.key = "v1/"
 				}
 				r.Storage = brokenStore{m, tc.op, tc.key}
-				failed(t, r.Retire(ctx, active, expired))
+				_, err := r.Retire(ctx, active, expired)
+				failed(t, err)
 			}
 			r.Storage = m
-			must(t, r.Retire(ctx, active, expired))
-			must(t, r.Collect(ctx, time.Hour))
+			live, err := r.Retire(ctx, active, expired)
+			must(t, err)
+			must(t, r.Collect(ctx, live, time.Hour))
 			must(t, r.Check(ctx, s, 0, 1))
 			for _, tc := range []struct{ op, key string }{{"list", "holds"}, {"list", "commits"}, {"get", "retired"}, {"get", "commits"}, {"delete", "blocks"}, {"head", "blocks"}} {
 				if scope == "source" && tc.op == "list" {
 					tc.key = "v1/"
 				}
 				r.Storage = brokenStore{m, tc.op, tc.key}
-				failed(t, r.Collect(ctx, 0))
+				failed(t, r.Collect(ctx, live, 0))
 			}
 			r.Storage = m
-			must(t, r.Collect(ctx, 0))
-			must(t, r.Collect(ctx, 0))
+			must(t, r.Collect(ctx, live, 0))
+			must(t, r.Collect(ctx, live, 0))
 			failed(t, r.Check(ctx, s, 0, 1))
 			must(t, r.Check(ctx, keep, 0, 1))
 			must(t, r.Check(ctx, hold, 0, 1))
@@ -321,7 +324,7 @@ func TestHoldsAndRetirements(t *testing.T) {
 			k := r.record(s, "retired")
 			delete(m, k)
 			must(t, r.put(ctx, k, []byte("wrong")))
-			failed(t, r.Collect(ctx, 0))
+			failed(t, r.Collect(ctx, live, 0))
 		})
 	}
 }

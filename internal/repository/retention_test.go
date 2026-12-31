@@ -39,15 +39,17 @@ func TestPruneRechecksPayloadBeforeRetirementAndDeletion(t *testing.T) {
 	}))
 	// A same-length substitution still passes HEAD.
 	m[key][0] ^= 1
-	failed(t, r.Retire(ctx, all, expired))
+	_, err := r.Retire(ctx, all, expired)
+	failed(t, err)
 	must(t, r.Check(ctx, older, 0, 1))
 	if _, found := m[r.record(older, "retired")]; found {
 		t.Fatal("retired the last readable snapshot")
 	}
 	m[key][0] ^= 1
-	must(t, r.Retire(ctx, all, expired))
+	live, err := r.Retire(ctx, all, expired)
+	must(t, err)
 	m[key][0] ^= 1
-	failed(t, r.Collect(ctx, 0))
+	failed(t, r.Collect(ctx, live, 0))
 	must(t, r.Check(ctx, older, 0, 1))
 }
 
@@ -69,12 +71,13 @@ func TestCollectRetriesOnlyUnfinishedDeletes(t *testing.T) {
 	r, m := fresh(t)
 	s := publish(t, r, capture(t, r, "web", "first", "second"), "")
 	keep := publish(t, r, capture(t, r, "web", "current"), "")
-	must(t, r.Retire(ctx, []Snapshot{keep, s}, []Snapshot{s}))
+	live, err := r.Retire(ctx, []Snapshot{keep, s}, []Snapshot{s})
+	must(t, err)
 	storage := &interruptedDeletion{memory: m}
 	r.Storage = storage
-	failed(t, r.Collect(ctx, 0))
-	must(t, r.Collect(ctx, 0))
-	must(t, r.Collect(ctx, 0))
+	failed(t, r.Collect(ctx, live, 0))
+	must(t, r.Collect(ctx, live, 0))
+	must(t, r.Collect(ctx, live, 0))
 	if storage.attempts != 3 {
 		t.Fatalf("expected two deletions and one retry, got %d requests", storage.attempts)
 	}
@@ -85,7 +88,8 @@ func TestCollectionCheckpointAfterSuccess(t *testing.T) {
 	r, m := fresh(t)
 	s := publish(t, r, capture(t, r, "web", "contents"), "")
 	keep := publish(t, r, capture(t, r, "web", "current"), "")
-	must(t, r.Retire(ctx, []Snapshot{keep, s}, []Snapshot{s}))
+	live, err := r.Retire(ctx, []Snapshot{keep, s}, []Snapshot{s})
+	must(t, err)
 	for _, fault := range []brokenStore{
 		{m, "get", "/collected/"},
 		{m, "get", "/manifests/" + s.ID},
@@ -93,15 +97,15 @@ func TestCollectionCheckpointAfterSuccess(t *testing.T) {
 		{m, "create", "/collected/"},
 	} {
 		r.Storage = fault
-		failed(t, r.Collect(ctx, 0))
+		failed(t, r.Collect(ctx, live, 0))
 		if _, exists := m[r.record(s, "collected")]; exists {
 			t.Fatal("marked an incomplete batch as collected")
 		}
 	}
 	r.Storage = m
-	must(t, r.Collect(ctx, 0))
+	must(t, r.Collect(ctx, live, 0))
 	r.Storage = brokenStore{m, "get", "/manifests/" + s.ID}
-	must(t, r.Collect(ctx, 0))
+	must(t, r.Collect(ctx, live, 0))
 }
 
 type retirementTimes struct {
@@ -122,14 +126,16 @@ func TestCollectRespectsMostRecentRetirement(t *testing.T) {
 	second := publish(t, r, capture(t, r, "files", "shared"), "")
 	web := publish(t, r, capture(t, r, "web", "current"), "")
 	files := publish(t, r, capture(t, r, "files", "other"), "")
-	must(t, r.Retire(ctx, []Snapshot{files, web, second, first}, []Snapshot{first}))
-	must(t, r.Retire(ctx, []Snapshot{files, web, second}, []Snapshot{second}))
+	live, err := r.Retire(ctx, []Snapshot{files, web, second, first}, []Snapshot{first})
+	must(t, err)
+	live, err = r.Retire(ctx, live, []Snapshot{second})
+	must(t, err)
 	ages := map[string]time.Duration{r.record(first, "retired"): 25 * time.Hour}
 	r.Storage = retirementTimes{m, ages}
-	must(t, r.Collect(ctx, 24*time.Hour))
+	must(t, r.Collect(ctx, live, 24*time.Hour))
 	must(t, r.Check(ctx, second, 0, 1))
 	failed(t, r.Check(ctx, first, 0, 1))
 	ages[r.record(second, "retired")] = 25 * time.Hour
-	must(t, r.Collect(ctx, 24*time.Hour))
+	must(t, r.Collect(ctx, live, 24*time.Hour))
 	failed(t, r.Check(ctx, second, 0, 1))
 }
