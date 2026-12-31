@@ -24,21 +24,6 @@ type login struct {
 	Identity network.Identity
 }
 
-func clientFiles() (secret.Chain, string, error) {
-	dir := os.Getenv("SAFE_HOME")
-	if dir == "" {
-		base, e := os.UserConfigDir()
-		if e != nil {
-			return secret.Chain{}, "", e
-		}
-		dir = filepath.Join(base, "safe")
-	}
-	key := os.Getenv("SAFE_CLIENT_IDENTITY")
-	if key == "" {
-		key = filepath.Join(dir, "private", "client.agekey")
-	}
-	return secret.Chain{File: filepath.Join(dir, "client.age"), Key: key}, dir, nil
-}
 func tokenInput(pin string) (string, error) {
 	fd := int(os.Stdin.Fd())
 	if term.IsTerminal(fd) {
@@ -62,7 +47,7 @@ func saveLogin(ctx context.Context, endpoint, pin string, out io.Writer) error {
 	if e != nil {
 		return e
 	}
-	chain, dir, e := clientFiles()
+	chain, dir, e := secret.ClientFiles()
 	if e != nil {
 		return e
 	}
@@ -94,7 +79,7 @@ func saveLogin(ctx context.Context, endpoint, pin string, out io.Writer) error {
 	return json.NewEncoder(out).Encode(network.Reply{Network: profile.Network, Device: id.ID()})
 }
 func clientProfile(name string) (*network.Client, error) {
-	chain, d, e := clientFiles()
+	chain, d, e := secret.ClientFiles()
 	if e != nil {
 		return nil, e
 	}
@@ -116,7 +101,7 @@ func clientProfile(name string) (*network.Client, error) {
 	return network.Connect(l.Profile, l.Identity)
 }
 func profiles(action, name string, out io.Writer) error {
-	chain, dir, e := clientFiles()
+	chain, dir, e := secret.ClientFiles()
 	if e != nil {
 		return e
 	}

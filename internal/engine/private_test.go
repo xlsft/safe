@@ -3,6 +3,7 @@ package engine
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -65,5 +66,54 @@ func TestPrivateRootRejectedBeforeHooks(t *testing.T) {
 	reject(t, new(App).capture(t.Context(), c, "web", s, nil))
 	if _, e := os.Stat(marker); !os.IsNotExist(e) {
 		t.Fatal("hook ran before rejecting private root")
+	}
+}
+
+func TestCaptureExcludesNetworkClientSecrets(t *testing.T) {
+	for _, mode := range []string{"default", "custom", "no-home"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			t.Setenv("XDG_CONFIG_HOME", "")
+			t.Setenv("SAFE_HOME", "")
+			t.Setenv("SAFE_CLIENT_IDENTITY", "")
+			base, err := os.UserConfigDir()
+			must(t, err)
+			home := filepath.Join(base, "safe")
+			key := filepath.Join(home, "private", "client.agekey")
+			if mode != "default" {
+				key = root + "/device-key"
+				t.Setenv("SAFE_CLIENT_IDENTITY", key)
+				if mode == "custom" {
+					home = root + "/profiles"
+					t.Setenv("SAFE_HOME", home)
+				} else {
+					t.Setenv("HOME", "")
+				}
+			}
+			must(t, os.MkdirAll(filepath.Dir(key), 0700))
+			must(t, os.WriteFile(key, []byte("fixture"), 0600))
+			must(t, os.Link(key, root+"/key-alias"))
+			if mode != "no-home" {
+				must(t, os.MkdirAll(home, 0700))
+				must(t, os.WriteFile(home+"/client.age", []byte("fixture"), 0600))
+				must(t, os.Link(home+"/client.age", root+"/bundle-alias"))
+			}
+			must(t, os.WriteFile(root+"/ordinary", []byte("keep"), 0600))
+			c := &config.Config{}
+			c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+			c.Defaults()
+			src := config.Source{Server: &config.Server{Local: true, Root: root}}
+			var files []string
+			must(t, new(App).capture(t.Context(), c, "web", src, func(ent repo.Entry, _ io.Reader) error {
+				if ent.Kind != "dir" {
+					files = append(files, string(ent.Path))
+				}
+				return nil
+			}))
+			if !slices.Equal(files, []string{"ordinary"}) {
+				t.Fatalf("unexpected capture: %q", files)
+			}
+		})
 	}
 }

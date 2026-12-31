@@ -71,6 +71,8 @@ safe download gitlab/system@latest --all --into snapshot.tar
 
 Use `--network NAME` to select a profile for one command. Profiles and device keys live in an encrypted client keychain under `SAFE_HOME` (default `safe` under the OS user config directory). Set `SAFE_CLIENT_IDENTITY` before the first login to keep the unlock key on a separate protected mount. The default is `private/client.agekey` under the same directory. Protect both files. A login replaces the local profile with the same network name. Revoke unused devices on the registry too.
 
+Local backups exclude the network keychain (`client.age`) and its unlock key for the account running Safe, including hard links. The worker uses its own environment to locate them. If you set `SAFE_HOME` or `SAFE_CLIENT_IDENTITY` at login, use the same paths for the worker. Explicitly exclude keys belonging to other users, old key locations and credentials on SSH sources.
+
 ## Give someone access
 
 ```sh

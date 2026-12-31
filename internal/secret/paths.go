@@ -1,15 +1,40 @@
 package secret
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/xlsft/safe/config"
 )
 
+// ClientFiles locates the current user’s network keychain and profile directory.
+func ClientFiles() (Chain, string, error) {
+	dir := os.Getenv("SAFE_HOME")
+	if dir == "" {
+		base, e := os.UserConfigDir()
+		if e != nil {
+			return Chain{}, "", e
+		}
+		dir = filepath.Join(base, "safe")
+	}
+	key := os.Getenv("SAFE_CLIENT_IDENTITY")
+	if key == "" {
+		key = filepath.Join(dir, "private", "client.agekey")
+	}
+	return Chain{File: filepath.Join(dir, "client.age"), Key: key}, dir, nil
+}
+
 // Paths lists the local key and credential files protected during capture and
 // scratch cleanup. Callers must also check aliases of these paths.
 func Paths(c *config.Config) []string {
 	paths := []string{c.Keychain.File, c.Keychain.Identity}
+	if client, _, err := ClientFiles(); err == nil {
+		paths = append(paths, client.File, client.Key)
+	} else {
+		// A service without a home directory may still have an explicit key.
+		paths = append(paths, os.Getenv("SAFE_CLIENT_IDENTITY"))
+	}
 	if c.Recovery != nil {
 		paths = append(paths, c.Recovery.Recipient)
 	}
