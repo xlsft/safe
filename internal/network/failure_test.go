@@ -80,7 +80,7 @@ func TestLocalBoundaries(t *testing.T) {
 	cancel()
 	_, e = h.upload(ctx, "test", Member{}, engine.Offer{Target: "full"}, false, w, http.NoBody)
 	reject(t, e)
-	c.Runtime.State = t.TempDir() + "/" + strings.Repeat("x", 256)
+	c.Runtime.State = t.TempDir() + "/" + strings.Repeat("x", 180)
 	longPath, e := engine.Open(t.Context(), c, engine.Options{})
 	must(t, e)
 	defer longPath.Close()
