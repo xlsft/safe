@@ -140,6 +140,24 @@ func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integra
 	return pending, e
 }
 
+// ReadDir sorts the FIFO filenames and treats the whole directory path
+// literally, including any brackets or wildcard characters in runtime.state.
+func nextQueued(dir string) (string, error) {
+	files, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, file := range files {
+		if file.Type().IsRegular() && strings.HasSuffix(file.Name(), ".json") {
+			return filepath.Join(dir, file.Name()), nil
+		}
+	}
+	return "", nil
+}
+
 func (a *App) deliver(ctx context.Context, name string) {
 	delay := time.Second
 	for ctx.Err() == nil {
@@ -155,9 +173,9 @@ func (a *App) deliver(ctx context.Context, name string) {
 			wait, _ = time.ParseDuration(v.Heartbeat.Every)
 		} else {
 			dir := filepath.Join(c.Runtime.State, "outbox", name)
-			files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
-			if len(files) > 0 {
-				file := files[0]
+			var file string
+			file, e = nextQueued(dir)
+			if file != "" {
 				var ev queuedEvent
 				var b []byte
 				b, e = secret.File(file, true)

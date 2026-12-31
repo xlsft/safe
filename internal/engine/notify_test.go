@@ -419,3 +419,79 @@ func TestReloadDuringWebhookDispatch(t *testing.T) {
 		}
 	})
 }
+
+func TestLiteralStateDirectory(t *testing.T) {
+	for _, dir := range []string{"state", "state[lab]", "state[", "state*", "state?"} {
+		t.Run(dir, func(t *testing.T) {
+			c, e := config.Load("../../examples/fleet/safe.yaml")
+			must(t, e)
+			base := t.TempDir()
+			c.Runtime.State = filepath.Join(base, dir)
+			c.Runtime.Cache = t.TempDir()
+			c.Integrations["audit"].Webhook.Token = config.Secret{}
+			a, e := Open(t.Context(), c, Options{AllowHooks: true})
+			must(t, e)
+			defer a.Close()
+			a.emit(event.Event{Kind: "completed"})
+			box := c.Runtime.State + "/outbox/audit"
+			rows, e := os.ReadDir(box)
+			must(t, e)
+			if len(rows) != 1 {
+				t.Fatal("missing event")
+			}
+			// A glob for state[lab], state* or state? would also match statea.
+			other := filepath.Join(base, "statea", "outbox", "audit")
+			must(t, os.MkdirAll(other, 0700))
+			unrelated := filepath.Join(other, "000.json")
+			must(t, os.WriteFile(unrelated, []byte(`{"kind":"completed","id":"other"}`), 0600))
+			orig := http.DefaultTransport
+			defer func() { http.DefaultTransport = orig }()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				var calls int
+				http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+				})
+				a.deliver(ctx, "audit")
+				rows, e := os.ReadDir(box)
+				must(t, e)
+				_, e = os.Stat(unrelated)
+				must(t, e)
+				t.Logf("queued=1, sent=%d, remaining=%d", calls, len(rows))
+				if calls != 1 || len(rows) > 0 {
+					t.Fatal("queued event skipped")
+				}
+			})
+		})
+	}
+}
+
+func TestNextQueued(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "001.retry-2026-12-31T00:00:00Z.json")
+	second := filepath.Join(dir, "002.json")
+	check := func(want string) {
+		t.Helper()
+		got, err := nextQueued(dir)
+		must(t, err)
+		if got != want {
+			t.Fatalf("next queued file = %q, want %q", got, want)
+		}
+	}
+
+	_, err := nextQueued(filepath.Join(dir, "missing"))
+	must(t, err)
+	must(t, os.Mkdir(filepath.Join(dir, "000.json"), 0700))
+	must(t, os.WriteFile(filepath.Join(dir, "000.tmp"), nil, 0600))
+	must(t, os.Symlink(second, filepath.Join(dir, "000-link.json")))
+	check("")
+	must(t, os.WriteFile(second, nil, 0600))
+	must(t, os.WriteFile(first, nil, 0600))
+	check(first)
+	must(t, os.Remove(first))
+	check(second)
+	_, err = nextQueued(second)
+	reject(t, err)
+}
