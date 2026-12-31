@@ -370,3 +370,52 @@ func TestWebhookRequiresDurableReservation(t *testing.T) {
 		t.Error("overwrote another entry")
 	}
 }
+
+func TestReloadDuringWebhookDispatch(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	v := c.Integrations["audit"]
+	v.Webhook.Token = config.Secret{}
+	c.Integrations = map[string]config.Integration{"audit": v}
+	a := &App{cfg: c}
+	a.emit(event.Event{Kind: "completed"})
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		start := time.Now()
+		calls := 0
+		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				close(entered)
+				<-r.Context().Done()
+				<-release
+				return nil, context.Canceled
+			}
+			cancel()
+			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+		})
+		done := make(chan struct{})
+		stop := a.startAdapters(ctx, c)
+		<-entered
+		go func() {
+			stop()
+			stopNext := a.startAdapters(ctx, c)
+			<-ctx.Done()
+			stopNext()
+			close(done)
+		}()
+		// The old worker still owns a provisional deadline. It will
+		// release the reservation when the cancelled request returns.
+		synctest.Wait()
+		close(release)
+		<-done
+		if elapsed := time.Since(start); calls != 2 || elapsed > time.Second {
+			t.Errorf("got %d requests in %v, expected prompt redelivery", calls, elapsed)
+		}
+	})
+}
