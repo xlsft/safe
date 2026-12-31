@@ -14,6 +14,7 @@ import (
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
+	repo "github.com/xlsft/safe/internal/repository"
 )
 
 func notificationPlan(t *testing.T) *config.Config {
@@ -163,6 +164,34 @@ func TestUnsubscribedEventWithLegacyDeadline(t *testing.T) {
 		must(t, err)
 		if time.Now().Before(ev.RetryAt) {
 			t.Fatal("discarded event before its legacy deadline")
+		}
+	})
+}
+
+func TestParentAdmissionRetriesHaveOneTerminalEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, e := config.Load("../../examples/network/gitlab.yaml")
+		must(t, e)
+		c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+		s := c.Sources["system"]
+		s.Schedule = config.Schedule{Every: "1h"}
+		c.Sources["system"] = s
+		var rows []event.Event
+		calls := 0
+		a, e := Open(t.Context(), c, Options{OnEvent: func(v event.Event) { rows = append(rows, v) }, Forward: func(_ context.Context, q Offer, _ Capture) (repo.Snapshot, error) {
+			calls++
+			if calls < 3 {
+				return repo.Snapshot{}, ErrParentOffline
+			}
+			return repo.Snapshot{Root: repo.Root{Run: q.Run}, Completed: time.Now()}, nil
+		}})
+		must(t, e)
+		defer a.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+		defer cancel()
+		must(t, a.Serve(ctx))
+		if calls != 3 || len(rows) != 1 || rows[0].Kind != "completed" || strings.Contains(metricsText(a), `result="failed"`) {
+			t.Errorf("got %d terminal events for %d attempts of one occurrence", len(rows), calls)
 		}
 	})
 }

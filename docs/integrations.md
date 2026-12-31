@@ -14,7 +14,7 @@ Use [secret references](recovery.md#keychain). Validate the resolved destination
 
 Select a nonempty set of distinct event names. Deliver only matching events. Each event carries a version, stable event ID, timestamp, kind, optional source or store, opaque run ID, byte totals and a bounded reason code. Never include paths, secrets, object keys, share links or command output.
 
-- `completed` follows publication. `failed` follows exhausted retries. `held` indicates a pending guard decision. `cleanup_failed` requires immediate intervention even if capture also failed.
+- `completed` follows publication. `failed` follows exhausted retries. An offline parent before capture leaves the scheduled run pending without recording a failure for each admission attempt. `held` indicates a pending guard decision. `cleanup_failed` requires immediate intervention even if capture also failed.
 - `expired` fires once when a scheduled backup has no approved receipt by its scheduled time plus the source timeout, including the first expected run. A new approved backup closes the incident with `recovered`. Deduplicate repeated failures within an incident. An old approved candidate cannot satisfy a newer missed occurrence.
 - `verify_failed` and `verify_recovered` track repository health separately. `recovery_failed` reports an unsuccessful emergency bundle update using the last working integration configuration.
 
