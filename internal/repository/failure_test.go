@@ -371,3 +371,35 @@ func TestPageBoundaries(t *testing.T) {
 	failed(t, r.Each(ctx, v, func(_ Entry, _ io.Reader) error { return outage }))
 	must(t, r.Each(ctx, v, func(_ Entry, rd io.Reader) error { _, e := io.ReadFull(rd, make([]byte, 1)); return e }))
 }
+
+func TestInitLostDescriptorResponse(t *testing.T) {
+	ctx := t.Context()
+	id, err := age.GenerateX25519Identity()
+	must(t, err)
+	var cfg config.Store
+	st := brokenStore{memory{}, "ack", descriptorPath}
+	must(t, Init(ctx, st, cfg, id.Recipient()))
+	first, err := Open(ctx, st, cfg, id)
+	must(t, err)
+	// A concurrent initializer that missed the winning write must still lose.
+	st.op = "stale"
+	if err := Init(ctx, st, cfg, id.Recipient()); !errors.Is(err, ErrExists) {
+		t.Fatal("conflicting descriptor accepted", err)
+	}
+	after, err := Open(ctx, st, cfg, id)
+	must(t, err)
+	if after.ID != first.ID {
+		t.Fatal("changed identity after conflict")
+	}
+}
+
+func TestInitRejectsDamagedRecoveryReadback(t *testing.T) {
+	ctx := t.Context()
+	id, err := age.GenerateX25519Identity()
+	must(t, err)
+	st := brokenStore{memory{}, "damage", "v1/recovery/"}
+	err = InitWithID(ctx, st, config.Store{}, Nonce(), []byte("sealed bundle"), id.Recipient())
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(st.Head(ctx, descriptorPath), ErrMissing) {
+		t.Fatalf("expected an unpublished repository after recovery readback mismatch: %v", err)
+	}
+}

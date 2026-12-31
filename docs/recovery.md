@@ -38,7 +38,9 @@ recovery:
 3. Export a versioned bundle on initialization and after config, keychain or repository identity changes. Include resolved configuration and includes, store descriptors, profile names, required external dependencies, trusted host fingerprints and optional secret entries. Encrypt before upload. Require an acknowledged bundle before activating changed credentials. Keep the previous generation. An outage leaves the previous plan in effect and triggers an alarm.
 4. Public-key encryption alone cannot establish who produced a bundle. Record a trusted generation ID and digest independently, for example through an operator-controlled offline export. Treat unverified newer bundles as untrusted input. Never execute restored hooks or enable sharing automatically.
 
-Initialize the store named by `recovery.to` last. Prepare the keychain first if included. Safe assembles and encrypts the initial bundle before writing this store. A failure at this stage leaves the prefix untouched and you can retry `safe init`. If the store is created but publication or readback fails, check access and run `safe recovery-export` after correcting the problem. Preserve the existing repository.
+Initialize the store named by `recovery.to` last. Prepare the keychain first if included. Safe assembles and encrypts the initial bundle, uploads the key envelope and bundle, then reads both back before creating `v1/store.json`. That final conditional write makes the repository visible. If the response is lost, Safe checks for the exact descriptor it prepared.
+
+A failed upload can leave unused encrypted objects. If the descriptor is absent, correct the error and repeat `safe init`. If the descriptor exists, preserve it, check access and verify the repository ID. Run `safe recovery-export` to get a fresh digest for your offline records.
 
 Go applications publishing recovery bundles must pass a complete plan loaded by `config.Load`. After an edit, load the revised YAML again. Export refuses an empty plan or a configuration that no longer matches its merged YAML, including changes to included settings or parent routes.
 

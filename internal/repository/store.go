@@ -62,12 +62,13 @@ const maxBlock = 64 << 20
 const descriptorPath = "v1/store.json"
 
 func Init(ctx context.Context, st Storage, c config.Store, recipients ...*age.X25519Recipient) error {
-	return InitWithID(ctx, st, c, Nonce(), recipients...)
+	return InitWithID(ctx, st, c, Nonce(), nil, recipients...)
 }
 
-// InitWithID lets the caller prepare a recovery bundle for a fresh Nonce
-// before committing any objects to storage.
-func InitWithID(ctx context.Context, st Storage, c config.Store, id string, recipients ...*age.X25519Recipient) error {
+// InitWithID publishes the create-only descriptor last. A failed attempt
+// may leave unreferenced encrypted objects, but cannot advertise a repository
+// without its verified key envelope and optional sealed recovery bundle.
+func InitWithID(ctx context.Context, st Storage, c config.Store, id string, recovery []byte, recipients ...*age.X25519Recipient) error {
 	if e := st.Head(ctx, descriptorPath); !errors.Is(e, ErrMissing) {
 		if e == nil {
 			return ErrExists
@@ -89,19 +90,49 @@ func InitWithID(ctx context.Context, st Storage, c config.Store, id string, reci
 	}
 	d := descriptor{1, k.ID, c.Repository.Deduplication, hash(sealed)}
 	name := "v1/keys/" + d.Envelope + ".age"
-	if e = st.Create(ctx, name, sealed); e != nil {
+	if e := createChecked(ctx, st, name, sealed, maxMeta); e != nil {
 		return e
 	}
-	check, e := st.Get(ctx, name, maxMeta)
-	if e != nil {
-		return e
+	if recovery != nil {
+		if _, e := PublishRecovery(ctx, st, recovery); e != nil {
+			return fmt.Errorf("initial recovery publication failed, correct the error and retry safe init: %w", e)
+		}
+	}
+	b, _ := json.Marshal(d)
+	if err := st.Create(ctx, descriptorPath, b); err != nil {
+		// A response can be lost after S3 committed our write. Only
+		// accept the exact bytes we prepared, never another writer's ID.
+		if stored, readErr := st.Get(ctx, descriptorPath, 4096); readErr != nil || !bytes.Equal(stored, b) {
+			return err
+		}
+	}
+	return nil
+}
+
+// PublishRecovery stores a sealed generation and checks its contents before
+// returning the object key to the caller.
+func PublishRecovery(ctx context.Context, st Storage, sealed []byte) (string, error) {
+	key := "v1/recovery/" + hash(sealed) + ".age"
+	if err := createChecked(ctx, st, key, sealed, 17<<20); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+func createChecked(ctx context.Context, st Storage, key string, sealed []byte, limit int64) error {
+	if err := st.Create(ctx, key, sealed); err != nil {
+		return err
+	}
+	check, err := st.Get(ctx, key, limit)
+	if err != nil {
+		return err
 	}
 	if !bytes.Equal(check, sealed) {
 		return ErrCorrupt
 	}
-	b, _ := json.Marshal(d)
-	return st.Create(ctx, descriptorPath, b)
+	return nil
 }
+
 func Open(ctx context.Context, st Storage, c config.Store, id *age.X25519Identity) (*Repo, error) {
 	b, e := st.Get(ctx, descriptorPath, 4096)
 	if e != nil {

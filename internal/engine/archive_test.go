@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -364,22 +365,39 @@ func TestRecoveryInitPreflight(t *testing.T) {
 }
 
 func TestRecoveryInitPublicationFailure(t *testing.T) {
-	f := newArchive(t)
-	ctx, c := t.Context(), f.Config()
-	*c = *f.plan(t, func(plan string) string { return strings.Replace(plan, "backup/", "pending/", 1) })
-	f.deny("PUT", "/recovery/")
-	if e := f.Init(ctx, "archive"); e == nil || !strings.Contains(e.Error(), "created") || !strings.Contains(e.Error(), "safe recovery-export") {
-		t.Fatalf("missing continuation instructions: %v", e)
-	}
-	f.fault.Store(nil)
-	before, e := f.repository(ctx, c, "archive", nil)
-	must(t, e)
-	_, e = f.ExportRecovery(ctx)
-	must(t, e)
-	after, e := f.repository(ctx, c, "archive", nil)
-	must(t, e)
-	if before.ID != after.ID {
-		t.Fatal("replaced repository during retry")
+	for _, tc := range []struct{ method, key string }{
+		{"PUT", "/recovery/"}, {"GET", "/recovery/"}, {"PUT", "/store.json"},
+	} {
+		t.Run(tc.method+tc.key, func(t *testing.T) {
+			f := newArchive(t)
+			ctx, c := t.Context(), f.Config()
+			*c = *f.plan(t, func(plan string) string { return strings.Replace(plan, "backup/", "pending/", 1) })
+			f.deny(tc.method, tc.key)
+			reject(t, f.Init(ctx, "archive"))
+			f.fault.Store(nil)
+			if _, err := f.repository(ctx, c, "archive", nil); !errors.Is(err, repository.ErrMissing) {
+				t.Fatalf("repository visible after failed init: %v", err)
+			}
+			// Retry without deleting objects left by the failed attempt.
+			var generation atomic.Value
+			record := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == "PUT" && strings.Contains(req.URL.Path, "/recovery/") {
+					generation.Store(strings.TrimSuffix(filepath.Base(req.URL.Path), ".age"))
+				}
+			})
+			f.fault.Store(&record)
+			must(t, f.Init(ctx, "archive"))
+			id, ok := generation.Load().(string)
+			if !ok {
+				t.Fatal("retry did not publish recovery bundle")
+			}
+			if err := f.Init(ctx, "archive"); !errors.Is(err, repository.ErrExists) || generation.Load() != id {
+				t.Fatalf("duplicate init published a new generation: %v", err)
+			}
+			f.fault.Store(nil)
+			must(t, os.WriteFile(f.dir+"/key", []byte(f.offline.String()), 0600))
+			must(t, f.RecoverBundle(ctx, "archive", id, t.TempDir()+"/recovered"))
+		})
 	}
 }
 

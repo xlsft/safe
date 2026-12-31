@@ -1,9 +1,7 @@
 package engine
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,7 +163,7 @@ func (a *App) Init(ctx context.Context, name string) error {
 			}
 		}
 	}
-	if e = repo.InitWithID(ctx, b, c.Stores[name], storeID, recipients...); e != nil {
+	if e = repo.InitWithID(ctx, b, c.Stores[name], storeID, sealed, recipients...); e != nil {
 		return e
 	}
 	r, e := repo.Open(ctx, b, c.Stores[name], id)
@@ -174,11 +172,6 @@ func (a *App) Init(ctx context.Context, name string) error {
 	}
 	if e != nil {
 		return fmt.Errorf("store %q created but readback failed; check store access before continuing: %w", name, e)
-	}
-	if sealed != nil {
-		if _, e = publishRecovery(ctx, b, sealed); e != nil {
-			return fmt.Errorf("store %q created but recovery publication failed; correct the error and run safe recovery-export: %w", name, e)
-		}
 	}
 	return nil
 }
@@ -208,7 +201,7 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	return publishRecovery(ctx, client, sealed)
+	return repo.PublishRecovery(ctx, client, sealed)
 }
 
 // During init the recovery target has no descriptor yet. The same fresh ID
@@ -259,20 +252,6 @@ func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age
 	return secret.Seal(b, target)
 }
 
-func publishRecovery(ctx context.Context, client *s3target.Store, sealed []byte) (string, error) {
-	key := fmt.Sprintf("v1/recovery/%x.age", sha256.Sum256(sealed))
-	if e := client.Create(ctx, key, sealed); e != nil {
-		return "", e
-	}
-	check, e := client.Get(ctx, key, 17<<20)
-	if e != nil {
-		return "", e
-	}
-	if !bytes.Equal(check, sealed) {
-		return "", repo.ErrCorrupt
-	}
-	return key, nil
-}
 func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Snapshot, error) {
 	r, e := a.repository(ctx, a.Config(), store, nil)
 	if e != nil {
