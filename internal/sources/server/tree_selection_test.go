@@ -61,3 +61,17 @@ func TestCaptureRejectsChangedEntryType(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureSkipsPrivateFileAliases(t *testing.T) {
+	src := t.TempDir()
+	ok(t, os.WriteFile(src+"/key", []byte("private"), 0600))
+	ok(t, os.Link(src+"/key", src+"/alias"))
+	key, err := os.Stat(src + "/key")
+	ok(t, err)
+	ok(t, captureTree(t.Context(), config.Server{Root: src}, func(entry repo.Entry, _ io.Reader) error {
+		if string(entry.Path) != "." {
+			t.Fatalf("captured private file under %s", entry.Path)
+		}
+		return nil
+	}, mounts, key))
+}
