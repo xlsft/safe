@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -286,7 +287,7 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 		return e
 	}
 	var old config.Server
-	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || fmt.Sprint(old.Hooks.After) != fmt.Sprint(s.Server.Hooks.After) {
+	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || !slices.Equal(old.Hooks.After, s.Server.Hooks.After) {
 		return errors.New("cleanup configuration changed: manual review required")
 	}
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
