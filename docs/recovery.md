@@ -46,7 +46,17 @@ Go applications publishing recovery bundles must pass a complete plan loaded by 
 
 Safe records the working and optional recovery recipients inside each new encrypted repository key envelope. Export checks every store before uploading. It refuses a working key, a newly added recipient, or a replacement recipient. Restore the original recipient file to undo an accidental change. Safe has no in-place rewrap command.
 
-Repositories created by v0.1.0 and v0.2.0 lack this record. Existing backups and bundles remain readable with the original identities. New exports fail closed, including automatic exports at scheduler startup and reload. Keep old keys, plans and pinned bundles. To continue scheduling without new recovery bundles, explicitly remove the recovery policy and preserve the working identity and configuration independently. To enable verified recipient checks, initialize fresh store prefixes with recovery configured and test both recovery paths before retiring any old material. Retained backups still require their original keys.
+### Confirming an existing recipient after an upgrade
+
+v0.1.0 and v0.2.0 envelopes lack the recipient record. Data and existing bundles remain readable with the original identities. New exports require confirmation for each legacy store, including exports at scheduler startup and reload. Complete these steps before restarting the upgraded worker with recovery enabled.
+
+1. Keep old keys, plans and pinned bundles. On a separate trusted recovery machine, prepare a [store-only recovery descriptor](runbook.md#clean-machine-recovery) with the original offline identity. Omit `sources`, `node` and `recovery`. Verify the descriptor, recipient and store location against your independent records. Keep the offline private key off the worker.
+2. In addition to normal read access, allow this machine to create objects only under the store's `v1/recovery-confirm/` prefix. Run `safe recovery-confirm archive -c rescue.yaml` for each legacy store, substituting its name for `archive`. Compare the returned repository ID with your records. Remove temporary write access afterwards.
+3. On the worker, keep the original public recipient and run `safe recovery-export`. Save the returned digest offsite and test recovery of both a snapshot and the new bundle on the recovery machine. Resume the scheduler.
+
+Confirmation opens the original envelope and writes one encrypted, create-only record tied to the exact descriptor, envelope, repository ID and identity used. You can repeat the command safely. No existing object is rewritten. Legacy envelopes do not label key roles. Using the working identity by mistake cannot authorize export to that same key. Repeat with the original offline identity. The record checks compatibility for trusted operators. A compromised worker with repository keys could fabricate it.
+
+A new identity cannot confirm an old envelope. For a store created without an offline recipient, initialize a fresh prefix with recovery enabled and retain the old keys for past data. If confirmation must be deferred, explicitly removing the recovery policy allows scheduling without new bundles. Preserve the working identity and configuration independently in that case.
 
 ### On a clean machine
 

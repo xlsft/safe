@@ -235,14 +235,11 @@ func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age
 		if e != nil {
 			return nil, e
 		}
-		if id.Recipient().String() == target.String() {
-			return nil, fmt.Errorf("store %q: use independent recovery identity", k)
-		}
 		r, e := repo.Open(ctx, client, c.Stores[k], id)
 		if e != nil {
 			return nil, fmt.Errorf("store %q must be initialized and readable before recovery export: %w", k, e)
 		}
-		if e = r.CheckRecovery(target); e != nil {
+		if e = r.CheckRecovery(ctx, target); e != nil {
 			return nil, fmt.Errorf("store %q (%s): %w", k, r.ID, e)
 		}
 		bundle.Stores[k] = r.ID

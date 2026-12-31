@@ -60,6 +60,7 @@ const help = `safe COMMAND [arguments] [-c safe.yaml]
   verify STORE [--full]         check the next partition or all data
   prune STORE                   preview retirement (--apply --maintenance-file FILE)
   cleanup SOURCE                retry pending after hook with --allow-hooks
+  recovery-confirm STORE        confirm a legacy recipient from the recovery machine
   recovery-export               publish an encrypted recovery bundle
   keygen --out FILE             create a private age identity, print its public recipient
   keychain init|list|put [KEY]  manage encrypted secrets (values from stdin)
@@ -162,7 +163,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	load := config.Load
 	switch command {
-	case "recover", "restore", "snapshots", "verify", "keychain", "init":
+	case "recovery-confirm", "recover", "restore", "snapshots", "verify", "keychain", "init":
 		load = config.LoadRecovery
 	}
 	c, e := load(*path)
@@ -251,6 +252,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}()
 		return safe.Serve(ctx, app)
+	case "recovery-confirm":
+		if len(pos) != 1 {
+			return errors.New("recovery-confirm requires one store")
+		}
+		return print(app.ConfirmRecovery(ctx, arg(0)))
 	case "recovery-export":
 		return print(app.ExportRecovery(ctx))
 	case "plan":

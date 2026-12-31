@@ -58,8 +58,9 @@ func TestRecovery(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	failed(t, r.CheckRecovery(a.Recipient()))
-	must(t, r.CheckRecovery(b.Recipient()))
+	failed(t, r.CheckRecovery(ctx, a.Recipient()))
+	must(t, r.CheckRecovery(ctx, b.Recipient()))
+	failed(t, r.ConfirmRecovery(ctx))
 	payload := bytes.Repeat([]byte("data"), 600000)
 	capture := func(name string) Snapshot {
 		w := r.Begin(ctx, "web", "server", "selection", Nonce())
@@ -120,7 +121,7 @@ func TestRecovery(t *testing.T) {
 	}
 }
 
-func TestLegacyEnvelopeAllowsRestoreButCannotConfirmRecipient(t *testing.T) {
+func TestLegacyEnvelopeConfirmation(t *testing.T) {
 	ctx := t.Context()
 	a, e := age.GenerateX25519Identity()
 	must(t, e)
@@ -147,7 +148,45 @@ func TestLegacyEnvelopeAllowsRestoreButCannotConfirmRecipient(t *testing.T) {
 	reader, e := Open(ctx, m, c, b)
 	must(t, e)
 	must(t, reader.Check(ctx, s, 0, 1))
-	if e = writer.CheckRecovery(b.Recipient()); e == nil || !strings.Contains(e.Error(), "legacy") {
+	if e = writer.CheckRecovery(ctx, b.Recipient()); e == nil || !strings.Contains(e.Error(), "legacy") {
 		t.Fatalf("expected unverified legacy recipient, got %v", e)
 	}
+
+	// Confirming the working identity cannot authorize same-key exports.
+	must(t, writer.ConfirmRecovery(ctx))
+	failed(t, writer.CheckRecovery(ctx, a.Recipient()))
+	failed(t, writer.CheckRecovery(ctx, b.Recipient()))
+	must(t, reader.ConfirmRecovery(ctx))
+	key := reader.confirmationKey(b.Recipient().String())
+	first := bytes.Clone(m[key])
+	must(t, reader.ConfirmRecovery(ctx))
+	if len(first) == 0 || !bytes.Equal(first, m[key]) || bytes.Contains(first, []byte(b.Recipient().String())) {
+		t.Fatal("confirmation must be encrypted and create-only")
+	}
+	must(t, writer.CheckRecovery(ctx, b.Recipient()))
+	other, e := age.GenerateX25519Identity()
+	must(t, e)
+	failed(t, writer.CheckRecovery(ctx, other.Recipient()))
+	_, e = Open(ctx, m, c, other)
+	failed(t, e)
+
+	// Another envelope for the same keyset does not inherit confirmation.
+	next, e := secret.Seal(raw, a.Recipient(), b.Recipient())
+	must(t, e)
+	d.Envelope = hash(next)
+	m[descriptorPath], e = json.Marshal(d)
+	must(t, e)
+	m["v1/keys/"+d.Envelope+".age"] = next
+	reopened, e := Open(ctx, m, c, a)
+	must(t, e)
+	failed(t, reopened.CheckRecovery(ctx, b.Recipient()))
+	m[reopened.confirmationKey(b.Recipient().String())] = first
+	failed(t, reopened.CheckRecovery(ctx, b.Recipient()))
+
+	m[key][0] ^= 1
+	failed(t, writer.CheckRecovery(ctx, b.Recipient()))
+	failed(t, reader.ConfirmRecovery(ctx))
+	delete(m, key)
+	must(t, writer.put(ctx, key, []byte("wrong")))
+	failed(t, writer.CheckRecovery(ctx, b.Recipient()))
 }
