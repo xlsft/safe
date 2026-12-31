@@ -298,6 +298,12 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return err
 			}
 			defer parent.Close()
+			if runtime.GOOS == "darwin" {
+				mode := os.FileMode(v.Mode).Perm()
+				if err := unix.Fchmodat(int(parent.Fd()), filepath.Base(name), uint32(mode), unix.AT_SYMLINK_NOFOLLOW); err != nil {
+					return fmt.Errorf("restore symlink mode %04o for %q: %w", mode, name, err)
+				}
+			}
 			ts := unix.NsecToTimespec(v.Modified)
 			err = unix.UtimesNanoAt(int(parent.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
 			if err != nil {
@@ -365,6 +371,10 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return e
 			}
 		case "symlink":
+			// Ordinary Linux symlinks always have mode 0777.
+			if mode := os.FileMode(v.Mode).Perm(); runtime.GOOS == "linux" && mode != 0777 {
+				return fmt.Errorf("cannot restore symlink mode %04o for %q on Linux", mode, name)
+			}
 			if e := r.Symlink(string(v.Link), name); e != nil {
 				return e
 			}

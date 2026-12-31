@@ -73,10 +73,13 @@ Copy local filesystems under the root, including separate boot and data partitio
 | --- | --- | --- |
 | File and directory names | Raw bytes, including non-UTF-8 names | Names accepted by the destination filesystem |
 | Numeric owner and group, file and directory mode | Preserved | Preserved |
-| Hard links and symbolic link targets | Preserved | Preserved |
+| Hard links, including links to symlinks | Preserved | Preserved |
+| Symlink targets and permissions | Requires mode 0777 | Preserved |
 | Modification time | Includes dangling symlinks | Includes dangling symlinks |
 | Extended attributes | As exposed by the filesystem | As exposed by the filesystem |
 | Access control lists | POSIX ACLs exposed as extended attributes | Native macOS ACLs, checked after writing |
+
+Use v0.4.0 or later for capture and restore when multiple names share a symlink inode. Older snapshots recorded each name as a separate symlink.
 
 Safe preserves extended attribute names and values byte for byte. Upgrade senders, receivers and restore tools to v0.3.2 or later before capturing non-UTF-8 attribute names. Older readers reject entries containing such names. Files with ordinary attribute names keep the original encoding. An upgrade cannot recover bytes already replaced in older captures.
 
