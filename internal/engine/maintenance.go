@@ -36,20 +36,9 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		return e
 	}
 	defer release()
-	r, e := a.repository(ctx, c, name, nil)
-	if e != nil {
-		return e
-	}
 	path := filepath.Join(c.Runtime.State, "verify-"+name+".json")
 	var state verification
-	if b, e := secret.File(path, true); e == nil {
-		if json.Unmarshal(b, &state) != nil || state.ID != r.ID {
-			return errors.New("invalid verification journal")
-		}
-	} else if !os.IsNotExist(e) {
-		return e
-	}
-	failed := state.Failed
+	var failed bool
 	parts := 1
 	if !full && v.Verify != nil {
 		parts = v.Verify.Parts
@@ -68,6 +57,14 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 			a.emit(event.Event{Kind: "verify_recovered", Store: name})
 		}
 	}()
+	if b, e := secret.File(path, true); e == nil {
+		if json.Unmarshal(b, &state) != nil {
+			return errors.New("invalid verification journal")
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	failed = state.Failed
 	save := func() error {
 		b, e := json.Marshal(state)
 		if e != nil {
@@ -75,10 +72,20 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		}
 		return local.Write(c, path, b, false)
 	}
-	state.ID = r.ID
+	// Invalidate the previous success before the first repository request.
 	state.Failed = true
 	if e = save(); e != nil {
+		if !failed && state.Cursor == 0 && state.ID != "" {
+			return errors.Join(e, os.Remove(path))
+		}
 		return e
+	}
+	r, e := a.repository(ctx, c, name, nil)
+	if e != nil {
+		return e
+	}
+	if state.ID != "" && state.ID != r.ID {
+		return errors.New("invalid verification journal")
 	}
 	rows, e := r.History(ctx, "", false)
 	if e != nil {

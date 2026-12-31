@@ -117,3 +117,41 @@ func TestReplayAndHold(t *testing.T) {
 	}
 	must(t, f.Review(ctx, "web", held.ID, false))
 }
+
+func TestVerificationOpenFailureRevokesPrune(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	_, e := f.Run(ctx, "web")
+	must(t, e)
+	must(t, f.Verify(ctx, "archive", true))
+	var events []string
+	f.opts.OnEvent = func(v event.Event) { events = append(events, v.Kind) }
+	f.deny("GET", "store.json")
+	reject(t, f.Verify(ctx, "archive", true))
+	f.fault.Store(nil)
+	prune := func() error {
+		_, e := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+		return e
+	}
+	reject(t, prune())
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", false))
+	reject(t, prune())
+	must(t, f.Verify(ctx, "archive", true))
+	must(t, prune())
+	if !slices.Equal(events, []string{"verify_failed", "verify_recovered"}) {
+		t.Fatal(events)
+	}
+}
+
+func TestVerificationJournalWriteFailureRevokesPrune(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	must(t, f.Verify(ctx, "archive", true))
+	budget := c.Limits.Disk.Max
+	c.Limits.Disk.Max = "1B"
+	reject(t, f.Verify(ctx, "archive", true))
+	c.Limits.Disk.Max = budget
+	_, e := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	reject(t, e)
+}
