@@ -238,7 +238,15 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 		}
 		if v.Kind == "symlink" {
-			return nil
+			// Root.Chtimes follows the final link. Resolve only its parent
+			// beneath the destination and update the link itself.
+			parent, err := r.OpenFile(filepath.Dir(name), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+			if err != nil {
+				return err
+			}
+			defer parent.Close()
+			ts := unix.NsecToTimespec(v.Modified)
+			return unix.UtimesNanoAt(int(parent.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
 		}
 		t := time.Unix(0, v.Modified)
 		return r.Chtimes(name, t, t)

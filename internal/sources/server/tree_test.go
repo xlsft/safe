@@ -3,10 +3,13 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	repo "github.com/xlsft/safe/internal/repository"
 	"io"
 	"os"
 	"testing"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"golang.org/x/sys/unix"
 )
 
 func TestRemoteTree(t *testing.T) {
@@ -58,5 +61,35 @@ func TestUnixPathValidation(t *testing.T) {
 		if validTreePath(name) {
 			t.Errorf("accepted %q", name)
 		}
+	}
+}
+
+func TestSymlinkMtime(t *testing.T) {
+	src, dest := t.TempDir(), t.TempDir()+"/restore"
+	external := t.TempDir() + "/target"
+	ok(t, os.WriteFile(external, nil, 0600))
+	before, err := os.Stat(external)
+	ok(t, err)
+	ok(t, os.Mkdir(src+"/dir", 0700))
+	links := map[string]string{"/dir/dangling": "missing", "/absolute": external, "/loop": "loop"}
+	stamp := unix.NsecToTimespec(946684800123456789)
+	for path, target := range links {
+		ok(t, os.Symlink(target, src+path))
+		ok(t, unix.UtimesNanoAt(unix.AT_FDCWD, src+path, []unix.Timespec{stamp, stamp}, unix.AT_SYMLINK_NOFOLLOW))
+	}
+	ok(t, Restore(t.Context(), dest, func(s Sink) error { return Capture(t.Context(), config.Server{Root: src}, s) }))
+	for path := range links {
+		want, err := os.Lstat(src + path)
+		ok(t, err)
+		got, err := os.Lstat(dest + path)
+		ok(t, err)
+		if !got.ModTime().Equal(want.ModTime()) {
+			t.Errorf("%s mtime %v, want %v", path, got.ModTime(), want.ModTime())
+		}
+	}
+	after, err := os.Stat(external)
+	ok(t, err)
+	if !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("external symlink target modified")
 	}
 }
