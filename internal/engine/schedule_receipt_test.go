@@ -68,3 +68,51 @@ func TestRestartAfterPublicationCapturesLaterInterval(t *testing.T) {
 		}
 	})
 }
+
+func TestUnconfirmedScheduleSurvivesRestartWithoutCapture(t *testing.T) {
+	c := senderSchedule(t, "24h")
+	synctest.Test(t, func(t *testing.T) {
+		rule := c.Sources["system"].Schedule
+		tick, err := schedule.Load(c, "run-system", rule, time.Now().Add(-58*time.Second))
+		must(t, err)
+		tick.Due = tick.Next
+		run := tick.ID()
+		confirmed := repo.Snapshot{ID: "published", Root: repo.Root{Run: run}, Completed: time.Now()}
+		var events []string
+		var captures, probes int
+		a, err := Open(t.Context(), c, Options{
+			Forward: func(_ context.Context, q Offer, _ Capture) (repo.Snapshot, error) {
+				if q.Run != run {
+					t.Error("changed Run ID")
+				}
+				if !q.Probe {
+					captures++
+					return repo.Snapshot{}, ErrUnconfirmed
+				}
+				probes++
+				if probes == 1 {
+					return repo.Snapshot{}, ErrParentOffline
+				}
+				return confirmed, nil
+			},
+			OnEvent: func(ev event.Event) { events = append(events, ev.Kind+" "+ev.Run) },
+		})
+		must(t, err)
+		defer a.Close()
+		serveFor(t, a, 4*time.Second)
+		saved, err := schedule.Load(c, "run-system", rule, time.Now())
+		must(t, err)
+		if !saved.Unconfirmed || saved.ID() != run || saved.Alert || !saved.Missed.IsZero() || len(events) > 0 {
+			t.Fatal(saved, events)
+		}
+		serveFor(t, a, 2*time.Second)
+		saved, err = schedule.Load(c, "run-system", rule, time.Now())
+		must(t, err)
+		if saved.Unconfirmed || !saved.Due.IsZero() || saved.Alert || !saved.Missed.IsZero() || !saved.Next.Equal(tick.Next.Add(24*time.Hour)) {
+			t.Fatal(saved)
+		}
+		if captures != 1 || probes != 2 || strings.Join(events, ",") != "completed "+run || !strings.Contains(metricsText(a), `safe_backup_runs_total{source="system",result="completed"} 1`) {
+			t.Fatal(captures, probes, events, metricsText(a))
+		}
+	})
+}

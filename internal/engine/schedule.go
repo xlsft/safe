@@ -197,20 +197,11 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				resuming[k] = !t.Due.IsZero()
 				delete(retryAt, k)
 			}
-			if name, ok := strings.CutPrefix(k, "run-"); ok {
-				timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
-				due := t.Missed
-				if due.IsZero() {
-					due = t.Next
-				}
-				// A crash can leave Due behind after publication. Let the Run
-				// lookup in execute resolve it before testing the deadline.
-				if !resuming[k] && !t.Alert && now.After(due.Add(timeout)) {
-					a.emit(event.Event{Source: name, Kind: "expired"})
-					t.Alert = true
-					if e = t.Save(c); e != nil {
-						return e
-					}
+			// A crash can leave Due behind after publication. Let the Run
+			// lookup resolve it before testing the deadline.
+			if !resuming[k] && !t.Unconfirmed && a.expire(c, t, now) {
+				if e = t.Save(c); e != nil {
+					return e
 				}
 			}
 			if t.Next.After(now) {
@@ -247,7 +238,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				waiting[use.name] = true
 				continue
 			}
-			k, id := t.Key, t.ID()
+			k, id, unconfirmed := t.Key, t.ID(), t.Unconfirmed
 			running[k] = use
 			queued--
 			c := c
@@ -255,7 +246,11 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				var err error
 				var snap repo.Snapshot
 				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					snap, err = a.run(ctx, name, id)
+					if unconfirmed {
+						snap, err = a.ResolveOccurrence(ctx, name, id)
+					} else {
+						snap, err = a.run(ctx, name, id)
+					}
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)
 					err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
@@ -282,6 +277,20 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if ctx.Err() != nil {
 				return nil
 			}
+			if errors.Is(res.err, ErrUnconfirmed) {
+				// Persist before the first read-only probe. A transport error
+				// during that probe must never re-enable capture for this ID.
+				if !t.Unconfirmed {
+					t.Unconfirmed = true
+					if e = t.Save(c); e != nil {
+						return e
+					}
+					delete(retryAt, res.k)
+				} else {
+					retryAt[res.k] = time.Now().Add(5 * time.Second)
+				}
+				continue
+			}
 			if errors.Is(res.err, local.ErrBusy) {
 				// Another process, stream or export holds a lock. Retry admission
 				// on a later beat with the same durable Due, before any hooks.
@@ -289,7 +298,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			anchor := time.Now().In(loc)
-			if resuming[res.k] && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
+			if (resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
 				// Coalesce only intervals that were already due at publication.
 				// If the next one elapsed during downtime it needs a new Run.
 				anchor = res.snap.Completed.In(loc)
@@ -297,6 +306,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					anchor = t.Due.In(loc)
 				}
 			}
+			t.Unconfirmed = false
 			delete(resuming, res.k)
 			if res.err != nil {
 				slog.Warn("scheduled operation failed", "job", res.k)
@@ -304,6 +314,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					t.Missed = t.Due
 				}
 			} else {
+				a.expire(c, t, res.snap.Completed)
 				if t.Alert {
 					a.emit(event.Event{Source: strings.TrimPrefix(res.k, "run-"), Kind: "recovered"})
 					t.Alert = false
@@ -326,6 +337,24 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 		}
 	}
+}
+
+func (a *App) expire(c *config.Config, t *schedule.Tick, at time.Time) bool {
+	name, ok := strings.CutPrefix(t.Key, "run-")
+	if !ok || t.Alert {
+		return false
+	}
+	timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
+	due := t.Missed
+	if due.IsZero() {
+		due = t.Next
+	}
+	if !at.After(due.Add(timeout)) {
+		return false
+	}
+	a.emit(event.Event{Source: name, Kind: "expired"})
+	t.Alert = true
+	return true
 }
 
 // Drain cancelled deliveries before a replacement worker inspects the
