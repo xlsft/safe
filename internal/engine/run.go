@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -257,6 +258,21 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
 	if _, e := os.Stat(journal); !os.IsNotExist(e) {
 		return errors.New("outstanding cleanup: run safe cleanup before capture")
+	}
+	if v.Local {
+		// Check both commands before allowing preparation to change the host.
+		// The journal still covers replacement or removal after this check.
+		for _, args := range [][]string{v.Hooks.Before, v.Hooks.After} {
+			if len(args) == 0 {
+				continue
+			}
+			if !filepath.IsAbs(args[0]) {
+				return errors.New("hook requires absolute path")
+			}
+			if _, e := exec.LookPath(args[0]); e != nil {
+				return fmt.Errorf("local hook preflight: %w", e)
+			}
+		}
 	}
 	if len(v.Hooks.After) > 0 {
 		raw, _ := json.Marshal(v)
