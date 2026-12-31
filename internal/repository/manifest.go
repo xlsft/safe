@@ -237,6 +237,10 @@ func (r *Repo) ValidateRoot(ctx context.Context, s Snapshot) error {
 	if e != nil {
 		return e
 	}
+	return validateRootBytes(s, b)
+}
+
+func validateRootBytes(s Snapshot, b []byte) error {
 	expected, e := json.Marshal(s.Root)
 	if e != nil || s.Version != 1 || hash(b) != s.ID || !bytes.Equal(b, expected) || s.First == "" || s.BlockSize <= 0 || s.BlockSize > maxBlock {
 		return ErrCorrupt

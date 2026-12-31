@@ -293,48 +293,39 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.Snapshot, error) {
 	c := a.Config()
 	var s repo.Snapshot
+	var src string
+	var tags int
 	if strings.Contains(ref, "@") {
-		src, sel, e := repo.Split(ref)
+		name, sel, e := repo.Split(ref)
 		if e != nil {
 			return nil, s, e
 		}
-		source, ok := lookupSource(c, src)
-		if !ok {
+		source, ok := lookupSource(c, name)
+		if ok {
+			if store != "" && store != source.To {
+				return nil, s, errors.New("selector does not belong to this store")
+			}
+			store, tags = source.To, source.Tags
+		} else if store == "" || len(sel) != 64 || len(c.Sources) != 0 || len(c.Receive) != 0 {
+			// A store-only recovery plan can pin a source and full ID.
+			// Tags and live receiver policies still require a known source.
 			return nil, s, repo.ErrMissing
 		}
-		r, e := a.repository(ctx, c, source.To, nil)
-		if e != nil {
-			return nil, s, e
-		}
-		s, e = r.Resolve(ctx, src, sel, source.Tags)
-		return r, s, e
+		src, ref = name, sel
 	}
 	r, e := a.repository(ctx, c, store, nil)
 	if e != nil {
 		return nil, s, e
 	}
-	rows, e := r.History(ctx, "", false)
-	if e != nil {
-		return nil, s, e
+	if src == "" || len(ref) == 64 {
+		s, e = r.ResolveID(ctx, src, ref)
+	} else {
+		s, e = r.Resolve(ctx, src, ref, tags)
 	}
-	for _, row := range rows {
-		if row.ID == ref {
-			return r, row, r.ValidateRoot(ctx, row)
-		}
-	}
-	return nil, s, repo.ErrMissing
+	return r, s, e
 }
 func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	cfg := a.activeConfig()
-	if strings.Contains(ref, "@") {
-		name, _, e := repo.Split(ref)
-		if e != nil {
-			return e
-		}
-		if source, ok := lookupSource(cfg, name); !ok || source.To != store {
-			return errors.New("selector does not belong to this store")
-		}
-	}
 	if _, ok := cfg.Stores[store]; !ok {
 		return errors.New("unknown store")
 	}
