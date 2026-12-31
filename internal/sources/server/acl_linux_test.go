@@ -52,3 +52,9 @@ func TestRestoreDoesNotInheritPOSIXACL(t *testing.T) {
 		}
 	}
 }
+
+func TestACLRestoreRejectsUnavailableDestination(t *testing.T) {
+	path := t.TempDir() + "/gone"
+	bad(t, clearInheritedACL(path))
+	bad(t, restoreAccessACL(path, map[string][]byte{accessACL: {2, 0, 0, 0}}))
+}
