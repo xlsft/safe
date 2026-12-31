@@ -151,6 +151,12 @@ func TestVerificationJournalWriteFailureRevokesPrune(t *testing.T) {
 	budget := c.Limits.Disk.Max
 	c.Limits.Disk.Max = "1B"
 	reject(t, f.Verify(ctx, "archive", true))
+	cursor := c.Runtime.State + "/verify-archive.json"
+	info, err := os.Lstat(cursor)
+	must(t, err)
+	if info.Mode().Perm() != 0400 {
+		t.Fatal("failed check left a writable cursor")
+	}
 	c.Limits.Disk.Max = budget
 	_, e := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
 	reject(t, e)
@@ -304,4 +310,21 @@ func TestVerificationDirectoryAndDiskFailureSurvivesRestart(t *testing.T) {
 	if len(expired) != 1 || expired[0].ID != old.ID || len(rows) != 1 || rows[0].ID != current.ID {
 		t.Fatal("unexpected retirement after full verification")
 	}
+}
+
+func TestLegacyVerificationMarkerSurvivesUpgrade(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	must(t, f.Verify(ctx, "archive", true))
+	path := c.Runtime.State + "/verify-archive.json"
+	// Releases before 0.3.2 moved the prior success into the page directory.
+	must(t, os.Rename(path, verificationBase(path)+".failed"))
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", false))
+	key := config.Secret{File: f.dir + "/maintenance"}
+	_, err := f.Prune(ctx, "archive", key, true)
+	reject(t, err)
+	must(t, f.Verify(ctx, "archive", true))
+	_, err = f.Prune(ctx, "archive", key, true)
+	must(t, err)
 }

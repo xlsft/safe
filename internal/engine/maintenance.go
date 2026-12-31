@@ -97,11 +97,8 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	state.Failed = true
 	if e = state.save(c, path); e != nil {
 		if !failed && state.ID != "" {
-			// Rename needs no second copy of the journal. Its presence
-			// preserves the full-check requirement across restarts.
-			if moveErr := os.Rename(path, marker); moveErr != nil {
-				return errors.Join(e, moveErr, holdCursor(path, previous))
-			}
+			// Keep the same directory entry and sync the hold on the cursor.
+			return errors.Join(e, holdCursor(path, previous))
 		}
 		return e
 	}
