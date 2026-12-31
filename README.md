@@ -7,6 +7,8 @@
 
 **Safe** takes encrypted snapshots of local files, remote servers over SSH and S3 buckets. Write a schedule in YAML, keep the snapshots in S3 and restore any version by its ID. You can also share a single folder with a link that expires.
 
+**Upgrading from 0.1 or 0.2?** If you use `recovery`, [confirm the original offline recipient](docs/recovery.md#confirming-an-existing-recipient-after-an-upgrade) for each existing store before restarting the worker. Run a fresh `safe verify archive --full` before applying retention. Substitute your store name for `archive`.
+
 ## Quick start
 
 **1. Check a plan.** Run this in an empty directory with Docker. Safe checks the YAML and source references offline. You don't need an AWS account or an SSH key.
