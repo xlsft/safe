@@ -185,7 +185,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		for k, s := range jobs {
 			t := ticks[k]
 			_, active := running[k]
-			if t == nil || !active && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
+			if t == nil || !active && !t.Matches(s, c.Runtime.Timezone) {
 				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
