@@ -44,6 +44,15 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 	if !ok {
 		return Plan{}, errors.New("unknown source")
 	}
+	if s.S3 != nil {
+		src, err := s3client.New(ctx, *s.S3, a.resolver(c))
+		if err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+		if err = bucket.Probe(ctx, src); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+	}
 	if s.Parent != "" {
 		return Plan{Source: name, Store: "parent:" + s.Parent, Hooks: hooks(s)}, nil
 	}
