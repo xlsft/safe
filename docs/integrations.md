@@ -20,4 +20,6 @@ Select a nonempty set of distinct event names. Deliver only matching events. Eac
 
 Persist a bounded outbox per adapter under the state directory. A slow webhook cannot delay snapshot publication, Telegram or heartbeat delivery. Use independent deadlines, capped backoff with jitter, provider retry hints and event IDs for duplicate handling. A crash can repeat a delivery. If a queue fills, coalesce repeat incidents, report drops locally and expose queue health. Never rerun a backup because a notification failed.
 
+Safe persists the provider’s `Retry-After` deadline across restarts. If scratch space runs out, the deadline travels in the queue filename. Keep filenames and event contents together. Before dispatch, Safe records a provisional cooldown of 5 minutes and 10 seconds. If that rename fails, it defers dispatch. If storage becomes completely read-only during the request, the provisional deadline survives a restart, but a longer deadline received after the failure may be lost.
+
 The CLI constructs adapters from trusted configuration. Embedded hosts may subscribe to the same events without enabling network adapters. Validate each adapter in isolation. If a provider goes offline, the rest of the plan continues. Test lost acknowledgments, queue overflow, a dead scheduler with no process left to alert and recovery after restart.

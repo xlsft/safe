@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -71,26 +72,72 @@ type queuedEvent struct {
 	RetryAt time.Time `json:"retry_at,omitzero"`
 }
 
-func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integration, name, file string, ev queuedEvent) error {
+// Keep the FIFO prefix and JSON payload unchanged. Renaming a queue entry
+// needs no temporary file, even when the scratch reservation is exhausted.
+func moveQueued(src, dst string) error {
+	if src == dst {
+		return nil
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		return errors.New("outbox destination unavailable")
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(dst))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integration, name, file string, ev queuedEvent) (string, error) {
+	base, stamp, marked := strings.Cut(strings.TrimSuffix(filepath.Base(file), ".json"), ".retry-")
+	if marked {
+		at, err := time.Parse(time.RFC3339Nano, stamp)
+		if err != nil {
+			return file, err
+		}
+		if at.After(ev.RetryAt) {
+			ev.RetryAt = at
+		}
+	}
 	if remaining := time.Until(ev.RetryAt); remaining > 0 {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return file, ctx.Err()
 		case <-time.After(remaining):
 		}
 	}
+	base = filepath.Join(filepath.Dir(file), base)
+	marker := func(at time.Time) string { return base + ".retry-" + at.UTC().Format(time.RFC3339Nano) + ".json" }
+	// Reserve a bounded cooldown before dispatch. If the volume goes
+	// read-only during the request or we crash, this covers the 10s HTTP
+	// timeout plus the maximum local backoff without wedging the queue.
+	pending := marker(time.Now().Add(5*time.Minute + 10*time.Second))
+	if err := moveQueued(file, pending); err != nil {
+		return file, err
+	}
 	e := a.send(ctx, c, v, ev.Event)
+	if e == nil {
+		return pending, nil
+	}
+	next := base + ".json"
 	if rejection, ok := errors.AsType[*webhook.Rejection](e); ok && rejection.RetryAfter > 0 {
 		ev.RetryAt = time.Now().UTC().Add(rejection.RetryAfter)
 		data, err := json.Marshal(ev)
 		if err == nil {
-			err = local.Write(c, file, data, false)
+			err = local.Write(c, pending, data, false)
 		}
 		if err != nil {
-			slog.Warn("could not persist retry deadline", "integration", name)
+			next = marker(ev.RetryAt)
 		}
 	}
-	return e
+	if err := moveQueued(pending, next); err != nil {
+		slog.Warn("could not finalize delivery cooldown", "integration", name)
+	}
+	return pending, e
 }
 
 func (a *App) deliver(ctx context.Context, name string) {
@@ -118,7 +165,7 @@ func (a *App) deliver(ctx context.Context, name string) {
 					e = json.Unmarshal(b, &ev)
 				}
 				if e == nil && slices.Contains(v.Events, ev.Kind) {
-					e = a.sendQueued(ctx, c, v, name, file, ev)
+					file, e = a.sendQueued(ctx, c, v, name, file, ev)
 					if e != nil && e == ctx.Err() {
 						return // interrupted during a persisted cooldown
 					}
