@@ -194,15 +194,21 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 	return s, r.put(ctx, r.record(s, kind), b)
 }
 func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
+	return r.ReviewGuarded(ctx, source, id, approve, nil)
+}
+
+// ReviewGuarded verifies under the caller's exclusive store lock. The optional
+// guard pins the active plan only for the final decision, after payload reads.
+func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve bool, guard func(Snapshot) (func(), error)) error {
 	rows, e := r.History(ctx, source, true)
 	if e != nil {
 		return e
 	}
 	for _, s := range rows {
-		if s.ID == id {
-			if !approve {
-				return r.put(ctx, r.record(s, "rejected"), []byte(s.ID))
-			}
+		if s.ID != id {
+			continue
+		}
+		if approve {
 			approved, e := r.History(ctx, source, false)
 			if e != nil {
 				return e
@@ -219,10 +225,20 @@ func (r *Repo) Review(ctx context.Context, source, id string, approve bool) erro
 			if e = r.CheckMany(ctx, check, 0, 1); e != nil {
 				return e
 			}
-			s.Completed = time.Now().UTC()
-			_, e = r.publish(ctx, s, "")
-			return e
 		}
+		if guard != nil {
+			release, err := guard(s)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
+		if !approve {
+			return r.put(ctx, r.record(s, "rejected"), []byte(s.ID))
+		}
+		s.Completed = time.Now().UTC()
+		_, e = r.publish(ctx, s, "")
+		return e
 	}
 	return ErrMissing
 }

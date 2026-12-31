@@ -348,7 +348,9 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 	return os.Remove(path)
 }
 func (a *App) Review(ctx context.Context, source, id string, approve bool) error {
-	c := a.Config()
+	a.mu.RLock()
+	c := a.cfg
+	a.mu.RUnlock()
 	s, ok := lookupSource(c, source)
 	if !ok {
 		return errors.New("unknown source")
@@ -362,16 +364,15 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	if approve {
-		holds, e := r.History(ctx, source, true)
-		if e != nil {
-			return e
+	return r.ReviewGuarded(ctx, source, id, approve, func(hold repo.Snapshot) (func(), error) {
+		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
+			return nil, errors.New("source configuration changed since hold")
 		}
-		for _, hold := range holds {
-			if hold.ID == id && !strings.Contains(source, ".") && hold.Selection != selection(s) {
-				return errors.New("source configuration changed since hold")
-			}
+		a.mu.RLock()
+		if a.cfg != c {
+			a.mu.RUnlock()
+			return nil, errors.New("configuration reloaded during review")
 		}
-	}
-	return r.Review(ctx, source, id, approve)
+		return a.mu.RUnlock, nil
+	})
 }

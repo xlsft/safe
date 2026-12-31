@@ -2,10 +2,12 @@ package engine
 
 import (
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
@@ -83,4 +85,53 @@ func TestReplayDoesNotRepeatTerminalEvent(t *testing.T) {
 			t.Fatalf("replay counted as new run: %s", rr.Body)
 		}
 	}
+}
+
+func TestApprovalPinsCurrentPlanAtPublication(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("xy"), 0600))
+	held, err := f.Run(ctx, "web")
+	if !errors.Is(err, ErrHeld) {
+		t.Fatal(err)
+	}
+	next := f.plan(t, func(s string) string {
+		return strings.Replace(s, "root: "+f.dir+"/tree", "root: "+f.dir, 1)
+	})
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.Contains(r.URL.Path, "/blocks/") {
+			f.fault.Store(nil)
+			close(entered)
+			<-release
+		}
+	})
+	f.fault.Store(&h)
+	result := make(chan error, 1)
+	go func() { result <- f.Review(ctx, "web", held.ID, true) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("review did not read the candidate")
+	}
+	err = f.Reload(ctx, next)
+	close(release)
+	must(t, err)
+	reject(t, <-result)
+	rows, err := f.Snapshots(ctx, "archive", false)
+	must(t, err)
+	if len(rows) != 0 {
+		t.Fatal("published under stale source selection")
+	}
+
+	must(t, f.Reload(ctx, f.plan(t, func(s string) string { return s })))
+	check := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/commits/") && f.mu.TryLock() {
+			f.mu.Unlock()
+			t.Error("reload can race the receipt write")
+		}
+	})
+	f.fault.Store(&check)
+	must(t, f.Review(ctx, "web", held.ID, true))
 }
