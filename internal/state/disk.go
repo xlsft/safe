@@ -36,17 +36,17 @@ func write(c *config.Config, path string, data []byte, create bool, limit int) e
 		if e := checkDisk(c, int64(len(data))); e != nil {
 			return e
 		}
-		if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
-			return e
-		}
 		if limit > 0 {
 			entries, err := os.ReadDir(filepath.Dir(path))
-			if err != nil {
+			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
 			if len(entries) >= limit {
 				return ErrQueueFull
 			}
+		}
+		if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			return e
 		}
 		tmp, e := os.CreateTemp(dir, "write-")
 		if e != nil {
