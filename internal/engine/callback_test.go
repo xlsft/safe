@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/xlsft/safe/event"
+	"github.com/xlsft/safe/internal/state"
 )
 
 // With one slot, re-entering Verify from the completion callback used to
@@ -32,5 +33,28 @@ func TestTerminalEventsReleaseWorkerAndStore(t *testing.T) {
 	reject(t, f.Verify(ctx, "archive", true))
 	if !completed || !failed {
 		t.Fatal("missing terminal event")
+	}
+}
+
+func TestCleanupEventDoesNotHoldRunLock(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	f.Config().Sources["web"].Server.Hooks.After = []string{"/usr/bin/false"}
+	notified := false
+	f.opts.OnEvent = func(v event.Event) {
+		if v.Kind == "cleanup_failed" {
+			notified = true
+			if len(f.available) != 0 {
+				t.Error("worker still acquired")
+			}
+			release, e := state.Lock(f.Config().Runtime.State, "run-web", true)
+			must(t, e)
+			release()
+		}
+	}
+	_, e := f.Run(ctx, "web")
+	reject(t, e)
+	if !notified {
+		t.Fatal("missing cleanup failure notification")
 	}
 }

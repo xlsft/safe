@@ -25,6 +25,7 @@ import (
 )
 
 var ErrHeld = errors.New("snapshot on hold")
+var errCleanup = errors.New("cleanup")
 
 type Plan struct {
 	Source, Store, Repository string
@@ -110,6 +111,9 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, local.ErrBusy) {
 			// A lock conflict precedes capture and is not a failed backup.
 			return
+		}
+		if errors.Is(err, errCleanup) {
+			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
 		a.metrics.run(name, snap, err, start)
 		kind := "completed"
@@ -251,8 +255,7 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 				e = os.Remove(journal)
 			}
 			if e != nil {
-				a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
-				err = errors.Join(err, fmt.Errorf("cleanup: %w", e))
+				err = errors.Join(err, fmt.Errorf("%w: %w", errCleanup, e))
 			}
 		}()
 	}
