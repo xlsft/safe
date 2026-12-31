@@ -97,7 +97,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	// Invalidate the previous success before the first repository request.
 	state.Failed = true
 	if e = state.save(c, path); e != nil {
-		if !failed && state.Cursor == 0 && state.ID != "" {
+		if !failed && state.ID != "" {
 			// Rename needs no second copy of the journal. Its presence
 			// preserves the full-check requirement across restarts.
 			if moveErr := os.Rename(path, path+".failed"); moveErr != nil {

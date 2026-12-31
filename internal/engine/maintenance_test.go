@@ -213,3 +213,22 @@ func TestPruneRequiresVerifiedInventory(t *testing.T) {
 		t.Fatal(rows)
 	}
 }
+
+func TestPartialVerificationWriteFailureRequiresFullScan(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	must(t, f.Verify(ctx, "archive", false))
+	budget := c.Limits.Disk.Max
+	c.Limits.Disk.Max = "1B"
+	reject(t, f.Verify(ctx, "archive", false))
+	c.Limits.Disk.Max = budget
+	// Even two successful partial passes cannot clear a failed attempt.
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", false))
+	key := config.Secret{File: f.dir + "/maintenance"}
+	_, err := f.Prune(ctx, "archive", key, true)
+	reject(t, err)
+	must(t, f.Verify(ctx, "archive", true))
+	_, err = f.Prune(ctx, "archive", key, true)
+	must(t, err)
+}
