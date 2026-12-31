@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,37 +16,6 @@ import (
 	local "github.com/xlsft/safe/internal/state"
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
-
-type verification struct {
-	ID, Inventory string
-	Parts, Cursor int
-	Rows          []repo.Snapshot
-	Failed        bool
-}
-
-// History is ordered by completion time and manifest ID. An ID covers the
-// immutable root. Include the receipt so approval of a hold changes the set.
-func inventory(rows, expired []repo.Snapshot) string {
-	retired := make(map[string]bool, len(expired))
-	for _, s := range expired {
-		retired[s.ID] = true
-	}
-	h := sha256.New()
-	for _, s := range rows {
-		if !retired[s.ID] {
-			fmt.Fprintf(h, "%s %s %q %q\n", s.ID, s.Completed.Format(time.RFC3339Nano), s.Tag, s.Reason)
-		}
-	}
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
-func (v verification) save(c *config.Config, path string) error {
-	b, e := json.Marshal(v)
-	if e != nil {
-		return e
-	}
-	return local.Write(c, path, b, false)
-}
 
 func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 	c := a.Config()
@@ -87,7 +55,13 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 			return errors.New("invalid verification journal")
 		}
 	} else if !os.IsNotExist(e) {
-		return e
+		// Older versions could write a journal too large to reopen.
+		// Only a fresh full scan can replace such a private journal.
+		info, statErr := os.Lstat(path)
+		if parts != 1 || statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() <= journalLimit {
+			return e
+		}
+		state.Failed = true
 	}
 	failed = state.Failed
 	// Invalidate the previous success before the first repository request.
@@ -114,30 +88,47 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		return e
 	}
 	rows = append(rows, held...)
-	if parts == 1 || state.Parts != parts || state.Rows == nil {
-		state = verification{ID: r.ID, Parts: parts, Rows: rows, Failed: failed}
+	if rows == nil {
+		rows = []repo.Snapshot{}
 	}
-	state.Failed = true
-	if e = state.save(c, path); e != nil {
-		return e
-	}
-	if parts > 1 {
-		if e = r.CheckMany(ctx, rows, 0, 0); e != nil {
-			return e
+	oldPages := len(state.Pages)
+	if parts == 1 || state.Parts != parts || state.Rows == nil && len(state.Pages) == 0 || state.Inventory == "" {
+		state = verification{ID: r.ID, Parts: parts, Inventory: inventory(rows, nil), Failed: true}
+		if parts > 1 {
+			if e = state.freeze(c, path, rows); e != nil {
+				return e
+			}
+			if e = state.save(c, path); e != nil {
+				return e
+			}
 		}
 	}
-	if e = r.CheckMany(ctx, state.Rows, state.Cursor, parts); e != nil {
+	if parts == 1 {
+		e = r.CheckMany(ctx, rows, 0, 1)
+	} else if e = r.CheckMany(ctx, rows, 0, 0); e == nil {
+		e = state.eachPage(path, func(page []repo.Snapshot) error {
+			return r.CheckMany(ctx, page, state.Cursor, parts)
+		})
+	}
+	if e != nil {
 		return e
 	}
 	state.Failed = failed && parts > 1
 	state.Cursor++
 	if state.Cursor >= parts {
-		state.Inventory = inventory(state.Rows, nil)
 		state.Cursor = 0
 		state.Rows = nil
+		state.Pages = nil
 	}
-	return state.save(c, path)
+	if e = state.save(c, path); e != nil {
+		return e
+	}
+	for i := len(state.Pages); i < oldPages; i++ {
+		_ = os.Remove(pagePath(path, i))
+	}
+	return nil
 }
+
 func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret, apply bool) ([]repo.Snapshot, error) {
 	c := a.Config()
 	store, ok := c.Stores[name]
@@ -160,7 +151,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		clone.Stores = map[string]config.Store{name: store}
 		c = &clone
 		b, e := secret.File(path, true)
-		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 || st.Rows != nil || st.Inventory == "" {
+		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 || st.Rows != nil || len(st.Pages) != 0 || st.Inventory == "" {
 			return nil, errors.New("complete a healthy verification cycle before pruning")
 		}
 	}

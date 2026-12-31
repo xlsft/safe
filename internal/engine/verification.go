@@ -1,0 +1,116 @@
+package engine
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	local "github.com/xlsft/safe/internal/state"
+)
+
+type verification struct {
+	ID, Inventory string
+	Parts, Cursor int
+	Rows          []repo.Snapshot
+	Pages         []string `json:",omitempty"`
+	Failed        bool
+}
+
+// History is ordered by completion time and manifest ID. An ID covers the
+// immutable root. Include the receipt so approval of a hold changes the set.
+func inventory(rows, expired []repo.Snapshot) string {
+	retired := make(map[string]bool, len(expired))
+	for _, s := range expired {
+		retired[s.ID] = true
+	}
+	h := sha256.New()
+	for _, s := range rows {
+		if !retired[s.ID] {
+			fmt.Fprintf(h, "%s %s %q %q\n", s.ID, s.Completed.Format(time.RFC3339Nano), s.Tag, s.Reason)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (v verification) save(c *config.Config, path string) error {
+	b, e := json.Marshal(v)
+	if e != nil {
+		return e
+	}
+	if len(b) > journalLimit {
+		return errors.New("verification journal too large")
+	}
+	return local.Write(c, path, b, false)
+}
+
+const journalLimit = 16 << 20 // secret.File read limit
+
+func pagePath(path string, i int) string {
+	return fmt.Sprintf("%s.%d", path, i)
+}
+
+// Keep small inventories inline. Large inventories live in immutable pages
+// for the duration of this cycle, with checksums in the atomic cursor file.
+func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapshot) error {
+	page := []byte{'['}
+	flush := func() error {
+		page = append(page, ']')
+		if e := local.Write(c, pagePath(path, len(v.Pages)), page, false); e != nil {
+			return e
+		}
+		v.Pages = append(v.Pages, fmt.Sprintf("%x", sha256.Sum256(page)))
+		page = page[:1]
+		return nil
+	}
+	for _, s := range rows {
+		b, e := json.Marshal(s)
+		if e != nil {
+			return e
+		}
+		if len(b)+2 > journalLimit {
+			return errors.New("verification entry too large")
+		}
+		if len(page) > 1 && len(page)+len(b)+2 > journalLimit/2 {
+			if e = flush(); e != nil {
+				return e
+			}
+		}
+		if len(page) > 1 {
+			page = append(page, ',')
+		}
+		page = append(page, b...)
+	}
+	if len(v.Pages) > 0 || len(page) > journalLimit/2 {
+		return flush()
+	}
+	v.Rows = rows
+	return nil
+}
+
+func (v verification) eachPage(path string, check func([]repo.Snapshot) error) error {
+	if len(v.Pages) == 0 {
+		if v.Inventory != inventory(v.Rows, nil) {
+			return errors.New("invalid verification inventory")
+		}
+		return check(v.Rows)
+	}
+	for i, sum := range v.Pages {
+		b, e := secret.File(pagePath(path, i), true)
+		if e != nil {
+			return e
+		}
+		var page []repo.Snapshot
+		if fmt.Sprintf("%x", sha256.Sum256(b)) != sum || json.Unmarshal(b, &page) != nil {
+			return errors.New("invalid verification page")
+		}
+		if e = check(page); e != nil {
+			return e
+		}
+	}
+	return nil
+}

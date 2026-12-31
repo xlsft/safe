@@ -1,0 +1,90 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+)
+
+func TestLargeVerificationInventory(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	r, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	path := c.Runtime.State + "/verify-archive.json"
+	row := repo.Snapshot{ID: strings.Repeat("a", 64), Root: repo.Root{Prefix: strings.Repeat("x", 1<<20)}}
+	rows := make([]repo.Snapshot, 17)
+	for i := range rows {
+		rows[i] = row
+	}
+	v := verification{ID: r.ID, Cursor: 1, Parts: 2, Inventory: inventory(rows, nil)}
+	must(t, v.freeze(c, path, rows))
+	must(t, v.save(c, path))
+	raw, e := secret.File(path, true)
+	must(t, e)
+	var resumed verification
+	must(t, json.Unmarshal(raw, &resumed))
+	if len(resumed.Pages) < 3 || resumed.Cursor != 1 || resumed.Rows != nil {
+		t.Fatal("inventory was not paged")
+	}
+	total := 0
+	must(t, resumed.eachPage(path, func(page []repo.Snapshot) error {
+		total += len(page)
+		return nil
+	}))
+	if total != len(rows) {
+		t.Fatal(total)
+	}
+	reject(t, resumed.eachPage(path, func([]repo.Snapshot) error { return errors.New("read failed") }))
+	must(t, os.WriteFile(pagePath(path, 0), []byte("[]"), 0600))
+	reject(t, f.Verify(ctx, "archive", false))
+	must(t, os.Remove(pagePath(path, 0)))
+	reject(t, f.Verify(ctx, "archive", false))
+	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	reject(t, e)
+	must(t, f.Verify(ctx, "archive", true))
+	if _, e = os.Stat(pagePath(path, 1)); !os.IsNotExist(e) {
+		t.Fatal("obsolete verification page retained")
+	}
+
+	// An interrupted older version may already have written one oversized file.
+	v.Rows = rows
+	v.Pages = nil
+	reject(t, v.save(c, path))
+	legacy, e := json.Marshal(v)
+	must(t, e)
+	must(t, os.WriteFile(path, legacy, 0600))
+	reject(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", true))
+	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	must(t, e)
+}
+
+func TestVerificationInventoryErrors(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	path := c.Runtime.State + "/verify-archive.json"
+	must(t, os.WriteFile(path, []byte("{"), 0600))
+	reject(t, f.Verify(ctx, "archive", false))
+	v := verification{ID: "different", Inventory: inventory(nil, nil)}
+	must(t, v.save(c, path))
+	_, e := f.Prune(ctx, "archive", config.Secret{}, true)
+	reject(t, e)
+	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	reject(t, e)
+	v.Rows = []repo.Snapshot{{ID: "unexpected"}}
+	reject(t, v.eachPage(path, func([]repo.Snapshot) error { return nil }))
+	v.Rows[0].Completed = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	reject(t, v.save(c, path))
+	reject(t, v.freeze(c, path, v.Rows))
+	c.Limits.Disk.Max = "1B"
+	row := repo.Snapshot{Root: repo.Root{Prefix: strings.Repeat("x", journalLimit/4)}}
+	reject(t, v.freeze(c, path, []repo.Snapshot{row, row}))
+}
