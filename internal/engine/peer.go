@@ -45,12 +45,14 @@ func offer(name, run string, s config.Source) Offer {
 	return q
 }
 
-func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
+func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, bool, error) {
 	if a.opts.Forward == nil {
-		return repo.Snapshot{}, errors.New("parent route needs a connected Safe service")
+		return repo.Snapshot{}, false, errors.New("parent route needs a connected Safe service")
 	}
 	q := offer(name, run, s)
-	return a.opts.Forward(ctx, q, func(add server.Sink) error {
+	captured := false
+	snap, err := a.opts.Forward(ctx, q, func(add server.Sink) error {
+		captured = true
 		wait := a.wait(limiter(s.Limits.Bandwidth))
 		if s.S3 != nil {
 			b, e := s3client.New(ctx, *s.S3, a.resolver(c))
@@ -62,6 +64,8 @@ func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s
 		}
 		return a.capture(ctx, c, name, s, func(v repo.Entry, r io.Reader) error { return add(v, transport.Throttled{Ctx: ctx, R: r, Wait: wait}) })
 	})
+	// An early receipt for this Run already reached a terminal state.
+	return snap, !captured && snap.Run == run && snap.ID != "", err
 }
 
 type policy struct {

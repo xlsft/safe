@@ -143,7 +143,8 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 			return snap, e
 		}
 		defer release()
-		return a.forward(ctx, c, name, run, s)
+		snap, replayed, err = a.forward(ctx, c, name, run, s)
+		return snap, err
 	}
 	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
 	if e != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/xlsft/safe/config"
@@ -43,6 +44,11 @@ func TestProbeOnlyReadsOwnedReceipt(t *testing.T) {
 	}
 	snap, err := f.RunOccurrence(ctx, "web", run)
 	must(t, err)
+	replay, err := f.RunOccurrence(ctx, "web", run)
+	must(t, err)
+	if replay.ID != snap.ID || len(events) != 1 || !strings.Contains(metricsText(f.App), `safe_backup_runs_total{source="web",result="completed"} 1`) {
+		t.Fatal(replay, events, metricsText(f.App))
+	}
 	unlock, err := state.Lock(c.Runtime.State, "run-gitlab.web", true)
 	must(t, err)
 	_, err = f.Probe(ctx, "web", run)
