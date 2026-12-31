@@ -7,14 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/sys/unix"
 
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
@@ -119,7 +121,13 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 		if e = keyring.Add(agent.AddedKey{PrivateKey: private}); e != nil {
 			return e
 		}
-		dir, e := os.MkdirTemp(a.Dir, "agent-")
+		// Reserve space for MkdirTemp's random suffix and the socket name.
+		// Keep the socket in a private 0700 directory even for long state paths.
+		base := a.Dir
+		if len(filepath.Join(base, "agent-4294967295", "s")) >= len(unix.RawSockaddrUnix{}.Path) {
+			base = "/tmp"
+		}
+		dir, e := os.MkdirTemp(base, "agent-")
 		if e != nil {
 			return e
 		}
@@ -146,7 +154,9 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 				}()
 			}
 		}()
-		args = append(args, "-oIdentityFile=none", "-oIdentityAgent="+sock, "-oIdentitiesOnly=no")
+		// Keep paths out of OpenSSH's option parser and bypass any configured agent.
+		proc.Env = append(proc.Environ(), "SSH_AUTH_SOCK="+sock)
+		args = append(args, "-oIdentityFile=none", "-oIdentityAgent=SSH_AUTH_SOCK", "-oIdentitiesOnly=no")
 	}
 	proc.Args = append(append(proc.Args, args...), "--", v.Host, cmd)
 	proc.Stdin = stdin
