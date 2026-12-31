@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"context"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"strings"
@@ -95,7 +97,8 @@ func TestHardlinkAccountingAcrossBatches(t *testing.T) {
 	}
 	must(t, r.Check(ctx, s, 0, 1))
 	s.LogicalBytes = math.MaxInt64 - 1
-	failed(t, r.countLinks(ctx, &s))
+	w.links = map[[sha256.Size]byte]int64{sha256.Sum256([]byte("item")): 2}
+	failed(t, w.countLinks(&s))
 }
 
 func TestHardlinkMissingTarget(t *testing.T) {
@@ -104,4 +107,72 @@ func TestHardlinkMissingTarget(t *testing.T) {
 	must(t, w.Add(Entry{Kind: "hardlink", Path: []byte("link"), Link: []byte("missing")}, nil))
 	_, err := w.Finish()
 	failed(t, err)
+}
+
+type manifestCounter struct {
+	memory
+	reads map[string]int
+}
+
+func (m manifestCounter) Get(ctx context.Context, key string, limit int64) ([]byte, error) {
+	m.reads[key]++
+	return m.memory.Get(ctx, key, limit)
+}
+
+func TestHardlinkAccountingReadsEachManifestPageOnce(t *testing.T) {
+	r, m := fresh(t)
+	w := r.Begin(t.Context(), "web", "server", "root", Nonce())
+	must(t, w.Add(Entry{Kind: "file", Path: []byte("unlinked")}, nil))
+	const targets = 2*8192 + 1
+	// Put all targets before all aliases, as when two directory trees share files.
+	for i := range targets {
+		must(t, w.Add(Entry{Kind: "file", Path: []byte(fmt.Sprintf("a/%d", i))}, nil))
+	}
+	must(t, w.Add(Entry{Kind: "file", Path: []byte("a/data"), Size: 3}, strings.NewReader("abc")))
+	for i := range targets {
+		must(t, w.Add(Entry{Kind: "hardlink", Path: []byte(fmt.Sprintf("b/%d", i)), Link: []byte(fmt.Sprintf("a/%d", i))}, nil))
+		if i%8192 == 0 {
+			must(t, w.Add(Entry{Kind: "hardlink", Path: []byte(fmt.Sprintf("c/%d", i)), Link: []byte("a/data")}, nil))
+		}
+	}
+	counter := manifestCounter{m, map[string]int{}}
+	r.Storage = counter
+	s, err := w.Finish()
+	must(t, err)
+	if s.Bytes != 3 || s.LogicalBytes != 12 {
+		t.Fatalf("payload=%d logical=%d", s.Bytes, s.LogicalBytes)
+	}
+	pages, reads := 0, 0
+	for key := range m {
+		if strings.Contains(key, "/manifests/") {
+			pages++
+			reads += counter.reads[key]
+		}
+	}
+	if pages < 3 || reads != pages {
+		t.Fatalf("got %d reads for %d manifest objects, want one per object", reads, pages)
+	}
+	for key, count := range counter.reads {
+		if !strings.Contains(key, "/manifests/") || count != 1 {
+			t.Fatalf("unexpected reads of %q: %d", key, count)
+		}
+	}
+}
+
+func TestHardlinkAccountingRequiresReadableMetadataOnlyForLinks(t *testing.T) {
+	r, m := fresh(t)
+	r.Storage = brokenStore{m, "get", "/manifests/"}
+	for _, withLink := range []bool{false, true} {
+		w := r.Begin(t.Context(), "web", "server", "root", Nonce())
+		must(t, w.Add(Entry{Kind: "file", Path: []byte("item")}, nil))
+		if withLink {
+			must(t, w.Add(Entry{Kind: "hardlink", Path: []byte("alias"), Link: []byte("item")}, nil))
+		}
+		_, err := w.Finish()
+		if !withLink {
+			must(t, err)
+		} else if err != outage {
+			t.Fatalf("expected manifest read failure, got %v", err)
+		}
+	}
 }

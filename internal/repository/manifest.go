@@ -3,6 +3,7 @@ package repository
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ type Entry struct {
 	UID, GID int
 	Modified int64
 	Link     []byte            `json:",omitempty"`
-	Attrs    map[string][]byte `json:",omitempty"`
+	Attrs    Attributes        `json:",omitempty"`
 	Headers  map[string]string `json:",omitempty"`
 	Metadata map[string]string `json:",omitempty"`
 	Version  string            `json:",omitempty"`
@@ -49,14 +50,14 @@ type page struct {
 	Next  string
 }
 type Writer struct {
-	r        *Repo
-	ctx      context.Context
-	root     Root
-	buf      []byte
-	pending  []Item
-	size     int
-	pageID   string
-	hasLinks bool
+	r       *Repo
+	ctx     context.Context
+	root    Root
+	buf     []byte
+	pending []Item
+	size    int
+	pageID  string
+	links   map[[sha256.Size]byte]int64
 }
 
 func (r *Repo) Begin(ctx context.Context, source, kind, selection, run string) *Writer {
@@ -110,7 +111,14 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 	if e := w.add(Item{Entry: &entry}); e != nil {
 		return e
 	}
-	w.hasLinks = w.hasLinks || entry.Kind == "hardlink"
+	if entry.Kind == "hardlink" {
+		// Keep one fixed-size key per distinct target, regardless of path
+		// length or alias count. Older senders need only provide Link.
+		if w.links == nil {
+			w.links = make(map[[sha256.Size]byte]int64)
+		}
+		w.links[sha256.Sum256(entry.Link)]++
+	}
 	w.root.Count++
 	w.root.Bytes += entry.Size
 	for n := entry.Size; n > 0; {
@@ -171,55 +179,41 @@ func (w *Writer) Finish() (Snapshot, error) {
 		return Snapshot{}, e
 	}
 	s.LogicalBytes = s.Bytes
-	if w.hasLinks {
-		if e = w.r.countLinks(w.ctx, &s); e != nil {
+	if len(w.links) > 0 {
+		e = w.countLinks(&s)
+		w.links = nil
+		if e != nil {
 			return Snapshot{}, e
 		}
 	}
 	return s, nil
 }
 
-// Resolve hardlink targets from the manifest so older senders work too.
-// Each skips payloads. Bound the index even for trees with millions of links.
-func (r *Repo) countLinks(ctx context.Context, s *Snapshot) error {
-	links := map[string]int64{}
-	flush := func() error {
-		if len(links) == 0 {
+// Resolve all targets in one pass over manifest metadata. Each skips payloads.
+func (w *Writer) countLinks(s *Snapshot) error {
+	err := w.r.Each(w.ctx, *s, func(v Entry, _ io.Reader) error {
+		if v.Kind != "file" {
 			return nil
 		}
-		err := r.Each(ctx, *s, func(v Entry, _ io.Reader) error {
-			n := links[string(v.Path)]
-			if v.Kind != "file" || n == 0 {
-				return nil
-			}
-			if v.Size > (math.MaxInt64-s.LogicalBytes)/n {
-				return ErrCorrupt
-			}
-			s.LogicalBytes += n * v.Size
-			delete(links, string(v.Path))
+		key := sha256.Sum256(v.Path)
+		n := w.links[key]
+		if n == 0 {
 			return nil
-		})
-		if err != nil {
-			return err
 		}
-		if len(links) != 0 {
+		if v.Size > (math.MaxInt64-s.LogicalBytes)/n {
 			return ErrCorrupt
 		}
-		return nil
-	}
-	err := r.Each(ctx, *s, func(v Entry, _ io.Reader) error {
-		if v.Kind == "hardlink" {
-			links[string(v.Link)]++
-			if len(links) >= 8192 {
-				return flush()
-			}
-		}
+		s.LogicalBytes += n * v.Size
+		delete(w.links, key)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	return flush()
+	if len(w.links) != 0 {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 func (r *Repo) ValidateRoot(ctx context.Context, s Snapshot) error {

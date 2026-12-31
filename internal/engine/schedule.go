@@ -133,7 +133,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	}
 	results := make(chan result, c.Limits.Concurrency)
 	var previous *config.Config
-	var halt context.CancelFunc
+	var halt func()
+	defer func() {
+		if halt != nil {
+			halt()
+		}
+	}()
 	beat := time.NewTicker(time.Second)
 	defer beat.Stop()
 	for {
@@ -144,7 +149,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if halt != nil {
 				halt()
 			}
-			halt = a.startAdapters(ctx, c, &wg)
+			halt = a.startAdapters(ctx, c)
 			if c.Metrics != nil {
 				plan := c
 				wg.Go(func() { a.refresh(ctx, plan) })
@@ -290,10 +295,13 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	}
 }
 
-func (a *App) startAdapters(ctx context.Context, c *config.Config, wg *sync.WaitGroup) context.CancelFunc {
+// Drain cancelled deliveries before a replacement worker inspects the
+// outbox. A request in flight temporarily owns a provisional retry deadline.
+func (a *App) startAdapters(ctx context.Context, c *config.Config) func() {
+	var wg sync.WaitGroup
 	child, stop := context.WithCancel(ctx)
 	for name := range c.Integrations {
 		wg.Go(func() { a.deliver(child, name) })
 	}
-	return stop
+	return func() { stop(); wg.Wait() }
 }

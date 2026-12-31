@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -96,6 +97,61 @@ func checkJournalPath(c *config.Config, path string) error {
 		}
 	}
 	return nil
+}
+
+// A read-only cursor is a durable failure hold when neither the page
+// directory nor scratch space can accept an ordinary failure record.
+// A successful journal replacement restores mode 0600, carrying the hold
+// in Failed until a full check succeeds.
+func readCursor(c *config.Config, path string, full bool) (verification, os.FileInfo, error) {
+	var v verification
+	if err := checkJournalPath(c, path); err != nil {
+		return v, nil, err
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return v, nil, nil
+	}
+	if err != nil {
+		return v, nil, err
+	}
+	if info.Sys().(*syscall.Stat_t).Nlink != 1 || info.Mode().Perm() != 0600 && info.Mode().Perm() != 0400 {
+		return v, nil, errors.New("expected a private verification cursor without hard links")
+	}
+	// Only a full scan may replace an oversized legacy inventory.
+	if full && info.Size() > journalLimit {
+		return verification{Failed: true}, info, nil
+	}
+	b, err := secret.File(path, true)
+	if err != nil {
+		return v, nil, err
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return verification{}, nil, errors.New("invalid verification journal")
+	}
+	v.Failed = v.Failed || info.Mode().Perm() == 0400
+	return v, info, nil
+}
+
+// Only touch a previously validated cursor under the exclusive store lock.
+// No file data is rewritten and no additional directory entry is required.
+func holdCursor(path string, previous os.FileInfo) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, previous) || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return errors.New("cannot mark unrecognized verification cursor")
+	}
+	if err := f.Chmod(0400); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func (v verification) pagePath(path string, i int) string {

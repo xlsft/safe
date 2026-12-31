@@ -195,3 +195,48 @@ func TestVerificationRejectsRedirectedPageDirectory(t *testing.T) {
 	must(t, os.Symlink(t.TempDir(), dir))
 	reject(t, f.Verify(t.Context(), "archive", true))
 }
+
+func TestFailureHoldRejectsReplacedCursorAndAliases(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	must(t, f.Verify(ctx, "archive", true))
+	path := c.Runtime.State + "/verify-archive.json"
+	previous, err := os.Stat(path)
+	must(t, err)
+	alias := f.dir + "/alias"
+	must(t, os.Link(path, alias))
+	reject(t, holdCursor(path, previous))
+	reject(t, f.Verify(ctx, "archive", true))
+	must(t, os.Remove(path))
+	reject(t, holdCursor(path, previous))
+	must(t, os.Symlink(alias, path))
+	reject(t, holdCursor(path, previous))
+	must(t, os.Remove(path))
+	must(t, os.WriteFile(path, []byte("replacement"), 0600))
+	reject(t, holdCursor(path, previous))
+	for _, file := range []string{alias, path} {
+		info, err := os.Stat(file)
+		must(t, err)
+		if info.Mode().Perm() != 0600 {
+			t.Fatal("changed permissions of an unrelated file")
+		}
+	}
+}
+
+func TestFullVerificationPreservesOversizedCredentialAlias(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	path := c.Runtime.State + "/verify-archive.json"
+	must(t, os.WriteFile(path, []byte("credential"), 0600))
+	must(t, os.Truncate(path, journalLimit+1))
+	before, err := os.Stat(path)
+	must(t, err)
+	c.Keychain.File = f.dir + "/credential"
+	must(t, os.Symlink(path, c.Keychain.File))
+	reject(t, f.Verify(t.Context(), "archive", true))
+	after, err := os.Stat(c.Keychain.File)
+	must(t, err)
+	if !os.SameFile(before, after) || before.Size() != after.Size() || before.Mode() != after.Mode() {
+		t.Fatal("full verification replaced a private file")
+	}
+}

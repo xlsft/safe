@@ -239,3 +239,183 @@ func TestWebhookRetryAfterSurvivesRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestRetryAfterWithoutScratch(t *testing.T) {
+	for _, adapter := range []string{"audit", "alerts"} {
+		t.Run(adapter, func(t *testing.T) {
+			c, err := config.Load("../../examples/fleet/safe.yaml")
+			must(t, err)
+			c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+			v := c.Integrations[adapter]
+			v.Events = []string{"completed", "failed"}
+			c.Integrations = map[string]config.Integration{"audit": v}
+			opts := Options{Resolve: func(config.Secret) ([]byte, error) { return []byte("temporary"), nil }}
+			a := &App{cfg: c, opts: opts}
+			a.emit(event.Event{Kind: "completed"})
+			a.emit(event.Event{Kind: "failed"})
+			dir := filepath.Join(c.Runtime.State, "outbox", "audit")
+			files, err := os.ReadDir(dir)
+			must(t, err)
+			if len(files) != 2 {
+				t.Fatal("expected two events")
+			}
+			original := http.DefaultTransport
+			defer func() { http.DefaultTransport = original }()
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				var calls []string
+				http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+					b, err := io.ReadAll(r.Body)
+					must(t, err)
+					calls = append(calls, string(b))
+					switch len(calls) {
+					case 1:
+						// The provider responds after the scratch budget is exhausted.
+						c.Limits.Disk.Max = "1B"
+						return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"600"}}, Body: http.NoBody}, nil
+					case 2:
+						if wait := time.Since(start); wait != 10*time.Minute {
+							t.Errorf("retried after %v instead of 10m", wait)
+						}
+					case 3:
+						cancel()
+					}
+					return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+				})
+				first, stop := context.WithTimeout(ctx, time.Second)
+				defer stop()
+				a.deliver(first, "audit")
+				(&App{cfg: c, opts: opts}).deliver(ctx, "audit")
+				if len(calls) != 3 || calls[0] != calls[1] || !strings.Contains(calls[0], "completed") || !strings.Contains(calls[2], "failed") {
+					t.Fatalf("unexpected payloads or delivery order: %q", calls)
+				}
+			})
+			files, err = os.ReadDir(dir)
+			must(t, err)
+			if len(files) != 0 {
+				t.Fatal("queue did not drain")
+			}
+		})
+	}
+}
+
+func TestInterruptedWebhookKeepsBoundedCooldown(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	c.Integrations["audit"].Webhook.Token = config.Secret{}
+	a := &App{cfg: c}
+	a.emit(event.Event{Kind: "completed"})
+	dir := filepath.Join(c.Runtime.State, "outbox", "audit")
+	c.Limits.Disk.Max = "1B"
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		start := time.Now()
+		calls := 0
+		http.DefaultTransport = roundTrip(func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				// Simulate a disappearing mount after dispatch. Neither a
+				// journal rewrite nor a rename can record the response.
+				must(t, os.Rename(dir, dir+".offline"))
+				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"30"}}, Body: http.NoBody}, nil
+			}
+			if wait := time.Since(start); wait != 5*time.Minute+10*time.Second {
+				t.Errorf("interrupted delivery retried after %v", wait)
+			}
+			cancel()
+			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+		})
+		first, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		a.deliver(first, "audit")
+		must(t, os.Rename(dir+".offline", dir))
+		(&App{cfg: c}).deliver(ctx, "audit")
+		if calls != 2 {
+			t.Fatalf("got %d attempts", calls)
+		}
+	})
+}
+
+func TestWebhookRequiresDurableReservation(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	v := c.Integrations["audit"]
+	v.Webhook.Token = config.Secret{}
+	a := &App{cfg: c}
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	http.DefaultTransport = roundTrip(func(*http.Request) (*http.Response, error) {
+		t.Fatal("sent webhook without a durable reservation")
+		return nil, nil
+	})
+	dir := t.TempDir()
+	for _, file := range []string{"gone.json", "bad.retry-invalid.json"} {
+		_, err = a.sendQueued(t.Context(), c, v, "audit", filepath.Join(dir, file), queuedEvent{})
+		reject(t, err)
+	}
+	src, dst := dir+"/source", dir+"/occupied"
+	must(t, os.WriteFile(src, []byte("source"), 0600))
+	must(t, os.WriteFile(dst, []byte("original"), 0600))
+	must(t, moveQueued(src, src))
+	reject(t, moveQueued(src, dst))
+	body, err := os.ReadFile(dst)
+	must(t, err)
+	if string(body) != "original" {
+		t.Error("overwrote another entry")
+	}
+}
+
+func TestReloadDuringWebhookDispatch(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	v := c.Integrations["audit"]
+	v.Webhook.Token = config.Secret{}
+	c.Integrations = map[string]config.Integration{"audit": v}
+	a := &App{cfg: c}
+	a.emit(event.Event{Kind: "completed"})
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		start := time.Now()
+		calls := 0
+		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				close(entered)
+				<-r.Context().Done()
+				<-release
+				return nil, context.Canceled
+			}
+			cancel()
+			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+		})
+		done := make(chan struct{})
+		stop := a.startAdapters(ctx, c)
+		<-entered
+		go func() {
+			stop()
+			stopNext := a.startAdapters(ctx, c)
+			<-ctx.Done()
+			stopNext()
+			close(done)
+		}()
+		// The old worker still owns a provisional deadline. It will
+		// release the reservation when the cancelled request returns.
+		synctest.Wait()
+		close(release)
+		<-done
+		if elapsed := time.Since(start); calls != 2 || elapsed > time.Second {
+			t.Errorf("got %d requests in %v, expected prompt redelivery", calls, elapsed)
+		}
+	})
+}

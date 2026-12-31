@@ -30,7 +30,9 @@ func TestRestoreDoesNotInheritPOSIXACL(t *testing.T) {
 	ok(t, os.Mkdir(src+"/dir", 0750))
 	ok(t, os.WriteFile(src+"/dir/plain", nil, 0640))
 	ok(t, os.WriteFile(src+"/dir/granted", nil, 0640))
+	ok(t, unix.Lsetxattr(src+"/dir/granted", "user.note", []byte("read only"), 0))
 	ok(t, unix.Lsetxattr(src+"/dir/granted", access, acl, 0))
+	ok(t, os.Chmod(src+"/dir/granted", 0440))
 	// The source default ACL was installed after the children were created.
 	ok(t, unix.Lsetxattr(src+"/dir", defaults, acl, 0))
 	dest := parent + "/restored"
@@ -43,7 +45,7 @@ func TestRestoreDoesNotInheritPOSIXACL(t *testing.T) {
 		ok(t, err)
 		got, err := attrs(dest + path)
 		ok(t, err)
-		for _, key := range []string{access, defaults} {
+		for _, key := range []string{access, defaults, "user.note"} {
 			if !bytes.Equal(want[key], got[key]) {
 				t.Errorf("%q %s = %x, want %x", path, key, got[key], want[key])
 			}

@@ -151,6 +151,12 @@ func TestVerificationJournalWriteFailureRevokesPrune(t *testing.T) {
 	budget := c.Limits.Disk.Max
 	c.Limits.Disk.Max = "1B"
 	reject(t, f.Verify(ctx, "archive", true))
+	cursor := c.Runtime.State + "/verify-archive.json"
+	info, err := os.Lstat(cursor)
+	must(t, err)
+	if info.Mode().Perm() != 0400 {
+		t.Fatal("failed check left a writable cursor")
+	}
 	c.Limits.Disk.Max = budget
 	_, e := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
 	reject(t, e)
@@ -262,4 +268,63 @@ func TestVerificationDirectoryErrorRevokesPrune(t *testing.T) {
 	}
 	must(t, f.Verify(ctx, "archive", true))
 	must(t, prune())
+}
+
+func TestVerificationDirectoryAndDiskFailureSurvivesRestart(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	old, err := f.Run(ctx, "web")
+	must(t, err)
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("new"), 0600))
+	current, err := f.Run(ctx, "web")
+	must(t, err)
+	must(t, f.Verify(ctx, "archive", true))
+
+	dir := c.Runtime.State + "/.safe-verify"
+	must(t, os.Chmod(dir, 0755))
+	c.Limits.Disk.Reserve = "1048576MiB"
+	reject(t, f.Verify(ctx, "archive", true))
+	must(t, f.Close())
+	must(t, os.Chmod(dir, 0700))
+
+	// Reopen the original plan with the normal disk budget. Neither a
+	// restart nor an entire partitioned cycle may clear the failed check.
+	plan, err := config.Load(f.dir + "/safe.yaml")
+	must(t, err)
+	f.App, err = Open(ctx, plan, Options{})
+	must(t, err)
+	key := config.Secret{File: f.dir + "/maintenance"}
+	for part := 0; part <= 2; part++ {
+		if part != 0 {
+			must(t, f.Verify(ctx, "archive", false))
+		}
+		if expired, err := f.Prune(ctx, "archive", key, true); err == nil || len(expired) != 0 {
+			t.Fatalf("prune allowed after %d partial checks", part)
+		}
+	}
+	must(t, f.Verify(ctx, "archive", true))
+	expired, err := f.Prune(ctx, "archive", key, true)
+	must(t, err)
+	rows, err := f.Snapshots(ctx, "archive", false)
+	must(t, err)
+	if len(expired) != 1 || expired[0].ID != old.ID || len(rows) != 1 || rows[0].ID != current.ID {
+		t.Fatal("unexpected retirement after full verification")
+	}
+}
+
+func TestLegacyVerificationMarkerSurvivesUpgrade(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	must(t, f.Verify(ctx, "archive", true))
+	path := c.Runtime.State + "/verify-archive.json"
+	// Releases before 0.3.2 moved the prior success into the page directory.
+	must(t, os.Rename(path, verificationBase(path)+".failed"))
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", false))
+	key := config.Secret{File: f.dir + "/maintenance"}
+	_, err := f.Prune(ctx, "archive", key, true)
+	reject(t, err)
+	must(t, f.Verify(ctx, "archive", true))
+	_, err = f.Prune(ctx, "archive", key, true)
+	must(t, err)
 }

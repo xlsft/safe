@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
 	repo "github.com/xlsft/safe/internal/repository"
-	"github.com/xlsft/safe/internal/secret"
 	local "github.com/xlsft/safe/internal/state"
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
@@ -50,7 +48,6 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	}
 	defer release()
 	path := filepath.Join(c.Runtime.State, "verify-"+name+".json")
-	var state verification
 	var failed bool
 	parts := 1
 	if !full && v.Verify != nil {
@@ -70,21 +67,9 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 			terminal = "verify_recovered"
 		}
 	}()
-	if e := checkJournalPath(c, path); e != nil {
+	state, previous, e := readCursor(c, path, parts == 1)
+	if e != nil {
 		return e
-	}
-	if b, e := secret.File(path, true); e == nil {
-		if json.Unmarshal(b, &state) != nil {
-			return errors.New("invalid verification journal")
-		}
-	} else if !os.IsNotExist(e) {
-		// Older versions could write a journal too large to reopen.
-		// Only a fresh full scan can replace such a private journal.
-		info, statErr := os.Lstat(path)
-		if parts != 1 || statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() <= journalLimit {
-			return e
-		}
-		state.Failed = true
 	}
 	// The cursor lives outside the page directory. Invalidate it even
 	// when the directory itself is unavailable or its permissions changed.
@@ -94,7 +79,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		if state.ID != "" && !state.Failed {
 			state.Failed = true
 			if saveErr := state.save(c, path); saveErr != nil {
-				return errors.Join(err, saveErr, os.Remove(path))
+				return errors.Join(err, saveErr, holdCursor(path, previous))
 			}
 		}
 		return err
@@ -112,11 +97,8 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	state.Failed = true
 	if e = state.save(c, path); e != nil {
 		if !failed && state.ID != "" {
-			// Rename needs no second copy of the journal. Its presence
-			// preserves the full-check requirement across restarts.
-			if moveErr := os.Rename(path, marker); moveErr != nil {
-				return errors.Join(e, moveErr, os.Remove(path))
-			}
+			// Keep the same directory entry and sync the hold on the cursor.
+			return errors.Join(e, holdCursor(path, previous))
 		}
 		return e
 	}
@@ -207,8 +189,9 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		if maintenance == (config.Secret{}) || maintenance == store.S3.Credentials {
 			return nil, errors.New("separate maintenance credentials required")
 		}
-		if err := checkJournalPath(c, path); err != nil {
-			return nil, err
+		st, _, e = readCursor(c, path, false)
+		if e != nil || st.Failed || st.Cursor != 0 || st.Rows != nil || len(st.Pages) != 0 || st.Inventory == "" {
+			return nil, errors.New("complete a healthy verification cycle before pruning")
 		}
 		if err := prepareVerification(path); err != nil {
 			return nil, err
@@ -220,10 +203,6 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		clone := *c
 		clone.Stores = map[string]config.Store{name: store}
 		c = &clone
-		b, e := secret.File(path, true)
-		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 || st.Rows != nil || len(st.Pages) != 0 || st.Inventory == "" {
-			return nil, errors.New("complete a healthy verification cycle before pruning")
-		}
 	}
 	r, e := a.repository(ctx, c, name, nil)
 	if e != nil {

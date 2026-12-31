@@ -137,3 +137,26 @@ func TestCaptureFailsWhenListedFileDisappears(t *testing.T) {
 		t.Fatalf("expected missing file error, got %v", err)
 	}
 }
+
+func TestReadOnlyAttributeRestore(t *testing.T) {
+	src, dest := t.TempDir(), t.TempDir()+"/restore"
+	const name = "user.safe.note"
+	value := []byte("git object")
+	ok(t, os.WriteFile(src+"/pack", []byte("data"), 0600))
+	if e := unix.Lsetxattr(src+"/pack", name, value, 0); e == unix.ENOTSUP {
+		t.Skip("extended attributes unavailable")
+	} else {
+		ok(t, e)
+	}
+	ok(t, os.Chmod(src+"/pack", 0444))
+	ok(t, Restore(t.Context(), dest, func(s Sink) error {
+		return Capture(t.Context(), config.Server{Root: src}, s)
+	}))
+	info, e := os.Stat(dest + "/pack")
+	ok(t, e)
+	got, e := attrs(dest + "/pack")
+	ok(t, e)
+	if info.Mode().Perm() != 0444 || !bytes.Equal(got[name], value) {
+		t.Fatalf("restored %o, attribute %q", info.Mode().Perm(), got[name])
+	}
+}
