@@ -25,3 +25,31 @@ func TestPublicationRejectsTruncatedBlock(t *testing.T) {
 		t.Fatal("damaged candidate became visible")
 	}
 }
+
+func TestOutcomeChecksTerminalMarkers(t *testing.T) {
+	ctx := t.Context()
+	r, m := fresh(t)
+	s := capture(t, r, "web", "data")
+	check := func(want error) {
+		t.Helper()
+		got, err := r.Outcome(ctx, s.Source, s.Run)
+		if !errors.Is(err, want) || (want == nil || want == ErrRejected) && (got.ID != s.ID || got.Reason != "guard") {
+			t.Fatalf("got %v (%v) want %v", got, err, want)
+		}
+	}
+	check(ErrMissing)
+	s = publish(t, r, s, "guard")
+	check(nil)
+	must(t, r.Review(ctx, s.Source, s.ID, false))
+	check(ErrRejected)
+	for _, key := range []string{"holds", "rejected"} {
+		r.Storage = brokenStore{m, "get", key}
+		check(outage)
+	}
+	r.Storage = m
+	delete(m, r.record(s, "rejected"))
+	must(t, r.put(ctx, r.record(s, "rejected"), []byte("wrong")))
+	check(ErrCorrupt)
+	delete(m, r.record(s, "holds"))
+	check(ErrCorrupt)
+}

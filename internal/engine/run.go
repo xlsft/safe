@@ -169,10 +169,12 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	for _, row := range rows {
-		if row.Run == run {
-			return row, nil
+	previous, e := r.Outcome(ctx, name, run)
+	if !errors.Is(e, repo.ErrMissing) {
+		if e == nil && previous.Reason != "" {
+			e = ErrHeld
 		}
+		return previous, e
 	}
 	held, e := r.History(ctx, name, true)
 	if e != nil {
