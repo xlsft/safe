@@ -11,17 +11,50 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/transport/s3client"
 	"io"
 	"strings"
 	"time"
 )
 
-func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader, sourcePrefix string) (err error) {
-	tail, ok := strings.CutPrefix(string(entry.Path), sourcePrefix)
-	if !ok || entry.Kind != "object" {
-		return repo.ErrCorrupt
+// RestoreSnapshot visits manifest metadata first, so even a late invalid
+// mapping or a duplicate in a legacy snapshot fails before the first PUT.
+func (c *Store) RestoreSnapshot(ctx context.Context, sourcePrefix string, each func(func(repo.Entry, io.Reader) error) error) error {
+	keys := make(s3client.KeySet)
+	if err := each(func(v repo.Entry, _ io.Reader) error {
+		key, err := c.restoreKey(v, sourcePrefix)
+		if err != nil {
+			return err
+		}
+		return keys.Add(*key)
+	}); err != nil {
+		return err
 	}
-	k := c.Key(tail)
+	return each(func(v repo.Entry, rd io.Reader) error {
+		return c.Restore(ctx, v, rd, sourcePrefix)
+	})
+}
+
+func (c *Store) restoreKey(entry repo.Entry, sourcePrefix string) (*string, error) {
+	tail, ok := strings.CutPrefix(string(entry.Path), sourcePrefix)
+	if !ok || entry.Kind != "object" || len(entry.Path) == 0 {
+		return nil, repo.ErrCorrupt
+	}
+	key := c.Key(tail)
+	if *key == "" {
+		return nil, errors.New("an S3 key equals the source prefix and would map to an empty key, choose a non-empty destination prefix")
+	}
+	if len(*key) > 1024 {
+		return nil, errors.New("restored S3 key exceeds 1024 bytes, choose a shorter destination prefix")
+	}
+	return key, nil
+}
+
+func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader, sourcePrefix string) (err error) {
+	k, err := c.restoreKey(entry, sourcePrefix)
+	if err != nil {
+		return err
+	}
 	h := func(s string) *string {
 		v, ok := entry.Headers[s]
 		if !ok {

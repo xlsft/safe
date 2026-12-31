@@ -376,7 +376,9 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if e = b.Walk(ctx, "", func(string, time.Time) error { return errors.New("destination is not empty") }); e != nil {
 		return e
 	}
-	return r.Each(ctx, s, func(v repo.Entry, rd io.Reader) error { return b.Restore(ctx, v, rd, s.Prefix) })
+	return b.RestoreSnapshot(ctx, s.Prefix, func(visit func(repo.Entry, io.Reader) error) error {
+		return r.Each(ctx, s, visit)
+	})
 }
 
 // A restore prefix can contain an included subtree even when the prefix
