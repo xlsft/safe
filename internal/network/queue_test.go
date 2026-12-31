@@ -232,7 +232,7 @@ func TestLostPublicationResponseReplaysWithoutCapture(t *testing.T) {
 				go func() { io.Copy(io.Discard, r.Body); r.Body.Close() }()
 			} else {
 				r.Body.Close()
-				reply = Reply{Snapshot: &repo.Snapshot{ID: "published"}}
+				reply = Reply{Snapshot: &repo.Snapshot{ID: "published", Root: repo.Root{Run: id}}}
 			}
 		}
 		raw, err := json.Marshal(reply)

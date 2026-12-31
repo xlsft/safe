@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -92,44 +93,80 @@ func (h *hub) local(ctx context.Context, q Request) (Reply, error) {
 
 type commandKey struct{}
 
+// The watcher handles one command at a time. An empty result records
+// admission before the first hook. After a restart it permits only a
+// receipt lookup. A terminal record permits only an acknowledgement.
+type command struct {
+	Source, ID, Result string
+}
+
 func (h *hub) step(ctx context.Context, c *Client) error {
-	started := time.Now()
-	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
-	reply, e := c.Do(bounded, Request{Action: "poll"}, nil)
-	cancel()
-	if e != nil || reply.ID == "" {
+	cfg := h.app.Config()
+	path := filepath.Join(dir(cfg), "command.json")
+	var job command
+	save := func() error {
+		data, _ := json.Marshal(job)
+		return state.Write(cfg, path, data, false)
+	}
+	data, e := secret.File(path, true)
+	switch {
+	case os.IsNotExist(e):
+		started := time.Now()
+		bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+		reply, err := c.Do(bounded, Request{Action: "poll"}, nil)
+		cancel()
+		if err != nil || reply.ID == "" {
+			return err
+		}
+		job = command{Source: reply.Path, ID: reply.ID}
+		if cfg.Sources[job.Source].Parent == "" {
+			job.Result = "failed"
+		} else {
+			// Count transport and worker waits against the lease without clock sync.
+			run := context.WithValue(ctx, commandKey{}, save)
+			if reply.Lease > 0 {
+				var stop context.CancelFunc
+				run, stop = context.WithDeadline(run, started.Add(reply.Lease))
+				defer stop()
+			}
+			_, e = h.app.RunOccurrence(run, job.Source, job.ID)
+			if run.Err() != nil || errors.Is(e, state.ErrBusy) || errors.Is(e, engine.ErrUnconfirmed) {
+				return nil
+			}
+			if errors.Is(e, engine.ErrParentOffline) {
+				return e
+			}
+		}
+	case e != nil:
+		return e
+	case json.Unmarshal(data, &job) != nil || job.ID == "" || job.Source == "":
+		return errors.New("invalid network command journal")
+	case job.Result == "":
+		_, e = h.app.ResolveOccurrence(ctx, job.Source, job.ID)
+		if errors.Is(e, engine.ErrUnconfirmed) {
+			return e
+		}
+	}
+	if job.Result == "" {
+		job.Result = "failed"
+		if errors.Is(e, engine.ErrHeld) {
+			job.Result = "held"
+		} else if e == nil {
+			job.Result = "completed"
+		}
+	}
+	if e = save(); e != nil {
 		return e
 	}
-	result := "failed"
-	if h.app.Config().Sources[reply.Path].Parent != "" {
-		// Measure from the start of the poll so transport and worker waits
-		// count against admission without requiring synchronized clocks.
-		run := context.WithValue(ctx, commandKey{}, true)
-		if reply.Lease > 0 {
-			var stop context.CancelFunc
-			run, stop = context.WithDeadline(run, started.Add(reply.Lease))
-			defer stop()
-		}
-		_, e = h.app.RunOccurrence(run, reply.Path, reply.ID)
-		if run.Err() != nil {
-			return nil
-		}
-		switch {
-		case errors.Is(e, state.ErrBusy), errors.Is(e, engine.ErrUnconfirmed):
-			return nil // Retry admission on the next poll with the same ID.
-		case errors.Is(e, engine.ErrParentOffline):
-			return e
-		case errors.Is(e, engine.ErrHeld):
-			result = "held"
-		case e == nil:
-			result = "completed"
-		}
-	}
-	bounded, cancel = context.WithTimeout(ctx, 15*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	_, e = c.Do(bounded, Request{Action: "poll", Source: reply.Path, Selector: reply.ID, Result: result}, nil)
-	return e
+	_, e = c.Do(bounded, Request{Action: "poll", Source: job.Source, Selector: job.ID, Result: job.Result}, nil)
+	if e != nil {
+		return e
+	}
+	return os.Remove(path)
 }
+
 func (h *hub) watch(ctx context.Context) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()

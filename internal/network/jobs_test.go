@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -172,5 +173,148 @@ func TestProbeNeverAcceptsReady(t *testing.T) {
 		if !errors.Is(e, tc.want) {
 			t.Errorf("wire %s got %v want %v", tc.wire, e, tc.want)
 		}
+	}
+}
+
+// Withhold the end-of-stream marker so the receiver cannot publish. Read
+// the entire request first, so the sender has already completed its write.
+type incompleteCommand struct {
+	io.ReadCloser
+	payload *bytes.Reader
+}
+
+func (r *incompleteCommand) Read(p []byte) (int, error) {
+	if r.payload == nil {
+		b, e := io.ReadAll(r.ReadCloser)
+		if e != nil || len(b) < 4 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		r.payload = bytes.NewReader(b[:len(b)-4])
+	}
+	return r.payload.Read(p)
+}
+
+func TestCommandRestartDoesNotRepeatHooks(t *testing.T) {
+	for _, scenario := range []string{"lost_failure_ack", "unconfirmed_without_publication", "unconfirmed_with_publication"} {
+		t.Run(scenario, func(t *testing.T) {
+			vault, client, cfg, log := commandPair(t)
+			q := Request{Source: "web/system"}
+			job, e := vault.queue("", q)
+			must(t, e)
+			if scenario == "lost_failure_ack" {
+				cfg.Sources["system"].Server.Hooks.Before[2] += "; exit 1"
+			}
+			var attempts, acks, probes int
+			original := client.http.Transport
+			client.http.Transport = fixture(func(r *http.Request) (*http.Response, error) {
+				var req Request
+				must(t, decode(r.Header.Get("X-Safe"), &req))
+				switch req.Action {
+				case "command":
+					attempts++
+					if scenario == "unconfirmed_without_publication" {
+						r.Body = &incompleteCommand{ReadCloser: r.Body}
+					}
+				case "poll":
+					if req.Selector != "" {
+						acks++
+						if req.Selector != job.ID {
+							t.Fatal("acknowledged wrong command")
+						}
+						if scenario == "lost_failure_ack" && acks == 1 {
+							return nil, io.ErrUnexpectedEOF
+						}
+					}
+				case "probe":
+					probes++
+				}
+				res, err := original.RoundTrip(r)
+				if err == nil && req.Action == "command" && scenario != "lost_failure_ack" {
+					res.Body = &droppedReply{ReadCloser: res.Body}
+				}
+				return res, err
+			})
+			for i := range 2 {
+				app, err := engine.Open(t.Context(), cfg, engine.Options{AllowHooks: true, Forward: client.Forward})
+				must(t, err)
+				sender := hub{app: app}
+				err = sender.step(t.Context(), client)
+				app.Close()
+				if i == 0 && scenario == "lost_failure_ack" {
+					if !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Fatalf("missing ack failure %v", err)
+					}
+				} else {
+					must(t, err)
+				}
+			}
+			got, e := os.ReadFile(log)
+			must(t, e)
+			if attempts != 1 || string(got) != "before\nafter\n" {
+				t.Fatalf("attempts %d hooks %q", attempts, got)
+			}
+			if scenario == "lost_failure_ack" {
+				if acks != 2 || probes != 0 {
+					t.Fatal("expected acknowledgement only", acks, probes)
+				}
+			} else if acks != 1 || probes != 1 {
+				t.Fatal("expected receipt lookup and acknowledgement", acks, probes)
+			}
+			want := "failed"
+			if scenario == "unconfirmed_with_publication" {
+				want = "completed"
+			}
+			vault.Lock()
+			current := vault.data.job(q.Source)
+			vault.Unlock()
+			if current.ID != job.ID || current.Result != want {
+				t.Fatalf("command %v want %s", current, want)
+			}
+		})
+	}
+}
+
+func TestCommandJournalBoundaries(t *testing.T) {
+	cfg := plan(t, "node: {name: web, network: demo, parent: vault}\nsources:\n  system:\n    server: {local: true, root: "+t.TempDir()+"}\n    to: {parent: backup}\n    schedule: {every: 24h}\n")
+	path := dir(cfg) + "/command.json"
+	must(t, os.MkdirAll(path, 0700))
+	var polls int
+	offline := true
+	client := Client{Profile: Profile{URL: "http://local"}, http: &http.Client{Transport: fixture(func(r *http.Request) (*http.Response, error) {
+		var req Request
+		must(t, decode(r.Header.Get("X-Safe"), &req))
+		if req.Action == "poll" {
+			polls++
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Path":"system"}`))}, nil
+		}
+		if offline {
+			r.Body.Close()
+			return nil, io.ErrUnexpectedEOF
+		}
+		// A failed admission write must prevent capture and acknowledgement.
+		must(t, os.Mkdir(path, 0700))
+		r.Body.Close()
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"Ready":true}`))}, nil
+	})}}
+	app, e := engine.Open(t.Context(), cfg, engine.Options{Forward: client.Forward})
+	must(t, e)
+	defer app.Close()
+	sender := hub{app: app}
+	reject(t, sender.step(t.Context(), &client))
+	must(t, os.Remove(path))
+	must(t, os.WriteFile(path, []byte("{}"), 0600))
+	reject(t, sender.step(t.Context(), &client))
+	must(t, os.WriteFile(path, []byte(`{"Source":"system","ID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`), 0600))
+	if e = sender.step(t.Context(), &client); !errors.Is(e, engine.ErrUnconfirmed) || polls != 0 {
+		t.Fatal("ignored pending journal", e, polls)
+	}
+	must(t, os.Remove(path))
+	if e = sender.step(t.Context(), &client); !errors.Is(e, engine.ErrParentOffline) {
+		t.Fatal(e)
+	}
+	offline = false
+	reject(t, sender.step(t.Context(), &client))
+	if polls != 2 {
+		t.Fatalf("acknowledged without journaling: %d polls", polls)
 	}
 }

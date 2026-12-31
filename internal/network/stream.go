@@ -74,10 +74,11 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
 	in, out := io.Pipe()
 	defer out.Close()
+	save, _ := ctx.Value(commandKey{}).(func() error)
 	action := "upload"
 	if q.Probe {
 		action = "probe"
-	} else if ctx.Value(commandKey{}) != nil {
+	} else if save != nil {
 		action = "command"
 	}
 	res, e := c.request(ctx, Request{Action: action, Offer: &q}, in)
@@ -94,6 +95,11 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		if q.Probe {
 			return repo.Snapshot{}, repo.ErrCorrupt
 		}
+		if save != nil {
+			if e = save(); e != nil {
+				return repo.Snapshot{}, e
+			}
+		}
 		if _, e = io.WriteString(out, "SAFE1"); e == nil {
 			e = send(func(v repo.Entry, r io.Reader) error { return server.WriteEntry(out, v, r) })
 		}
@@ -107,7 +113,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		reply = Reply{}
 		if e = dec.Decode(&reply); e != nil {
 			// The receiver may already have published this occurrence.
-			// A subsequent offer checks history before requesting capture.
+			// Reconcile from the receipt without requesting capture again.
 			return repo.Snapshot{}, errors.Join(engine.ErrUnconfirmed, e)
 		}
 	}
