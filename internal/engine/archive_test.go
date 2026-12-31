@@ -31,6 +31,9 @@ type archive struct {
 	fault           atomic.Pointer[http.HandlerFunc]
 }
 
+// Archive fixtures intentionally edit the active plan to inject failures.
+func (f *archive) Config() *config.Config { return f.activeConfig() }
+
 func (f *archive) deny(method, match string) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == method && strings.Contains(r.URL.Path+r.URL.Query().Get("prefix"), match) {

@@ -21,7 +21,13 @@ import (
 )
 
 func (a *App) Reload(ctx context.Context, next *config.Config) error {
-	old := a.Config()
+	fresh, e := Open(ctx, next, a.opts)
+	if e != nil {
+		return e
+	}
+	defer fresh.Close()
+	next = fresh.activeConfig()
+	old := a.activeConfig()
 	if (old.Share == nil) != (next.Share == nil) {
 		return errors.New("starting or stopping the download listener requires restart")
 	}
@@ -33,11 +39,6 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 			return errors.New("store migration required")
 		}
 	}
-	fresh, e := Open(ctx, next, a.opts)
-	if e != nil {
-		return e
-	}
-	defer fresh.Close()
 	if next.Recovery != nil {
 		if _, e = fresh.ExportRecovery(ctx); e != nil {
 			a.emit(event.Event{Kind: "recovery_failed"})
@@ -84,7 +85,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	defer stop()
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
-	c := a.Config()
+	c := a.activeConfig()
 	if e := local.Reclaim(c); e != nil {
 		return e
 	}
@@ -142,7 +143,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	beat := time.NewTicker(time.Second)
 	defer beat.Stop()
 	for {
-		c = a.Config()
+		c = a.activeConfig()
 		loc, _ := time.LoadLocation(c.Runtime.Timezone)
 		now := time.Now().In(loc)
 		if previous != c {

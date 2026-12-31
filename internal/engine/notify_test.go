@@ -107,6 +107,7 @@ func TestDeliveryOutbox(t *testing.T) {
 		t.Fatal("retry not acknowledged")
 	}
 	a.deliver(t.Context(), "removed")
+	c = a.activeConfig()
 	c.Runtime.Cache = filepath.Join(c.Runtime.State, "occupied")
 	must(t, os.WriteFile(c.Runtime.Cache, nil, 0600))
 	a.emit(event.Event{Kind: "completed"})

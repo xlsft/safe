@@ -41,6 +41,10 @@ type App struct {
 }
 
 func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {
+	if c == nil {
+		return nil, errors.New("missing configuration")
+	}
+	c = c.Clone()
 	if e := c.Validate(); e != nil {
 		return nil, e
 	}
@@ -54,8 +58,18 @@ func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {
 	life, stop := context.WithCancel(ctx)
 	return &App{cfg: c, opts: o, available: make(chan struct{}, c.Limits.Concurrency), global: limiter(c.Limits.Bandwidth), life: life, stop: stop}, nil
 }
-func (a *App) Close() error           { a.stop(); return nil }
-func (a *App) Config() *config.Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
+func (a *App) Close() error { a.stop(); return nil }
+
+// Config returns an independent snapshot. Use Reload to apply changes.
+func (a *App) Config() *config.Config { return a.activeConfig().Clone() }
+
+// activeConfig is a read-only reference. Reload replaces the entire plan.
+func (a *App) activeConfig() *config.Config {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg
+}
+
 func (a *App) resolver(c *config.Config) secret.Resolver {
 	if a.opts.Resolve != nil {
 		return a.opts.Resolve
@@ -139,7 +153,7 @@ func (a *App) repository(ctx context.Context, c *config.Config, name string, lim
 	return repo.Open(ctx, b, c.Stores[name], id)
 }
 func (a *App) Init(ctx context.Context, name string) error {
-	c := a.Config()
+	c := a.activeConfig()
 	b, id, e := a.store(ctx, c, name, nil)
 	if e != nil {
 		return e
@@ -184,7 +198,7 @@ type Recovery struct {
 }
 
 func (a *App) ExportRecovery(ctx context.Context) (string, error) {
-	c := a.Config()
+	c := a.activeConfig()
 	v := c.Recovery
 	if v == nil {
 		return "", errors.New("recovery policy missing")
@@ -253,7 +267,8 @@ func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age
 }
 
 func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Snapshot, error) {
-	r, e := a.repository(ctx, a.Config(), store, nil)
+	c := a.activeConfig()
+	r, e := a.repository(ctx, c, store, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -264,7 +279,7 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 	counts := map[string]int{}
 	for i, v := range rows {
 		counts[v.Source]++
-		s, _ := lookupSource(a.Config(), v.Source)
+		s, _ := lookupSource(c, v.Source)
 		n := s.Tags
 		if n > 0 && counts[v.Source] > n {
 			rows[i].Tag = ""
@@ -307,7 +322,7 @@ func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.S
 	return nil, s, repo.ErrMissing
 }
 func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
-	cfg := a.Config()
+	cfg := a.activeConfig()
 	if strings.Contains(ref, "@") {
 		name, _, e := repo.Split(ref)
 		if e != nil {
@@ -339,7 +354,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if name == "" || prefix != "" && !strings.HasSuffix(prefix, "/") {
 		return errors.New("invalid destination")
 	}
-	c := a.Config()
+	c := a.activeConfig()
 	dst := config.S3{Profile: "default", Bucket: name, Prefix: prefix}
 	for _, st := range c.Stores {
 		if config.Overlap(dst, st.S3) {
