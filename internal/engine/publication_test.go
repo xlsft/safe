@@ -199,3 +199,28 @@ func TestLostReceiptAckAfterCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewRefreshesHistoryMetrics(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("x"), 0600))
+	for _, approve := range []bool{false, true} {
+		held, err := f.Run(ctx, "web")
+		if !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		must(t, f.Review(ctx, "web", held.ID, approve))
+		rr := httptest.NewRecorder()
+		f.Metrics().ServeHTTP(rr, httptest.NewRequest("GET", "/metrics", nil))
+		want := "0"
+		if approve {
+			want = "1"
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, "safe_holds{source=\"web\"} 0\n") ||
+			!strings.Contains(body, "safe_snapshots{source=\"web\"} "+want+"\n") ||
+			approve == strings.Contains(body, "safe_backup_last_success_timestamp_seconds{source=\"web\"} 0\n") {
+			t.Fatalf("stale metrics after approve=%v: %s", approve, body)
+		}
+	}
+}

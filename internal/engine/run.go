@@ -377,9 +377,12 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		}
 		return a.mu.RUnlock, nil
 	})
-	if e != nil || !approve {
+	if e != nil {
 		return e
 	}
-	_, _, _, e = checkedHistory(ctx, c, r, source)
+	rows, held, _, e := checkedHistory(ctx, c, r, source)
+	if e == nil {
+		a.metrics.history(source, rows, len(held))
+	}
 	return e
 }
