@@ -255,6 +255,21 @@ const (
 	defaultACL = "system.posix_acl_default"
 )
 
+// FileMode stores the special permission bits above the Unix mode bits.
+func symlinkMode(mode os.FileMode) uint32 {
+	bits := uint32(mode.Perm())
+	if mode&os.ModeSetuid != 0 {
+		bits |= unix.S_ISUID
+	}
+	if mode&os.ModeSetgid != 0 {
+		bits |= unix.S_ISGID
+	}
+	if mode&os.ModeSticky != 0 {
+		bits |= unix.S_ISVTX
+	}
+	return bits
+}
+
 func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
 		return errors.New("restore requires a fresh absolute directory")
@@ -299,8 +314,8 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 			defer parent.Close()
 			if runtime.GOOS == "darwin" {
-				mode := os.FileMode(v.Mode).Perm()
-				if err := unix.Fchmodat(int(parent.Fd()), filepath.Base(name), uint32(mode), unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				mode := symlinkMode(os.FileMode(v.Mode))
+				if err := unix.Fchmodat(int(parent.Fd()), filepath.Base(name), mode, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 					return fmt.Errorf("restore symlink mode %04o for %q: %w", mode, name, err)
 				}
 			}
@@ -372,7 +387,7 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 		case "symlink":
 			// Ordinary Linux symlinks always have mode 0777.
-			if mode := os.FileMode(v.Mode).Perm(); runtime.GOOS == "linux" && mode != 0777 {
+			if mode := symlinkMode(os.FileMode(v.Mode)); runtime.GOOS == "linux" && mode != 0777 {
 				return fmt.Errorf("cannot restore symlink mode %04o for %q on Linux", mode, name)
 			}
 			if e := r.Symlink(string(v.Link), name); e != nil {

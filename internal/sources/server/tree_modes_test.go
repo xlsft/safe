@@ -35,3 +35,11 @@ func TestRestoreSymlinkMode(t *testing.T) {
 		t.Errorf("modified external target mode to %o", info.Mode().Perm())
 	}
 }
+
+func TestSymlinkModeBits(t *testing.T) {
+	for flag, bits := range map[os.FileMode]uint32{os.ModeSetuid: 04000, os.ModeSetgid: 02000, os.ModeSticky: 01000} {
+		if got := symlinkMode(os.ModeSymlink | flag | 0777); got != bits|0777 {
+			t.Errorf("mode for %s: got %04o, want %04o", flag, got, bits|0777)
+		}
+	}
+}
