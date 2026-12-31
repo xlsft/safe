@@ -365,6 +365,11 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 			return errors.New("destination overlaps archive")
 		}
 	}
+	for name, src := range c.Sources {
+		if src.S3 != nil && overlapsSource(dst, *src.S3) {
+			return fmt.Errorf("destination overlaps source %q", name)
+		}
+	}
 	b, e := s3target.New(ctx, dst, a.resolver(c))
 	if e != nil {
 		return e
@@ -373,4 +378,22 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 		return e
 	}
 	return r.Each(ctx, s, func(v repo.Entry, rd io.Reader) error { return b.Restore(ctx, v, rd, s.Prefix) })
+}
+
+// A restore prefix can contain an included subtree even when the prefix
+// itself is outside the selection. Masked includes do not count.
+func overlapsSource(dst, src config.S3) bool {
+	if dst.Bucket != src.Bucket {
+		return false
+	}
+	if strings.HasPrefix(src.Prefix, dst.Prefix) || src.Select(dst.Prefix) {
+		return true
+	}
+	for _, include := range src.Include {
+		key := src.Prefix + include
+		if strings.HasPrefix(key, dst.Prefix) && src.Select(key) {
+			return true
+		}
+	}
+	return false
 }
