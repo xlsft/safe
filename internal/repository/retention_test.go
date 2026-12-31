@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"github.com/xlsft/safe/config"
 	"strings"
 	"testing"
@@ -48,4 +49,55 @@ func TestPruneRechecksPayloadBeforeRetirementAndDeletion(t *testing.T) {
 	m[key][0] ^= 1
 	failed(t, r.Collect(ctx, 0))
 	must(t, r.Check(ctx, older, 0, 1))
+}
+
+type interruptedDeletion struct {
+	memory
+	attempts int
+}
+
+func (m *interruptedDeletion) Delete(ctx context.Context, key string) error {
+	m.attempts++
+	if m.attempts == 2 {
+		return outage
+	}
+	return m.memory.Delete(ctx, key)
+}
+
+func TestCollectRetriesOnlyUnfinishedDeletes(t *testing.T) {
+	ctx := t.Context()
+	r, m := fresh(t)
+	s := publish(t, r, capture(t, r, "web", "first", "second"), "")
+	must(t, r.Retire(ctx, []Snapshot{s}, []Snapshot{s}))
+	storage := &interruptedDeletion{memory: m}
+	r.Storage = storage
+	failed(t, r.Collect(ctx, 0))
+	must(t, r.Collect(ctx, 0))
+	must(t, r.Collect(ctx, 0))
+	if storage.attempts != 3 {
+		t.Fatalf("expected two deletions and one retry, got %d requests", storage.attempts)
+	}
+}
+
+func TestCollectionCheckpointAfterSuccess(t *testing.T) {
+	ctx := t.Context()
+	r, m := fresh(t)
+	s := publish(t, r, capture(t, r, "web", "contents"), "")
+	must(t, r.Retire(ctx, []Snapshot{s}, []Snapshot{s}))
+	for _, fault := range []brokenStore{
+		{m, "get", "/collected/"},
+		{m, "get", "/manifests/"},
+		{m, "head", "/blocks/"},
+		{m, "create", "/collected/"},
+	} {
+		r.Storage = fault
+		failed(t, r.Collect(ctx, 0))
+		if _, exists := m[r.record(s, "collected")]; exists {
+			t.Fatal("marked an incomplete batch as collected")
+		}
+	}
+	r.Storage = m
+	must(t, r.Collect(ctx, 0))
+	r.Storage = brokenStore{m, "get", "/manifests/"}
+	must(t, r.Collect(ctx, 0))
 }

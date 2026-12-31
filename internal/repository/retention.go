@@ -138,8 +138,13 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 	}
 	checked := false
 	candidates := map[string]bool{}
+	type receipt struct {
+		key string
+		id  []byte
+	}
+	var completed []receipt
 	sweep := func() error {
-		if len(candidates) == 0 {
+		if len(candidates) == 0 && len(completed) == 0 {
 			return nil
 		}
 		for _, s := range live {
@@ -156,10 +161,24 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			checked = true
 		}
 		for k := range candidates {
+			// An earlier attempt may have stopped partway through this batch.
+			if e := r.Storage.Head(ctx, k); errors.Is(e, ErrMissing) {
+				continue
+			} else if e != nil {
+				return e
+			}
 			if e := r.Storage.Delete(ctx, k); e != nil {
 				return e
 			}
 		}
+		// A snapshot shared with a live receipt will be reconsidered
+		// through that receipt when it too is retired.
+		for _, done := range completed {
+			if e := r.put(ctx, done.key, done.id); e != nil {
+				return e
+			}
+		}
+		completed = completed[:0]
 		clear(candidates)
 		return nil
 	}
@@ -171,6 +190,15 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		if e != nil {
 			return e
 		}
+		done := strings.Replace(k, "/retired/", "/collected/", 1)
+		if previous, e := r.get(ctx, done, 256); e == nil {
+			if string(previous) != string(id) {
+				return ErrCorrupt
+			}
+			return nil
+		} else if !errors.Is(e, ErrMissing) {
+			return e
+		}
 		key := strings.Replace(k, "/retired/", "/commits/", 1)
 		b, e := r.get(ctx, key, maxMeta)
 		if e != nil {
@@ -180,7 +208,7 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		if json.Unmarshal(b, &s) != nil || s.ID != string(id) || r.record(s, "retired") != k {
 			return ErrCorrupt
 		}
-		return r.Refs(ctx, s, func(key string) error {
+		e = r.Refs(ctx, s, func(key string) error {
 			if strings.Contains(key, "/blocks/") {
 				candidates[key] = true
 			}
@@ -189,6 +217,14 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			}
 			return nil
 		})
+		if e != nil {
+			return e
+		}
+		completed = append(completed, receipt{done, id})
+		if len(completed) >= 4096 {
+			return sweep()
+		}
+		return nil
 	})
 	if e != nil {
 		return e
