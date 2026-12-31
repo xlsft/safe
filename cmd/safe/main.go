@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"syscall"
 
 	"filippo.io/age"
@@ -109,6 +111,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	fs.StringVar(&nf.profile, "network", "", "network profile")
 	fs.StringVar(&nf.access, "access", "30d", "membership lifetime")
 	fs.BoolVar(&nf.remote, "remote", false, "use selected network")
+	if command == "revoke" {
+		args = revokeArgs(fs, args)
+	}
 	var pos []string
 	for len(args) > 0 {
 		if e := fs.Parse(args); e != nil {
@@ -282,4 +287,26 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return errors.New("unknown command, run safe help")
 	}
+}
+
+// Issued grant IDs are 12 bytes encoded as 16 unpadded base64url characters.
+// Protect a leading dash with the same separator as an explicit "revoke -- ID".
+func revokeArgs(fs *flag.FlagSet, args []string) []string {
+	dashID := regexp.MustCompile(`^-[A-Za-z0-9_-]{15}$`)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") {
+			break
+		}
+		if dashID.MatchString(arg) {
+			return slices.Insert(slices.Clip(args), i, "--")
+		}
+		// Skip separate flag values, which may themselves look like IDs.
+		if f := fs.Lookup(strings.TrimLeft(arg, "-")); f != nil {
+			if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				i++
+			}
+		}
+	}
+	return args
 }
