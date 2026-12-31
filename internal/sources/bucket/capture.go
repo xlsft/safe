@@ -40,7 +40,12 @@ func Capture(ctx context.Context, c *s3client.Client, add func(repo.Entry, io.Re
 			return errors.New("source changed during capture")
 		}
 		headers := map[string]string{}
-		for key, p := range map[string]*string{"type": o.ContentType, "disposition": o.ContentDisposition, "encoding": o.ContentEncoding, "language": o.ContentLanguage, "cache": o.CacheControl} {
+		for key, p := range map[string]*string{
+			"type": o.ContentType, "disposition": o.ContentDisposition,
+			"encoding": o.ContentEncoding, "language": o.ContentLanguage,
+			"cache": o.CacheControl, "expires": o.ExpiresString,
+			"redirect": o.WebsiteRedirectLocation,
+		} {
 			if p != nil {
 				headers[key] = *p
 			}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,7 +24,12 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
+// ErrUnconfirmed means the sender lost the reply after sending a complete capture.
+// Only the receiver can determine whether the snapshot was published.
+var ErrUnconfirmed = errors.New("receiver publication unconfirmed")
+
 var ErrHeld = errors.New("snapshot on hold")
+var errCleanup = errors.New("cleanup")
 
 type Plan struct {
 	Source, Store, Repository string
@@ -57,7 +63,12 @@ func selection(s config.Source) string {
 		v = []any{b.Profile, b.Bucket, b.Prefix, b.Include, b.Exclude}
 	} else {
 		b := s.Server
-		v = []any{b.Host, b.Port, b.Root, b.Include, b.Exclude}
+		// Keep the existing user@host fingerprint for both SSH login forms.
+		host := b.Host
+		if b.User != "" {
+			host = b.User + "@" + host
+		}
+		v = []any{host, b.Port, b.Root, b.Include, b.Exclude}
 	}
 	raw, _ := json.Marshal(v)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
@@ -68,6 +79,18 @@ func (a *App) Run(ctx context.Context, name string) (repo.Snapshot, error) {
 func (a *App) run(ctx context.Context, name, run string) (repo.Snapshot, error) {
 	return a.execute(ctx, name, run, nil)
 }
+
+func (a *App) acquireWorker(ctx context.Context) error {
+	select {
+	case a.available <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.life.Done():
+		return a.life.Err()
+	}
+}
+
 func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap repo.Snapshot, err error) {
 	c := a.Config()
 	s, ok := c.Sources[name]
@@ -77,13 +100,8 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if !ok {
 		return snap, errors.New("unknown source")
 	}
-	select {
-	case a.available <- struct{}{}:
-		defer func() { <-a.available }()
-	case <-ctx.Done():
-		return snap, ctx.Err()
-	case <-a.life.Done():
-		return snap, a.life.Err()
+	if err := a.acquireWorker(ctx); err != nil {
+		return snap, err
 	}
 	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
@@ -93,6 +111,14 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	defer stop()
 	start := time.Now()
 	defer func() {
+		<-a.available // A synchronous completion callback may start the next operation.
+		if errors.Is(err, local.ErrBusy) || errors.Is(err, ErrUnconfirmed) {
+			// Neither a lock conflict nor a lost reply establishes a terminal result.
+			return
+		}
+		if errors.Is(err, errCleanup) {
+			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
+		}
 		a.metrics.run(name, snap, err, start)
 		kind := "completed"
 		if err != nil {
@@ -101,7 +127,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, ErrHeld) {
 			kind = "held"
 		}
-		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.Bytes, Reason: snap.Reason})
+		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -215,14 +241,12 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 }
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
 	v := *s.Server
+	// Reject a known private root before hooks. Resolve mount and link
+	// targets again after preparation to account for changes on disk.
 	if v.Local {
-		v.Exclude = append([]string(nil), v.Exclude...)
-		for _, d := range []string{c.Runtime.State, c.Runtime.Cache, c.Keychain.File, c.Keychain.Identity} {
-			if config.Inside(v.Root, d) {
+		for _, p := range append(secret.Paths(c), c.Runtime.State, c.Runtime.Cache) {
+			if p != "" && config.Inside(v.Root, p) {
 				return fmt.Errorf("refusing to capture private Safe path %s", v.Root)
-			}
-			if config.Inside(d, v.Root) {
-				v.Exclude = append(v.Exclude, "/"+strings.TrimPrefix(strings.TrimPrefix(d, v.Root), "/"))
 			}
 		}
 	}
@@ -244,13 +268,18 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 				e = os.Remove(journal)
 			}
 			if e != nil {
-				a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
-				err = errors.Join(err, fmt.Errorf("cleanup: %w", e))
+				err = errors.Join(err, fmt.Errorf("%w: %w", errCleanup, e))
 			}
 		}()
 	}
 	if e := access.Hook(ctx, v.Hooks.Before); e != nil {
 		return fmt.Errorf("before: %w", e)
+	}
+	// A before hook may mount the source. Resolve it only once the tree exists.
+	if v.Local {
+		if err := excludePrivate(c, &access); err != nil {
+			return err
+		}
 	}
 	return access.Capture(ctx, add)
 }
@@ -274,7 +303,7 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 		return e
 	}
 	var old config.Server
-	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || fmt.Sprint(old.Hooks.After) != fmt.Sprint(s.Server.Hooks.After) {
+	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || !slices.Equal(old.Hooks.After, s.Server.Hooks.After) {
 		return errors.New("cleanup configuration changed: manual review required")
 	}
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}

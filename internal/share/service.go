@@ -35,6 +35,7 @@ type Info struct {
 	ID, Source, Snapshot, Path string
 	Expires                    time.Time
 	Size                       int64
+	Omitted                    engine.Omissions
 	Claimed                    bool
 }
 type Issued struct {
@@ -116,7 +117,11 @@ func (s *Service) Issue(ctx context.Context, q Request, owner string, until time
 		return Issued{}, e
 	}
 	tok, code := random(32), random(16)
-	g := &grant{owner: owner, info: Info{ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path, Size: x.Size, Expires: time.Now().UTC().Add(ttl)}, data: x, token: digest(tok), code: digest(code)}
+	info := Info{
+		ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path,
+		Size: x.Size, Omitted: x.Omitted, Expires: time.Now().UTC().Add(ttl),
+	}
+	g := &grant{owner: owner, info: info, data: x, token: digest(tok), code: digest(code)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !until.IsZero() && until.Before(g.info.Expires) {
@@ -236,6 +241,14 @@ func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 func parseRange(header string, size int64) (int64, int64, error) {
 	if header == "" {
 		return 0, size, nil
+	}
+	if suffix, ok := strings.CutPrefix(header, "bytes=-"); ok {
+		n, err := strconv.ParseUint(suffix, 10, 63)
+		if err != nil || n == 0 || size <= 0 {
+			return 0, 0, errors.New("invalid range")
+		}
+		length := min(int64(n), size)
+		return size - length, length, nil
 	}
 	a, b, ok := strings.Cut(strings.TrimPrefix(header, "bytes="), "-")
 	start, err := strconv.ParseInt(a, 10, 64)

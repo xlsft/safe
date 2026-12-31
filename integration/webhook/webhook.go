@@ -6,12 +6,33 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/xlsft/safe/event"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xlsft/safe/event"
 )
+
+// Rejection carries a provider's minimum retry delay without disclosing its response.
+type Rejection struct {
+	RetryAfter time.Duration
+}
+
+func (*Rejection) Error() string { return "integration rejected event" }
+
+func retryAfter(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil && seconds <= uint64(math.MaxInt64/time.Second) {
+		return time.Duration(seconds) * time.Second
+	}
+	if until, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(until))
+	}
+	return 0
+}
 
 func Post(ctx context.Context, endpoint, token string, data any) error {
 	u, e := url.Parse(endpoint)
@@ -39,7 +60,7 @@ func Post(ctx context.Context, endpoint, token string, data any) error {
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return errors.New("integration rejected event")
+		return &Rejection{RetryAfter: retryAfter(res.Header.Get("Retry-After"))}
 	}
 	return nil
 }

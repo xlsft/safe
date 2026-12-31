@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/sources/server"
+	"github.com/xlsft/safe/internal/state"
 )
 
 func (c *Client) request(ctx context.Context, q Request, body io.Reader) (*http.Response, error) {
@@ -31,6 +33,8 @@ func check(out Reply, e error) (Reply, error) {
 	switch out.Error {
 	case "":
 		return out, nil
+	case "busy":
+		return out, state.ErrBusy
 	case "held":
 		return out, engine.ErrHeld
 	case denied.Error():
@@ -84,7 +88,11 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 			return repo.Snapshot{}, e
 		}
 		reply = Reply{}
-		e = dec.Decode(&reply)
+		if e = dec.Decode(&reply); e != nil {
+			// The receiver may already have published this occurrence.
+			// A subsequent offer checks history before requesting capture.
+			return repo.Snapshot{}, errors.Join(engine.ErrUnconfirmed, e)
+		}
 	}
 	reply, e = check(reply, e)
 	if reply.Snapshot == nil {
@@ -128,5 +136,20 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w
 			return add(v, r)
 		})
 	})
+	// The registry and receiver share a process. Record a published result
+	// before sending it so a lost response cannot turn it into a failure.
+	// If this write fails, the sender acknowledgement or replay can repair it.
+	if snap.Run == q.Run && (e == nil || errors.Is(e, engine.ErrHeld)) {
+		result := "completed"
+		if e != nil {
+			result = "held"
+		}
+		h.Lock()
+		err := h.finishLocked(m.Name+"/"+q.Source, q.Run, result)
+		h.Unlock()
+		if err != nil {
+			slog.Warn("could not record published network command")
+		}
+	}
 	return Reply{Snapshot: &snap}, e
 }

@@ -72,7 +72,7 @@ type invitation struct {
 }
 type Job struct {
 	ID, Issuer, Result string
-	Expires            time.Time
+	Expires, RunUntil  time.Time
 }
 type registry struct {
 	Network string
@@ -104,6 +104,9 @@ func openRegistry(path string) (*registryFile, error) {
 func (r *registryFile) update(fn func(*registry) error) error {
 	r.Lock()
 	defer r.Unlock()
+	return r.updateLocked(fn)
+}
+func (r *registryFile) updateLocked(fn func(*registry) error) error {
 	d := r.data
 	d.Members = maps.Clone(d.Members)
 	d.Invites = maps.Clone(d.Invites)
@@ -114,10 +117,8 @@ func (r *registryFile) update(fn func(*registry) error) error {
 			delete(d.Invites, k)
 		}
 	}
-	for k, j := range d.Jobs {
-		if j.Result == "" && !now.Before(j.Expires) {
-			delete(d.Jobs, k)
-		}
+	for k := range d.Jobs {
+		d.Jobs[k] = d.job(k)
 	}
 	if e := fn(&d); e != nil {
 		return e
@@ -161,6 +162,20 @@ func (r *registryFile) start(ctx context.Context, id string) (context.Context, M
 	}
 	r.live[id][&cancel] = true
 	return child, m, func() { cancel(); r.Lock(); defer r.Unlock(); delete(r.live[id], &cancel) }, nil
+}
+
+// job evaluates pending authority at the time of use, including on read-only
+// polls and status requests between registry mutations.
+func (d registry) job(source string) Job {
+	j := d.Jobs[source]
+	deadline := j.Expires
+	if !j.RunUntil.IsZero() {
+		deadline = j.RunUntil
+	}
+	if j.ID != "" && j.Result == "" && (!time.Now().Before(deadline) || !d.actor(j.Issuer).can("run", source)) {
+		j.Result = "expired"
+	}
+	return j
 }
 func (d registry) actor(id string) Member {
 	if id == "" {

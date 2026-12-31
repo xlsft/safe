@@ -126,6 +126,27 @@ sources:
 	return f
 }
 
+// Load a variant through the same YAML path an operator would use.
+func (f *archive) plan(t *testing.T, edit func(string) string) *config.Config {
+	t.Helper()
+	raw, e := os.ReadFile(f.dir + "/safe.yaml")
+	must(t, e)
+	path := f.dir + "/variant.yaml"
+	must(t, os.WriteFile(path, []byte(edit(string(raw))), 0600))
+	c, e := config.Load(path)
+	must(t, e)
+	return c
+}
+
+func (f *archive) extraStore(t *testing.T, prefix string) *config.Config {
+	t.Helper()
+	return f.plan(t, func(plan string) string {
+		store := plan[strings.Index(plan, "  archive:"):strings.Index(plan, "recovery:")]
+		extra := strings.Replace(strings.Replace(store, "archive:", "extra:", 1), "backup/", "extra/", 1)
+		return strings.Replace(plan, store, strings.Replace(store, "backup/", prefix, 1)+extra, 1)
+	})
+}
+
 func TestRecoverOnFreshMachine(t *testing.T) {
 	f := newArchive(t)
 	ctx, c := t.Context(), f.Config()
@@ -241,8 +262,9 @@ func TestCancelledWait(t *testing.T) {
 func TestNetworkRecoveryIsOffline(t *testing.T) {
 	f := newArchive(t)
 	c := f.Config()
-	c.Node = &config.Node{Name: "vault"}
-	c.Receive = map[string]config.Receiver{"main": {To: "archive", Allow: []string{"web/system", "other/tree"}}}
+	*c = *f.plan(t, func(plan string) string {
+		return plan + "node: {name: vault, listen: ':8000'}\nreceive: {main: {to: archive, allow: [web/system, other/tree]}}\n"
+	})
 	_, e := networkInventory(c)
 	must(t, e)
 	file := filepath.Join(c.Runtime.State, "network", "registry.json")
@@ -268,4 +290,114 @@ func TestNetworkRecoveryIsOffline(t *testing.T) {
 	must(t, os.Chmod(file, 0644))
 	_, e = networkInventory(c)
 	reject(t, e)
+}
+
+func TestRecoveryRecipientBinding(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	replacement, e := age.GenerateX25519Identity()
+	must(t, e)
+	var writes atomic.Int32
+	count := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/recovery/") {
+			writes.Add(1)
+		}
+	})
+	f.fault.Store(&count)
+	for _, tc := range []struct {
+		id   *age.X25519Identity
+		want string
+	}{{f.online, "independent recovery identity"}, {replacement, "recipient changed"}} {
+		must(t, os.WriteFile(c.Recovery.Recipient, []byte(tc.id.Recipient().String()), 0600))
+		key, e := f.ExportRecovery(ctx)
+		if e == nil || !strings.Contains(e.Error(), tc.want) || key != "" {
+			t.Fatalf("unexpected export %q: %v", key, e)
+		}
+	}
+	must(t, os.WriteFile(c.Recovery.Recipient, []byte(f.offline.Recipient().String()), 0600))
+	must(t, os.WriteFile(f.dir+"/key", []byte(f.offline.String()), 0600))
+	_, e = f.ExportRecovery(ctx)
+	reject(t, e)
+	must(t, os.WriteFile(f.dir+"/key", []byte(f.online.String()), 0600))
+	// An extra store with no offline recipient must block the whole export.
+	initial := *c
+	*c = *f.extraStore(t, "backup/")
+	st := c.Stores["extra"]
+	b, id, e := f.store(ctx, c, "extra", nil)
+	must(t, e)
+	must(t, repository.Init(ctx, b, st, id.Recipient()))
+	if _, e = f.ExportRecovery(ctx); e == nil || !strings.Contains(e.Error(), "without recovery") || writes.Load() != 0 {
+		t.Fatalf("unexpected export for unbound store: %v, writes=%d", e, writes.Load())
+	}
+	*c = initial
+	_, e = f.ExportRecovery(ctx)
+	must(t, e)
+}
+
+func TestRecoveryInitPreflight(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	*c = *f.extraStore(t, "pending/")
+	var writes atomic.Int32
+	count := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/pending/") {
+			writes.Add(1)
+		}
+	})
+	f.fault.Store(&count)
+	failed := func() {
+		t.Helper()
+		if e := f.Init(ctx, "archive"); e == nil || !strings.Contains(e.Error(), "prepare recovery") || writes.Load() != 0 {
+			t.Fatalf("preflight: %v, writes=%d", e, writes.Load())
+		}
+	}
+	failed()
+	must(t, f.Init(ctx, "extra"))
+	key := c.Keychain.Identity
+	must(t, os.Rename(key, key+".saved"))
+	failed()
+	must(t, os.Rename(key+".saved", key))
+	must(t, f.Init(ctx, "archive"))
+	if writes.Load() != 3 {
+		t.Fatalf("want envelope, descriptor and bundle, got %d writes", writes.Load())
+	}
+}
+
+func TestRecoveryInitPublicationFailure(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	*c = *f.plan(t, func(plan string) string { return strings.Replace(plan, "backup/", "pending/", 1) })
+	f.deny("PUT", "/recovery/")
+	if e := f.Init(ctx, "archive"); e == nil || !strings.Contains(e.Error(), "created") || !strings.Contains(e.Error(), "safe recovery-export") {
+		t.Fatalf("missing continuation instructions: %v", e)
+	}
+	f.fault.Store(nil)
+	before, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	_, e = f.ExportRecovery(ctx)
+	must(t, e)
+	after, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	if before.ID != after.ID {
+		t.Fatal("replaced repository during retry")
+	}
+}
+
+func TestRecoveryRejectsMissingOrStaleEmbeddedPlan(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	original := *c
+	for _, tc := range []struct {
+		name   string
+		config config.Config
+	}{
+		{"complete YAML", config.Config{Stores: c.Stores, Sources: c.Sources, Recovery: c.Recovery, Runtime: c.Runtime, Keychain: c.Keychain, Limits: c.Limits}},
+		{"stale", original},
+	} {
+		*c = tc.config
+		c.Limits.Concurrency++
+		if key, e := f.ExportRecovery(ctx); key != "" || e == nil || !strings.Contains(e.Error(), tc.name) {
+			t.Fatalf("unexpected result for %s: %q, %v", tc.name, key, e)
+		}
+	}
 }

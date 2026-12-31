@@ -16,6 +16,11 @@ export PATH="$stage:$PATH"
 bash install.sh
 bash install.sh
 [[ $("$INSTALL_DIR/safe" version) == "$version" ]]
+mkdir "$stage/unpacked"
+tar -xzf "$FIXTURE/safe_${version#v}_linux_amd64.tar.gz" -C "$stage/unpacked" examples
+for plan in fleet/safe network/vault network/gitlab; do
+    "$INSTALL_DIR/safe" validate -c "$stage/unpacked/examples/$plan.yaml" >/dev/null
+done
 cp "$INSTALL_DIR/safe" "$stage/before"
 if CORRUPT=1 bash install.sh 2>"$stage/error"; then
     echo "Accepted a corrupt archive" >&2

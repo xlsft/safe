@@ -37,8 +37,16 @@ cmp /source/tree/large /output/recovered/large
 df -h /small
 # A non-root worker cannot restore the owner of a root-owned source mount.
 sed -i 's|root: /source/tree}|root: /source, exclude: [/tree]}|;s|  local:|  mount:|' safe.yaml
-safe run mount
-if safe restore archive mount@latest --into /output/foreign 2>/small/failure; then
+if safe run mount > /small/empty; then
+  echo 'empty selection unexpectedly published' >&2
+  exit 1
+fi
+grep -q '"Reason":"empty"' /small/empty
+# Keep the mount owner test independent of the empty-tree guard.
+sed -i 's|  mount:|  ownership:|' safe.yaml
+printf 'owner test' > /source/marker
+safe run ownership
+if safe restore archive ownership@latest --into /output/foreign 2>/small/failure; then
   echo 'expected restoring a foreign owner to fail' >&2
   exit 1
 fi

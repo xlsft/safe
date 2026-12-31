@@ -17,14 +17,27 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
-type verification struct {
-	ID            string
-	Parts, Cursor int
-	Rows          []repo.Snapshot
-	Failed        bool
+func (a *App) Verify(ctx context.Context, name string, full bool) error {
+	return a.verify(ctx, name, full, 0)
 }
 
-func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
+func (a *App) verify(ctx context.Context, name string, full bool, timeout time.Duration) (err error) {
+	if err := a.acquireWorker(ctx); err != nil {
+		return err
+	}
+	var terminal string
+	defer func() {
+		<-a.available
+		if terminal != "" {
+			a.emit(event.Event{Kind: terminal, Store: name})
+		}
+	}()
+	// Scheduled verification gets its full budget once a worker is available.
+	if timeout > 0 {
+		bounded, done := context.WithTimeout(ctx, timeout)
+		defer done()
+		ctx = bounded
+	}
 	c := a.Config()
 	ctx = s3client.WithRetries(ctx, *c.Limits.Retries)
 	v, ok := c.Stores[name]
@@ -36,20 +49,9 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		return e
 	}
 	defer release()
-	r, e := a.repository(ctx, c, name, nil)
-	if e != nil {
-		return e
-	}
 	path := filepath.Join(c.Runtime.State, "verify-"+name+".json")
 	var state verification
-	if b, e := secret.File(path, true); e == nil {
-		if json.Unmarshal(b, &state) != nil || state.ID != r.ID {
-			return errors.New("invalid verification journal")
-		}
-	} else if !os.IsNotExist(e) {
-		return e
-	}
-	failed := state.Failed
+	var failed bool
 	parts := 1
 	if !full && v.Verify != nil {
 		parts = v.Verify.Parts
@@ -63,22 +65,78 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 			a.metrics.record(fmt.Sprintf("safe_verify_last_success_timestamp_seconds{store=%q,scope=%q}", name, scope), float64(time.Now().Unix()), false)
 		}
 		if err != nil {
-			a.emit(event.Event{Kind: "verify_failed", Store: name})
+			terminal = "verify_failed"
 		} else if failed && parts == 1 {
-			a.emit(event.Event{Kind: "verify_recovered", Store: name})
+			terminal = "verify_recovered"
 		}
 	}()
-	save := func() error {
-		b, e := json.Marshal(state)
-		if e != nil {
+	if e := checkJournalPath(c, path); e != nil {
+		return e
+	}
+	if e := prepareVerification(path); e != nil {
+		return e
+	}
+	marker := verificationBase(path) + ".failed"
+	if e := checkJournalPath(c, marker); e != nil {
+		return e
+	}
+	if b, e := secret.File(path, true); e == nil {
+		if json.Unmarshal(b, &state) != nil {
+			return errors.New("invalid verification journal")
+		}
+	} else if !os.IsNotExist(e) {
+		// Older versions could write a journal too large to reopen.
+		// Only a fresh full scan can replace such a private journal.
+		info, statErr := os.Lstat(path)
+		if parts != 1 || statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() <= journalLimit {
 			return e
 		}
-		return local.Write(c, path, b, false)
+		state.Failed = true
 	}
-	state.ID = r.ID
+	// A crash can leave both the failed cursor and its replacement.
+	if b, err := secret.File(marker, true); err == nil {
+		var old verification
+		if json.Unmarshal(b, &old) != nil || old.ID == "" {
+			return errors.New("invalid verification fallback")
+		}
+		state.Failed = true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	// Reclaim abandoned writes before reserving space even for the failure flag.
+	cleanupErr := reclaimPages(c, path, state.Generation)
+	failed = state.Failed
+	// A full check never resumes inline rows. Do not re-encode an older
+	// inventory merely to set the failure flag: it may exceed today's budget.
+	if parts == 1 {
+		state.Rows = nil
+	}
+	// Invalidate the previous success before the first repository request.
 	state.Failed = true
-	if e = save(); e != nil {
+	if e = state.save(c, path); e != nil {
+		if !failed && state.ID != "" {
+			// Rename needs no second copy of the journal. Its presence
+			// preserves the full-check requirement across restarts.
+			if moveErr := os.Rename(path, marker); moveErr != nil {
+				return errors.Join(e, moveErr, os.Remove(path))
+			}
+		}
 		return e
+	}
+	if failed {
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if cleanupErr != nil {
+		return cleanupErr
+	}
+	r, e := a.repository(ctx, c, name, nil)
+	if e != nil {
+		return e
+	}
+	if state.ID != "" && state.ID != r.ID {
+		return errors.New("invalid verification journal")
 	}
 	rows, e := r.History(ctx, "", false)
 	if e != nil {
@@ -89,19 +147,31 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 		return e
 	}
 	rows = append(rows, held...)
-	if parts == 1 || state.Parts != parts || state.Rows == nil {
-		state = verification{ID: r.ID, Parts: parts, Rows: rows, Failed: failed}
+	if rows == nil {
+		rows = []repo.Snapshot{}
 	}
-	state.Failed = true
-	if e = save(); e != nil {
-		return e
-	}
-	if parts > 1 {
-		if e = r.CheckMany(ctx, rows, 0, 0); e != nil {
-			return e
+	active := state.Generation
+	if parts == 1 || state.Parts != parts || state.Rows == nil && len(state.Pages) == 0 || state.Inventory == "" {
+		state = verification{ID: r.ID, Parts: parts, Inventory: inventory(rows, nil), Failed: true}
+		if parts > 1 {
+			if e = state.freeze(c, path, rows); e != nil {
+				return errors.Join(e, reclaimPages(c, path, active))
+			}
+			if e = state.save(c, path); e != nil {
+				// The rename may have succeeded before a directory sync error.
+				// Re-read the committed generation on the next attempt.
+				return e
+			}
 		}
 	}
-	if e = r.CheckMany(ctx, state.Rows, state.Cursor, parts); e != nil {
+	if parts == 1 {
+		e = r.CheckMany(ctx, rows, 0, 1)
+	} else if e = r.CheckMany(ctx, rows, 0, 0); e == nil {
+		e = state.eachPage(path, func(page []repo.Snapshot) error {
+			return r.CheckMany(ctx, page, state.Cursor, parts)
+		})
+	}
+	if e != nil {
 		return e
 	}
 	state.Failed = failed && parts > 1
@@ -109,9 +179,20 @@ func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
 	if state.Cursor >= parts {
 		state.Cursor = 0
 		state.Rows = nil
+		state.Pages = nil
+		state.Generation = ""
 	}
-	return save()
+	if e = state.save(c, path); e != nil {
+		return e
+	}
+	if active != "" && active != state.Generation {
+		// The new cursor is durable. Retry cleanup on the next invocation
+		// if old pages cannot be removed now.
+		_ = reclaimPages(c, path, state.Generation)
+	}
+	return nil
 }
+
 func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret, apply bool) ([]repo.Snapshot, error) {
 	c := a.Config()
 	store, ok := c.Stores[name]
@@ -123,27 +204,29 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		return nil, e
 	}
 	defer release()
-	verified := ""
+	var st verification
+	path := filepath.Join(c.Runtime.State, "verify-"+name+".json")
 	if apply {
 		if maintenance == (config.Secret{}) || maintenance == store.S3.Credentials {
 			return nil, errors.New("separate maintenance credentials required")
+		}
+		if _, err := os.Lstat(verificationBase(path) + ".failed"); !os.IsNotExist(err) {
+			return nil, errors.New("resolve verification failure before pruning")
 		}
 		store.S3.Credentials = maintenance
 		clone := *c
 		clone.Stores = map[string]config.Store{name: store}
 		c = &clone
-		var st verification
-		b, e := secret.File(filepath.Join(c.Runtime.State, "verify-"+name+".json"), true)
-		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 {
+		b, e := secret.File(path, true)
+		if e != nil || json.Unmarshal(b, &st) != nil || st.Failed || st.Cursor != 0 || st.Rows != nil || len(st.Pages) != 0 || st.Inventory == "" {
 			return nil, errors.New("complete a healthy verification cycle before pruning")
 		}
-		verified = st.ID
 	}
 	r, e := a.repository(ctx, c, name, nil)
 	if e != nil {
 		return nil, e
 	}
-	if apply && r.ID != verified {
+	if apply && r.ID != st.ID {
 		return nil, errors.New("repository changed since verification")
 	}
 	rows, e := r.History(ctx, "", false)
@@ -171,8 +254,19 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if !apply {
 		return expired, nil
 	}
+	if st.Inventory != inventory(rows, nil) {
+		return nil, errors.New("inventory changed or unresolved holds remain, verify again before pruning")
+	}
 	if e = r.Retire(ctx, rows, expired); e != nil {
 		return nil, fmt.Errorf("retirement: %w", e)
+	}
+	if len(expired) != 0 {
+		// Carry coverage forward only for the known survivors. Never bless
+		// newly discovered receipts when retrying delayed collection.
+		st.Inventory = inventory(rows, expired)
+		if e = st.save(c, path); e != nil {
+			return expired, e
+		}
 	}
 	return expired, r.Collect(ctx, 24*time.Hour)
 }

@@ -1,0 +1,204 @@
+package engine
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	local "github.com/xlsft/safe/internal/state"
+)
+
+type verification struct {
+	ID, Inventory string
+	Parts, Cursor int
+	Rows          []repo.Snapshot
+	Generation    string   `json:",omitempty"`
+	Pages         []string `json:",omitempty"`
+	Failed        bool
+}
+
+// History is ordered by completion time and manifest ID. An ID covers the
+// immutable root. Include the receipt so approval of a hold changes the set.
+func inventory(rows, expired []repo.Snapshot) string {
+	retired := make(map[string]bool, len(expired))
+	for _, s := range expired {
+		retired[s.ID] = true
+	}
+	h := sha256.New()
+	for _, s := range rows {
+		if !retired[s.ID] {
+			fmt.Fprintf(h, "%s %s %q %q\n", s.ID, s.Completed.Format(time.RFC3339Nano), s.Tag, s.Reason)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (v verification) save(c *config.Config, path string) error {
+	b, e := json.Marshal(v)
+	if e != nil {
+		return e
+	}
+	if len(b) > journalLimit {
+		return errors.New("verification journal too large")
+	}
+	return local.Write(c, path, b, false)
+}
+
+const journalLimit = 16 << 20 // secret.File read limit
+
+// Only the cursor predates the private verification directory. Never sweep
+// lookalike page or fallback names alongside user files in the state root.
+func verificationBase(path string) string {
+	return filepath.Join(filepath.Dir(path), ".safe-verify", filepath.Base(path))
+}
+
+func prepareVerification(path string) error {
+	dir := filepath.Dir(verificationBase(path))
+	if e := os.Mkdir(dir, 0700); e != nil && !os.IsExist(e) {
+		return e
+	}
+	info, e := os.Lstat(dir)
+	if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("expected private verification directory")
+	}
+	return nil
+}
+
+func checkJournalPath(c *config.Config, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return errors.New("expected regular verification file")
+	}
+	for _, name := range secret.Paths(c) {
+		if filepath.Clean(name) == path {
+			return errors.New("verification file conflicts with credentials")
+		}
+		if info != nil {
+			other, e := os.Stat(name)
+			if e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			if e == nil && os.SameFile(info, other) {
+				return errors.New("verification file aliases credentials")
+			}
+		}
+	}
+	return nil
+}
+
+func (v verification) pagePath(path string, i int) string {
+	return fmt.Sprintf("%s.page-%s-%d", verificationBase(path), v.Generation, i)
+}
+
+var verificationPage = regexp.MustCompile(`^[0-9a-f]{32}-[0-9]+$`)
+
+// The exclusive store lock protects both publication and reclamation. A
+// crash can leave pages from either side of the atomic cursor replacement.
+func reclaimPages(c *config.Config, path, active string) error {
+	path = verificationBase(path)
+	dir, prefix := filepath.Dir(path), filepath.Base(path)+".page-"
+	files, e := os.ReadDir(dir)
+	if e != nil {
+		return e
+	}
+	for _, file := range files {
+		id, ok := strings.CutPrefix(file.Name(), prefix)
+		if !ok || !file.Type().IsRegular() || !verificationPage.MatchString(id) || strings.HasPrefix(id, active+"-") {
+			continue
+		}
+		page := filepath.Join(dir, file.Name())
+		if e := checkJournalPath(c, page); e != nil {
+			return e
+		}
+		if e := os.Remove(page); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// Keep small inventories inline. Large inventories live in immutable pages
+// for the duration of this cycle, with checksums in the atomic cursor file.
+func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapshot) error {
+	page := []byte{'['}
+	flush := func() error {
+		page = append(page, ']')
+		if v.Generation == "" {
+			v.Generation = repo.Nonce()
+		}
+		if e := prepareVerification(path); e != nil {
+			return e
+		}
+		dest := v.pagePath(path, len(v.Pages))
+		if e := checkJournalPath(c, dest); e != nil {
+			return e
+		}
+		if e := local.Write(c, dest, page, true); e != nil {
+			return e
+		}
+		v.Pages = append(v.Pages, fmt.Sprintf("%x", sha256.Sum256(page)))
+		page = page[:1]
+		return nil
+	}
+	for _, s := range rows {
+		b, e := json.Marshal(s)
+		if e != nil {
+			return e
+		}
+		if len(b)+2 > journalLimit {
+			return errors.New("verification entry too large")
+		}
+		if len(page) > 1 && len(page)+len(b)+2 > journalLimit/2 {
+			if e = flush(); e != nil {
+				return e
+			}
+		}
+		if len(page) > 1 {
+			page = append(page, ',')
+		}
+		page = append(page, b...)
+	}
+	if len(v.Pages) > 0 || len(page) > journalLimit/2 {
+		return flush()
+	}
+	v.Rows = rows
+	return nil
+}
+
+func (v verification) eachPage(path string, check func([]repo.Snapshot) error) error {
+	if len(v.Pages) == 0 {
+		if v.Inventory != inventory(v.Rows, nil) {
+			return errors.New("invalid verification inventory")
+		}
+		return check(v.Rows)
+	}
+	if !verificationPage.MatchString(v.Generation + "-0") {
+		return errors.New("invalid verification page generation")
+	}
+	for i, sum := range v.Pages {
+		b, e := secret.File(v.pagePath(path, i), true)
+		if e != nil {
+			return e
+		}
+		var page []repo.Snapshot
+		if fmt.Sprintf("%x", sha256.Sum256(b)) != sum || json.Unmarshal(b, &page) != nil {
+			return errors.New("invalid verification page")
+		}
+		if e = check(page); e != nil {
+			return e
+		}
+	}
+	return nil
+}

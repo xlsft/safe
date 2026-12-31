@@ -78,3 +78,63 @@ func TestRejectUnsafeTarPath(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestExportChecksSelectedPayloads(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	must(t, os.WriteFile(f.dir+"/tree/empty", nil, 0600))
+	for _, source := range []string{"web", "files"} {
+		_, e := f.Run(ctx, source)
+		must(t, e)
+	}
+
+	x, e := f.Export(ctx, "files@latest", "")
+	must(t, e)
+	f.deny("GET", "/blocks/")
+	// Losing a block after preparation must also interrupt the transfer.
+	reject(t, x.WriteRange(ctx, io.Discard, 0, x.Size))
+	x.Close()
+	for _, ref := range []string{"web@latest", "files@latest"} {
+		if x, e := f.Export(ctx, ref, ""); e == nil {
+			x.Close()
+			t.Fatalf("%s: prepared export with an unreadable block", ref)
+		}
+	}
+	// Unavailable siblings must not prevent a scoped export.
+	x, e = f.Export(ctx, "web@latest", "/empty")
+	must(t, e)
+	x.Close()
+}
+
+func TestExportReportsOnlySelectedOmissions(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	tree := f.dir + "/tree"
+	must(t, os.Mkdir(tree+"/docs", 0700))
+	must(t, os.WriteFile(tree+"/docs/file", []byte("selected"), 0600))
+	must(t, os.Link(tree+"/docs/file", tree+"/docs/hard"))
+	must(t, os.Symlink("../item", tree+"/docs/link"))
+	must(t, os.Symlink("item", tree+"/outside"))
+	_, e := f.Run(ctx, "web")
+	must(t, e)
+
+	x, e := f.Export(ctx, "web@latest", "/docs")
+	must(t, e)
+	defer x.Close()
+	want := Omissions{Symlinks: 1, Hardlinks: 1}
+	reject(t, x.WriteRange(ctx, nil, 0, x.Size))
+	if x.Omitted != want {
+		t.Fatalf("omissions: got %+v, want %+v", x.Omitted, want)
+	}
+	var buf bytes.Buffer
+	must(t, x.WriteRange(ctx, &buf, 0, x.Size))
+	tr := tar.NewReader(&buf)
+	header, e := tr.Next()
+	must(t, e)
+	if header.Name != "docs/file" {
+		t.Fatal(header.Name)
+	}
+	if _, e = tr.Next(); e != io.EOF || x.Omitted != want {
+		t.Fatalf("unexpected entry or changed counts after streaming: %v, %+v", e, x.Omitted)
+	}
+}

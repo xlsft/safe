@@ -92,10 +92,25 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	}
 	return out, nil
 }
+
+// os.Root.FS requires UTF-8 even for directories. WalkDir only needs to
+// open directories, so keep its sorted traversal and use rooted Unix opens.
+type treeFS struct{ root *os.Root }
+
+func (tree treeFS) Open(name string) (fs.File, error) {
+	return tree.root.OpenFile(name, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+}
+
+// Unix names are bytes. Reject noncanonical components and NUL independently
+// of character encoding, including for hard-link sources.
+func validTreePath(name string) bool {
+	return filepath.IsLocal(name) && filepath.Clean(name) == name && !strings.ContainsRune(name, 0)
+}
+
 func Capture(ctx context.Context, v config.Server, sink Sink) error {
 	return captureTree(ctx, v, sink, mounts)
 }
-func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error)) error {
+func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error), private ...os.FileInfo) error {
 	abs, e := filepath.EvalSymlinks(v.Root)
 	if e != nil {
 		return e
@@ -109,9 +124,14 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
+	hidden := make(map[[2]uint64]bool, len(private))
+	for _, info := range private {
+		st := info.Sys().(*syscall.Stat_t)
+		hidden[[2]uint64{uint64(st.Dev), st.Ino}] = true
+	}
 	links := map[[2]uint64][]byte{}
 	found := map[string]bool{}
-	e = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+	e = fs.WalkDir(treeFS{root}, ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -129,16 +149,22 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			}
 			return nil
 		}
-		for _, inc := range v.Include {
-			if name == inc {
-				found[name] = true
-			}
-		}
 		info, e := root.Lstat(rel)
 		if e != nil {
 			return e
 		}
 		st := info.Sys().(*syscall.Stat_t)
+		if hidden[[2]uint64{uint64(st.Dev), st.Ino}] {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		for _, inc := range v.Include {
+			if name == inc {
+				found[name] = true
+			}
+		}
 		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
 		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			return nil
@@ -146,6 +172,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		ent.Attrs, e = attrs(path)
 		if e != nil {
 			return e
+		}
+		ent.DarwinACL, e = readDarwinACL(path)
+		if e != nil {
+			return fmt.Errorf("read ACL %q: %w", rel, e)
 		}
 		switch {
 		case info.IsDir():
@@ -187,7 +217,7 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
 		return errors.New("restore requires a fresh absolute directory")
 	}
-	if e := os.Mkdir(dest, 0700); e != nil {
+	if e := makeRestoreRoot(dest); e != nil {
 		return e
 	}
 	r, e := os.OpenRoot(dest)
@@ -212,10 +242,28 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 		}
 		if v.Kind == "symlink" {
-			return nil
+			// Root.Chtimes follows the final link. Resolve only its parent
+			// beneath the destination and update the link itself.
+			parent, err := r.OpenFile(filepath.Dir(name), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+			if err != nil {
+				return err
+			}
+			defer parent.Close()
+			ts := unix.NsecToTimespec(v.Modified)
+			err = unix.UtimesNanoAt(int(parent.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
+			if err != nil {
+				return err
+			}
+		} else {
+			t := time.Unix(0, v.Modified)
+			if err := r.Chtimes(name, t, t); err != nil {
+				return err
+			}
 		}
-		t := time.Unix(0, v.Modified)
-		return r.Chtimes(name, t, t)
+		if err := restoreDarwinACL(filepath.Join(dest, name), v.DarwinACL); err != nil {
+			return fmt.Errorf("restore ACL %q: %w", name, err)
+		}
+		return nil
 	}
 	pop := func() error { n := len(stack) - 1; v := stack[n]; stack = stack[:n]; return meta(v) }
 	e = each(func(v repo.Entry, rd io.Reader) error {
@@ -223,7 +271,7 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			return e
 		}
 		name := string(v.Path)
-		if !fs.ValidPath(name) || name == "." && v.Kind != "dir" {
+		if !validTreePath(name) || name == "." && v.Kind != "dir" {
 			return repo.ErrCorrupt
 		}
 		for len(stack) > 0 && !strings.HasPrefix(name, string(stack[len(stack)-1].Path)+"/") && string(stack[len(stack)-1].Path) != "." {
@@ -261,6 +309,9 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 		case "hardlink":
 			src := string(v.Link)
+			if !validTreePath(src) {
+				return repo.ErrCorrupt
+			}
 			info, e := r.Lstat(src)
 			if e != nil || !info.Mode().IsRegular() {
 				return repo.ErrCorrupt

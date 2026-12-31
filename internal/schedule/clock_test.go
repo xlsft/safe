@@ -48,3 +48,40 @@ func TestInvalidJournalsAndSchedules(t *testing.T) {
 		t.Fatal("unreadable journal reset")
 	}
 }
+
+func TestAutumnClockChangeMultipleMinutes(t *testing.T) {
+	c := &config.Config{}
+	c.Defaults()
+	c.Runtime.State = t.TempDir()
+	c.Runtime.Cache = t.TempDir()
+	c.Runtime.Timezone = "America/New_York"
+	zone, err := time.LoadLocation(c.Runtime.Timezone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := config.Schedule{Cron: "0,30 1 * * *"}
+	first := time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC).In(zone)
+	job, err := Load(c, "run-web", rule, first.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, due := range []time.Time{first, first.Add(30 * time.Minute)} {
+		if !job.Next.Equal(due) {
+			t.Fatal(job.Next)
+		}
+		job.Due = job.Next
+		if err = job.Save(c); err != nil {
+			t.Fatal(err)
+		}
+		job, err = Load(c, "run-web", rule, due)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = job.Advance(rule, due); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !job.Next.Equal(first.Add(25 * time.Hour)) {
+		t.Fatal(job.Next)
+	}
+}

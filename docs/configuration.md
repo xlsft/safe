@@ -56,9 +56,26 @@ Local reads use the process identity and mount namespace. In a container, mount 
 
 For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `backup`. Set the port separately. Reject a login supplied twice, even if both values match. Never embed passwords or private keys in the destination.
 
+Safe treats `host: backup@dev.example.org` and `{host: dev.example.org, user: backup}` as the same source. Changing the configured login triggers a `selection_changed` hold. Safe cannot detect login changes made only in the SSH client configuration.
+
+**Upgrading from v0.2.0.** Snapshots created with a separate `user` field omitted the login from their selection fingerprint. Expect a one-time hold on the next capture for these sources. Verify the remote account and selected files before approving the snapshot. Existing `user@host` fingerprints stay unchanged.
+
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 
-Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Preserve ownership by numeric ID, modes, timestamps, hard links, symbolic links, ACLs and extended attributes. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
+Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
+
+### File metadata on restore
+
+| Attribute | Linux | macOS |
+| --- | --- | --- |
+| File and directory names | Raw bytes, including non-UTF-8 names | Names accepted by the destination filesystem |
+| Numeric owner and group, file and directory mode | Preserved | Preserved |
+| Hard links and symbolic link targets | Preserved | Preserved |
+| Modification time | Includes dangling symlinks | Includes dangling symlinks |
+| Extended attributes | As exposed by the filesystem | As exposed by the filesystem |
+| Access control lists | POSIX ACLs exposed as extended attributes | Native macOS ACLs, checked after writing |
+
+Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata, including a native macOS ACL on Linux. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 
 ### Capture hooks
 
@@ -97,7 +114,9 @@ Only an S3 source accepts `include` and `exclude`. Each is an optional nonempty 
 
 A source needs list and read permissions. Use separate credentials for the destination. Reject a destination that overlaps any source on the same S3 service, even across different profiles. Resolve endpoints and verify separation before writing. For example, a whole-bucket source overlaps every prefix in that bucket.
 
-Each snapshot records the current keys, bytes and object metadata under the prefix. Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into a separate empty prefix by default.
+Each snapshot records the current keys and bytes under the prefix. Safe preserves user metadata, `Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires` and `x-amz-website-redirect-location` for both single and multipart restores. Older snapshots can restore only the headers they recorded.
+
+Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into an empty prefix outside all configured archives and S3 source selections. Safe compares bucket names and literal prefixes across profiles. A prefix excluded from every source in that bucket is eligible.
 
 ## Repository settings
 

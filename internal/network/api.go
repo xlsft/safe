@@ -17,6 +17,7 @@ import (
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/share"
+	"github.com/xlsft/safe/internal/state"
 )
 
 type Request struct {
@@ -107,32 +108,53 @@ func (h *hub) membership(id string, q Request) (Reply, error) {
 	return out, nil
 }
 
-func (h *hub) poll(m Member, q Request) (Reply, error) {
-	var out Reply
-	h.Lock()
-	h.seen[m.Name] = time.Now().UTC()
-	for source, j := range h.data.Jobs {
-		if j.Result == "" && strings.HasPrefix(source, m.Name+"/") && time.Now().Before(j.Expires) && h.data.actor(j.Issuer).can("run", source) {
-			out.ID = j.ID
-			out.Path = strings.TrimPrefix(source, m.Name+"/")
-			break
-		}
+// The first terminal result wins. A delayed acknowledgement must never
+// overwrite a published result or a newer command for this source.
+func (h *hub) finishLocked(key, id, result string) error {
+	j, ok := h.data.Jobs[key]
+	if !ok || j.ID != id || j.Result != "" && (j.Result != "expired" || j.RunUntil.IsZero()) {
+		return nil
 	}
-	h.Unlock()
+	if !slices.Contains([]string{"failed", "held", "completed"}, result) {
+		return denied
+	}
+	return h.updateLocked(func(d *registry) error {
+		j.Result = result
+		d.Jobs[key] = j
+		return nil
+	})
+}
+
+func (h *hub) poll(m Member, q Request) (Reply, error) {
+	h.Lock()
+	defer h.Unlock()
+	h.seen[m.Name] = time.Now().UTC()
 	if q.Selector != "" {
-		return Reply{}, h.update(func(d *registry) error {
-			key := m.Name + "/" + q.Source
-			if j, ok := d.Jobs[key]; ok && j.ID == q.Selector {
-				if !slices.Contains([]string{"failed", "held", "completed"}, q.Result) {
-					return denied
-				}
-				j.Result = q.Result
-				d.Jobs[key] = j
+		return Reply{}, h.finishLocked(m.Name+"/"+q.Source, q.Selector, q.Result)
+	}
+	// Persist delivery before replying. A redelivery after restart renews
+	// the same occurrence. Idle polls need no registry write.
+	for source := range h.data.Jobs {
+		if !strings.HasPrefix(source, m.Name+"/") || h.data.job(source).Result != "" {
+			continue
+		}
+		var out Reply
+		err := h.updateLocked(func(d *registry) error {
+			j := d.Jobs[source]
+			if j.Result == "" {
+				timeout, _ := time.ParseDuration(h.app.Config().Limits.Timeout)
+				j.RunUntil = time.Now().Add(timeout).Add(15 * time.Minute)
+				d.Jobs[source] = j
+				out = Reply{ID: j.ID, Path: strings.TrimPrefix(source, m.Name+"/")}
 			}
 			return nil
 		})
+		if err != nil {
+			return Reply{}, err
+		}
+		return out, nil
 	}
-	return out, nil
+	return Reply{}, nil
 }
 func (h *hub) queue(id string, q Request) (Reply, error) {
 	job := Job{ID: repo.Nonce(), Issuer: id, Expires: time.Now().Add(15 * time.Minute)}
@@ -140,7 +162,7 @@ func (h *hub) queue(id string, q Request) (Reply, error) {
 		if !d.actor(id).can("run", q.Source) {
 			return denied
 		}
-		if old, ok := d.Jobs[q.Source]; ok && old.Result == "" {
+		if old := d.job(q.Source); old.ID != "" && old.Result == "" {
 			job = old
 		} else {
 			d.Jobs[q.Source] = job
@@ -180,10 +202,10 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 				node, _, _ := strings.Cut(src, "/")
 				h.Lock()
 				info := Status{Source: src, LastSeen: h.seen[node]}
-				job := h.data.Jobs[src]
+				job := h.data.job(src)
 				if job.Result != "" {
 					info.LastCommand, info.Result = job.ID, job.Result
-				} else if time.Now().Before(job.Expires) {
+				} else {
 					info.Pending = job.ID
 				}
 				h.Unlock()
@@ -281,6 +303,9 @@ func respond(w http.ResponseWriter, out Reply, e error) {
 		if errors.Is(e, denied) {
 			out.Error = denied.Error()
 			w.WriteHeader(http.StatusForbidden)
+		}
+		if errors.Is(e, state.ErrBusy) {
+			out.Error = "busy"
 		}
 		if errors.Is(e, engine.ErrHeld) {
 			out.Error = "held"

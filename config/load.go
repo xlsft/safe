@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"github.com/dlclark/regexp2"
 	js "github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"go.yaml.in/yaml/v3"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -69,30 +72,10 @@ func load(file string, recovery bool) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	parents := map[string]string{}
-	sources, _ := l.values["sources"].(map[string]any)
-	for k, item := range sources {
-		m := item.(map[string]any)
-		if p, ok := m["to"].(map[string]any); ok {
-			parents[k] = p["parent"].(string)
-			delete(m, "to")
-		}
-	}
-	raw, err := json.Marshal(l.values)
+	c, err := decodePlan(l.values, original)
 	if err != nil {
 		return nil, err
 	}
-	var c Config
-	if err = json.Unmarshal(raw, &c); err != nil {
-		return nil, err
-	}
-	c.original = original
-	for k, p := range parents {
-		s := c.Sources[k]
-		s.Parent = p
-		c.Sources[k] = s
-	}
-	c.Defaults()
 	if c.Node == nil && (len(c.Stores) == 0 || (!recovery && len(c.Sources) == 0)) {
 		return nil, fmt.Errorf("%s: missing stores or sources", file)
 	}
@@ -110,8 +93,54 @@ func load(file string, recovery bool) (*Config, error) {
 		}
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
+	return c, nil
+}
+
+func decodePlan(values map[string]any, original []byte) (*Config, error) {
+	parents := map[string]string{}
+	sources, _ := values["sources"].(map[string]any)
+	for k, item := range sources {
+		m := item.(map[string]any)
+		if p, ok := m["to"].(map[string]any); ok {
+			parents[k] = p["parent"].(string)
+			delete(m, "to")
+		}
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return nil, err
+	}
+	var c Config
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	c.original = original
+	for k, p := range parents {
+		s := c.Sources[k]
+		s.Parent = p
+		c.Sources[k] = s
+	}
+	c.Defaults()
 	return &c, nil
 }
+
+// RecoveryYAML returns the merged plan only if it still describes the
+// effective configuration. Embedded callers can edit Config after Load.
+func (c *Config) RecoveryYAML() ([]byte, error) {
+	if len(c.original) == 0 || c.Node == nil && len(c.Sources) == 0 {
+		return nil, errors.New("recovery requires a complete YAML plan from config.Load")
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(c.original, &values); err != nil {
+		return nil, err
+	}
+	original, err := decodePlan(values, c.original)
+	if err != nil || !reflect.DeepEqual(original, c) {
+		return nil, errors.New("recovery YAML is stale; load the updated plan with config.Load")
+	}
+	return c.YAML(), nil
+}
+
 func (l *loader) read(file string, root bool) error {
 	file, err := filepath.Abs(file)
 	if err != nil {
@@ -139,6 +168,7 @@ func (l *loader) read(file string, root bool) error {
 		return fmt.Errorf("%s: expected one document", file)
 	}
 	loc := map[string]string{}
+	keyNodes := map[string]*yaml.Node{}
 	var visit func(*yaml.Node, string) error
 	visit = func(n *yaml.Node, path string) error {
 		at := fmt.Sprintf("%s:%d:%d", file, n.Line, n.Column)
@@ -155,7 +185,9 @@ func (l *loader) read(file string, root bool) error {
 					return fmt.Errorf("%s:%d:%d: %s: invalid or duplicate key %q", file, key.Line, key.Column, path, k)
 				}
 				keys[k] = true
-				if err := visit(n.Content[i+1], strings.TrimPrefix(path+"."+k, ".")); err != nil {
+				field := strings.TrimPrefix(path+"."+k, ".")
+				keyNodes[field] = key
+				if err := visit(n.Content[i+1], field); err != nil {
 					return err
 				}
 			}
@@ -182,6 +214,12 @@ func (l *loader) read(file string, root bool) error {
 				ve = ve.Causes[0]
 			}
 			k := strings.Join(ve.InstanceLocation, ".")
+			if extra, ok := ve.ErrorKind.(*kind.AdditionalProperties); ok {
+				field := strings.TrimPrefix(k+"."+slices.Min(extra.Properties), ".")
+				if key := keyNodes[field]; key != nil {
+					return fmt.Errorf("%s:%d:%d: %s: unknown key", file, key.Line, key.Column, field)
+				}
+			}
 			return fmt.Errorf("%s: %s: invalid value (%T)", loc[k], k, ve.ErrorKind)
 		}
 		return fmt.Errorf("%s: invalid schema", file)
@@ -212,14 +250,15 @@ func (l *loader) read(file string, root bool) error {
 		l.loc[k] = at
 	}
 	if list, ok := data["include"].([]any); ok {
+		dir := filepath.Dir(file)
 		for _, x := range list {
 			pat := x.(string)
-			names, e := filepath.Glob(filepath.Join(filepath.Dir(file), pat))
+			names, e := fs.Glob(os.DirFS(dir), filepath.ToSlash(filepath.Clean(pat)))
 			if e != nil || len(names) == 0 {
 				return fmt.Errorf("%s: unmatched include %s", file, pat)
 			}
 			for _, name := range names {
-				if e := l.read(name, false); e != nil {
+				if e := l.read(filepath.Join(dir, name), false); e != nil {
 					return e
 				}
 			}

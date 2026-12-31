@@ -39,13 +39,18 @@ type descriptor struct {
 type keys struct {
 	ID                  string
 	Encryption, Content []byte
+	// Only the encrypted envelope records the working recipient followed
+	// by the optional recovery recipient. Older envelopes omit this field.
+	Recipients []string
 }
 type Repo struct {
-	Storage Storage
-	Config  config.Store
-	ID      string
-	key     keys
-	cipher  *subtle.AESGCM
+	Storage        Storage
+	Config         config.Store
+	ID             string
+	key            keys
+	cipher         *subtle.AESGCM
+	descriptorHash string
+	openedBy       string
 }
 
 func Nonce() string           { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -56,18 +61,29 @@ const maxMeta = 8 << 20
 const maxBlock = 64 << 20
 const descriptorPath = "v1/store.json"
 
-func Init(ctx context.Context, st Storage, c config.Store, recipients ...age.Recipient) error {
+func Init(ctx context.Context, st Storage, c config.Store, recipients ...*age.X25519Recipient) error {
+	return InitWithID(ctx, st, c, Nonce(), recipients...)
+}
+
+// InitWithID lets the caller prepare a recovery bundle for a fresh Nonce
+// before committing any objects to storage.
+func InitWithID(ctx context.Context, st Storage, c config.Store, id string, recipients ...*age.X25519Recipient) error {
 	if e := st.Head(ctx, descriptorPath); !errors.Is(e, ErrMissing) {
 		if e == nil {
 			return ErrExists
 		}
 		return e
 	}
-	k := keys{Nonce(), make([]byte, 32), make([]byte, 32)}
+	k := keys{ID: id, Encryption: make([]byte, 32), Content: make([]byte, 32)}
+	var targets []age.Recipient
+	for _, recipient := range recipients {
+		k.Recipients = append(k.Recipients, recipient.String())
+		targets = append(targets, recipient)
+	}
 	rand.Read(k.Encryption)
 	rand.Read(k.Content)
 	raw, _ := json.Marshal(k)
-	sealed, e := secret.Seal(raw, recipients...)
+	sealed, e := secret.Seal(raw, targets...)
 	if e != nil {
 		return e
 	}
@@ -86,11 +102,12 @@ func Init(ctx context.Context, st Storage, c config.Store, recipients ...age.Rec
 	b, _ := json.Marshal(d)
 	return st.Create(ctx, descriptorPath, b)
 }
-func Open(ctx context.Context, st Storage, c config.Store, id age.Identity) (*Repo, error) {
+func Open(ctx context.Context, st Storage, c config.Store, id *age.X25519Identity) (*Repo, error) {
 	b, e := st.Get(ctx, descriptorPath, 4096)
 	if e != nil {
 		return nil, e
 	}
+	descriptorHash := hash(b)
 	var d descriptor
 	if json.Unmarshal(b, &d) != nil || d.Version != 1 || !validHash(d.Envelope) || d.Scope != c.Repository.Deduplication {
 		return nil, errors.New("repository layout mismatch")
@@ -114,8 +131,61 @@ func Open(ctx context.Context, st Storage, c config.Store, id age.Identity) (*Re
 	if e != nil {
 		return nil, e
 	}
-	return &Repo{st, c, d.ID, k, primitive}, nil
+	return &Repo{Storage: st, Config: c, ID: d.ID, key: k, cipher: primitive,
+		descriptorHash: descriptorHash, openedBy: id.Recipient().String()}, nil
 }
+
+// CheckRecovery requires a known independent recipient for new exports.
+// Legacy repositories remain readable with either original identity.
+func (r *Repo) CheckRecovery(ctx context.Context, target *age.X25519Recipient) error {
+	switch {
+	case r.openedBy == target.String():
+		return errors.New("use independent recovery identity")
+	case len(r.key.Recipients) == 0:
+		return r.checkConfirmation(ctx, target.String())
+	case len(r.key.Recipients) == 1:
+		return errors.New("repository initialized without recovery; migrate to a new store before exporting")
+	case r.key.Recipients[0] == target.String():
+		return errors.New("use independent recovery identity")
+	case r.key.Recipients[1] != target.String():
+		return errors.New("recovery recipient changed; restore the original recipient or migrate to a new store")
+	}
+	return nil
+}
+
+// ConfirmRecovery records only the identity that actually opened this legacy
+// envelope. It cannot add a recipient or change the original key material.
+func (r *Repo) ConfirmRecovery(ctx context.Context) error {
+	if len(r.key.Recipients) != 0 {
+		return errors.New("recovery-confirm only applies to legacy envelopes")
+	}
+	if e := r.put(ctx, r.confirmationKey(r.openedBy), []byte(r.openedBy)); e != nil {
+		return e
+	}
+	return r.checkConfirmation(ctx, r.openedBy)
+}
+
+// The descriptor includes the envelope digest. Separate keys prevent an
+// operator using the wrong identity from blocking later confirmation.
+// As with other repo objects, put/get bind the path and repository ID.
+func (r *Repo) confirmationKey(recipient string) string {
+	return "v1/recovery-confirm/" + r.descriptorHash + "/" + r.mac("recovery-confirm", []byte(recipient))
+}
+
+func (r *Repo) checkConfirmation(ctx context.Context, recipient string) error {
+	b, e := r.get(ctx, r.confirmationKey(recipient), 256)
+	if errors.Is(e, ErrMissing) {
+		return errors.New("legacy envelope lacks confirmation for this recipient; run safe recovery-confirm on a trusted machine with the original offline identity")
+	}
+	if e != nil {
+		return e
+	}
+	if string(b) != recipient {
+		return ErrCorrupt
+	}
+	return nil
+}
+
 func (r *Repo) mac(scope string, b []byte) string {
 	h := hmac.New(sha256.New, r.key.Content)
 	h.Write([]byte(scope + "\x00"))

@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"syscall"
 
 	"filippo.io/age"
@@ -58,6 +60,7 @@ const help = `safe COMMAND [arguments] [-c safe.yaml]
   verify STORE [--full]         check the next partition or all data
   prune STORE                   preview retirement (--apply --maintenance-file FILE)
   cleanup SOURCE                retry pending after hook with --allow-hooks
+  recovery-confirm STORE        confirm a legacy recipient from the recovery machine
   recovery-export               publish an encrypted recovery bundle
   keygen --out FILE             create a private age identity, print its public recipient
   keychain init|list|put [KEY]  manage encrypted secrets (values from stdin)
@@ -109,6 +112,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	fs.StringVar(&nf.profile, "network", "", "network profile")
 	fs.StringVar(&nf.access, "access", "30d", "membership lifetime")
 	fs.BoolVar(&nf.remote, "remote", false, "use selected network")
+	if command == "revoke" {
+		args = revokeArgs(fs, args)
+	}
 	var pos []string
 	for len(args) > 0 {
 		if e := fs.Parse(args); e != nil {
@@ -152,9 +158,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if command == "gateway" {
 		return gateway(ctx, *socket, *listen)
 	}
+	if command == "validate" && len(pos) != 0 {
+		return errors.New("validate takes no positional arguments, use -c PATH to select a YAML file")
+	}
 	load := config.Load
 	switch command {
-	case "recover", "restore", "snapshots", "verify", "keychain", "init":
+	case "recovery-confirm", "recover", "restore", "snapshots", "verify", "keychain", "init":
 		load = config.LoadRecovery
 	}
 	c, e := load(*path)
@@ -243,6 +252,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}()
 		return safe.Serve(ctx, app)
+	case "recovery-confirm":
+		if len(pos) != 1 {
+			return errors.New("recovery-confirm requires one store")
+		}
+		return print(app.ConfirmRecovery(ctx, arg(0)))
 	case "recovery-export":
 		return print(app.ExportRecovery(ctx))
 	case "plan":
@@ -260,11 +274,32 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "cleanup":
 		return app.Cleanup(ctx, arg(0))
 	case "restore", "recover":
-		if command == "recover" && *bundle != "" {
-			return app.RecoverBundle(ctx, arg(0), *bundle, *into)
-		}
-		if command == "recover" && arg(1) == "" {
-			return print(app.Snapshots(ctx, arg(0), false))
+		if command == "recover" {
+			var requested, intoSet bool
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "bundle" {
+					requested = true
+				}
+				if f.Name == "into" {
+					intoSet = true
+				}
+			})
+			if requested {
+				if *bundle == "" || len(pos) != 1 {
+					return errors.New("supply one trusted recovery bundle and no snapshot ID")
+				}
+				digest := *bundle
+				if strings.HasPrefix(digest, "v1/recovery/") && strings.HasSuffix(digest, ".age") {
+					digest = strings.TrimSuffix(strings.TrimPrefix(digest, "v1/recovery/"), ".age")
+				}
+				return app.RecoverBundle(ctx, arg(0), digest, *into)
+			}
+			if len(pos) == 1 && !intoSet {
+				return print(app.Snapshots(ctx, arg(0), false))
+			}
+			if len(pos) != 2 || arg(1) == "" {
+				return errors.New("recover --into requires a snapshot ID or --bundle")
+			}
 		}
 		if *into == "" {
 			return errors.New("--into is required")
@@ -279,4 +314,26 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return errors.New("unknown command, run safe help")
 	}
+}
+
+// Issued grant IDs are 12 bytes encoded as 16 unpadded base64url characters.
+// Protect a leading dash with the same separator as an explicit "revoke -- ID".
+func revokeArgs(fs *flag.FlagSet, args []string) []string {
+	dashID := regexp.MustCompile(`^-[A-Za-z0-9_-]{15}$`)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") {
+			break
+		}
+		if dashID.MatchString(arg) {
+			return slices.Insert(slices.Clip(args), i, "--")
+		}
+		// Skip separate flag values, which may themselves look like IDs.
+		if f := fs.Lookup(strings.TrimLeft(arg, "-")); f != nil {
+			if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				i++
+			}
+		}
+	}
+	return args
 }

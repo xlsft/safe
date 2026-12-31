@@ -260,6 +260,44 @@ sources:
 	q.Target = "missing"
 	_, e = remote.Forward(ctx, q, nil)
 	reject(t, e)
+	t.Run("publication survives missing acknowledgement", func(t *testing.T) {
+		peer := NewIdentity()
+		ticket := call(t, admin, Request{Action: "invite", Role: "node", Name: "other", Device: peer.ID(), TTL: time.Minute, Access: time.Hour})
+		p, err := Activate(ctx, ticket.Token, "", peer, &config.Node{Name: "other", Network: "demo"})
+		must(t, err)
+		client, err := Connect(p, peer)
+		must(t, err)
+		defer client.http.CloseIdleConnections()
+		source := "other/system"
+		offer := engine.Offer{Target: "backup", Source: "system", Selection: repo.Nonce(), Kind: "s3", Guard: config.Guard{MinSize: "2B"}}
+		for _, want := range []string{"completed", "held"} {
+			payload := "data"
+			if want == "held" {
+				payload = "x"
+			}
+			job := call(t, admin, Request{Action: "run", Source: source})
+			offer.Run = call(t, client, Request{Action: "poll"}).ID
+			if offer.Run != job.ID {
+				t.Fatal("wrong delivery")
+			}
+			_, err = client.Forward(ctx, offer, func(add server.Sink) error {
+				return add(repo.Entry{Path: []byte("object"), Kind: "object", Size: int64(len(payload))}, strings.NewReader(payload))
+			})
+			if want == "completed" {
+				must(t, err)
+			} else if !errors.Is(err, engine.ErrHeld) {
+				t.Fatal(err)
+			}
+			// No acknowledgement from the sender. A fresh poll must be empty.
+			if call(t, client, Request{Action: "poll"}).ID != "" {
+				t.Fatal("redelivered published command")
+			}
+			info := call(t, admin, Request{Action: "status", Source: source}).Status[0]
+			if info.LastCommand != offer.Run || info.Result != want {
+				t.Fatal(info)
+			}
+		}
+	})
 	call(t, admin, Request{Action: "revoke", Device: id.ID()})
 	fail(t, user, Request{Action: "status"})
 	call(t, admin, Request{Action: "revoke", Device: device})

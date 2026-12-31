@@ -37,14 +37,16 @@ Reserve a slot and disk capacity before hooks. Enforce one monotonic deadline pe
 
 ## Guard
 
-Set `sources.<name>.guard` on a server or bucket. Omit the block to disable thresholds. An unexpected empty selection still requires a review. A missing mount, unreadable source or incomplete scan always fails capture. Never present partial data as a reviewable successful backup.
+Set `sources.<name>.guard` on a server or bucket. Omit the block to disable thresholds. An unexpected empty selection still requires a review, even on the first run. A server manifest containing only the root directory (`.`) is empty. A selected zero-byte file or empty subdirectory is a real path. A missing mount, unreadable source or incomplete scan always fails capture. Never present partial data as a reviewable successful backup.
 
 | Field | Rule |
 | --- | --- |
 | `min_size` | Hold when logical bytes before compression and deduplication fall below the specified positive integer in B, KB, MB, GB or TB (decimal). Count file paths or object keys once each and exclude Safe's metadata. |
 | `max_deletion` | Hold when the number of previous paths or keys now missing divided by the previous count **exceeds** this whole percentage, 0–100%. Compare exact sets. New files cannot offset losses. |
 
-Use the last approved snapshot of this source. On a first run or empty baseline, skip the percentage rule and report it. If an expected baseline cannot be read, fail closed. Changing the source root, bucket prefix or selection rules requires explicit review of the new baseline. A rename counts as a removed path and an added one. With 100 previous keys and a 30% limit, 30 missing keys pass and 31 trigger review.
+Two hard links to one 6-byte file contribute 12 bytes to `LogicalBytes` and pass a 10 B minimum. The manifest records 6 bytes of file payload in `Bytes` and stores the other path as a link. `Uploaded` counts newly stored block bytes. The guard and logical byte metric use `LogicalBytes`, falling back to `Bytes` for older receipts. Resolving hard links uses bounded passes over manifest metadata.
+
+Use the last approved snapshot of this source. On a first run or empty baseline, skip the percentage rule and report it. If an expected baseline cannot be read, fail closed. Changing the source root, bucket prefix or selection rules requires explicit review of the new baseline. A rename counts as a removed path and an added one. The manifest `Count` includes the server root for restore. The deletion ratio excludes it and includes every other selected path, including directories and links. All S3 keys count, even a literal `.`. At a 25% limit, losing one of four paths passes and losing one of three triggers review.
 
 Run guards after cleanup and before publication. For a complete but anomalous capture, store and verify one encrypted candidate, then record a durable hold with its ID, counts and baseline. No normal receipt, hash tag, `latest`, share, successful heartbeat or retention advance. Protect the candidate and baseline from pruning. Pause further runs for this source until review. Other sources continue.
 
@@ -79,7 +81,11 @@ Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts
 3. Persist the cursor after each successful partition. On failure keep the same partition, alert and suspend destructive cleanup for that scope. A network failure indicates incomplete verification. Confirmed corruption also blocks promotion of affected data. No repair, fallback to a different snapshot or deletion is automatic.
 4. After all partitions succeed, record complete coverage for that fixed inventory, release its pins and start a new cycle next time. Recheck live references on every run. If the cursor or inventory is lost, restart at part one. Changing `parts` resets the cycle. A successful full check of the affected live scope clears the maintenance hold after an error.
 
-With four parts every Sunday, four successful checks cover the initial inventory once. `parts: 1` reads everything each run. The proposed `safe verify archive --full` checks all current data immediately. Budget S3 retrieval costs and timeouts. Even a clean full check cannot prove an application starts. Test a clean-host restore separately.
+With four parts every Sunday, four successful checks cover the initial inventory once. `parts: 1` reads everything each run. Run `safe verify archive --full` to check all current data immediately. Budget S3 retrieval costs and timeouts. Even a clean full check cannot prove an application starts. Test a clean-host restore separately.
+
+The verification journal records which snapshot receipts completed a cycle. Large inventories use separate pages in the state directory. Run a full check after upgrading from an older journal, if a page is unreadable, or if verification fails, including when the repository cannot be opened.
+
+Before applying a prune, finish a cycle that includes all current snapshots and resolve all holds. If a new snapshot arrives mid-cycle, run a full check or complete the next cycle. Pruning reads and authenticates the retained payload before retiring snapshots and again before deleting unreferenced blocks after the grace period. Budget for these reads. With no intervening changes, repeat the same prune command after 24 hours to finish collection. Safe records completed collections alongside retirement receipts and retries interrupted deletions.
 
 ## Disk budget
 

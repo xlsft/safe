@@ -10,6 +10,15 @@ func TestNetworkPlans(t *testing.T) {
 	if e != nil || child.Sources["system"].Parent != "archive" || !strings.Contains(string(child.YAML()), "parent: archive") {
 		t.Fatal(child, e)
 	}
+	if _, err := child.RecoveryYAML(); err != nil {
+		t.Fatal(err)
+	}
+	source := child.Sources["system"]
+	source.Parent = "other"
+	child.Sources["system"] = source
+	if _, err := child.RecoveryYAML(); err == nil {
+		t.Fatal("stale parent route allowed")
+	}
 	child.Node = nil
 	if child.Validate() == nil {
 		t.Error("unbound route")

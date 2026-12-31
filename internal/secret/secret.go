@@ -49,7 +49,7 @@ func Identity(b []byte) (*age.X25519Identity, error) {
 	}
 	return v, nil
 }
-func Public(path string) (age.Recipient, error) {
+func Public(path string) (*age.X25519Recipient, error) {
 	b, e := File(path, false)
 	if e != nil {
 		return nil, e
@@ -91,9 +91,12 @@ func Atomic(path string, b []byte, create bool) error {
 	if e != nil {
 		return e
 	}
-	return commitTemp(f, path, b, create)
+	return CommitTemp(f, path, b, create)
 }
-func commitTemp(f *os.File, path string, b []byte, create bool) error {
+
+// CommitTemp closes and removes the caller’s staging file on every return.
+// The destination directory must exist on the same filesystem.
+func CommitTemp(f *os.File, path string, b []byte, create bool) error {
 	defer os.Remove(f.Name())
 	var e error
 	if e = writeDurable(f, b); e != nil {

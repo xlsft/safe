@@ -59,6 +59,8 @@ func TestListingAndCapture(t *testing.T) {
 				}
 				v := s3test.Response(200, "abc")
 				v.Header.Set("Content-Type", "text/plain")
+				v.Header.Set("Expires", "Fri, 01 Jun 2040 00:00:00 GMT")
+				v.Header.Set("X-Amz-Website-Redirect-Location", "/new-page")
 				return v
 			})
 			if mode == "excluded" {
@@ -76,6 +78,9 @@ func TestListingAndCapture(t *testing.T) {
 				if string(b) != "abc" || string(ent.Path) != "p/a" || ent.Headers["type"] != "text/plain" {
 					t.Fatal(ent)
 				}
+				if ent.Headers["expires"] != "Fri, 01 Jun 2040 00:00:00 GMT" || ent.Headers["redirect"] != "/new-page" {
+					t.Fatal(ent.Headers)
+				}
 				return e
 			})
 			switch mode {
@@ -91,6 +96,29 @@ func TestListingAndCapture(t *testing.T) {
 				if e == nil {
 					t.Fatal("accepted incomplete scan")
 				}
+			}
+		})
+	}
+}
+
+func TestCaptureRejectsInvalidContinuation(t *testing.T) {
+	for name, tokens := range map[string][]string{
+		"empty":   {""},
+		"stalled": {"a", "a"},
+		"cycle":   {"a", "b", "a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pages := 0
+			c := s3test.New(func(r *http.Request) *http.Response {
+				if pages >= len(tokens) {
+					t.Fatal("requested another page after invalid token")
+				}
+				token := tokens[pages]
+				pages++
+				return s3test.Response(200, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>"+token+"</NextContinuationToken></ListBucketResult>")
+			})
+			if e := Capture(t.Context(), c, nil); e == nil || pages != len(tokens) {
+				t.Fatalf("pages=%d error=%v", pages, e)
 			}
 		})
 	}

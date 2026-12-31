@@ -80,6 +80,11 @@ sources: {test: {server: {local: true}, to: test, schedule: {every: 1h}}}
 	if !bytes.Contains(invoke(t, "validate"), []byte("sources")) {
 		t.Fatal("missing source count")
 	}
+	must(t, os.WriteFile("broken.yaml", []byte("stores: ["), 0600))
+	rejected(t, "validate", "broken.yaml")
+	rejected(t, "validate", "-c", "safe.yaml", "extra.yaml")
+	rejected(t, "validate", "-c", "broken.yaml")
+	invoke(t, "validate", "-c", "safe.yaml")
 	rejected(t, "unknown")
 	rejected(t, "keychain", "list")
 	rejected(t, "keychain", "other")
@@ -184,6 +189,10 @@ func TestCLIHistory(t *testing.T) {
 	must(t, json.Unmarshal(invoke(t, "recovery-export"), &key))
 	must(t, os.Rename("offline", "key"))
 	invoke(t, "recover", "archive")
+	rejected(t, "recover", "archive", "--bundle", "", "--into", d+"/empty")
+	rejected(t, "recover", "archive", "--into", d+"/empty")
+	rejected(t, "recover", "archive", a.ID, "--bundle", key, "--into", d+"/ambiguous")
+	invoke(t, "recover", "archive", "--bundle", key, "--into", d+"/whole-path")
 	invoke(t, "recover", "archive", "--bundle", strings.TrimSuffix(filepath.Base(key), ".age"), "--into", d+"/config")
 	must(t, os.WriteFile("maintenance", []byte(`{"access_key_id":"test-cleanup","secret_access_key":"test"}`), 0600))
 	invoke(t, "prune", "archive", "--apply", "--maintenance-file", d+"/maintenance")
@@ -285,4 +294,38 @@ func TestCLIDownload(t *testing.T) {
 	invoke(t, "revoke", issued.Grant.ID)
 	get(403)
 	rejected(t, "revoke", issued.Grant.ID)
+}
+
+func TestRevokeDashGrantID(t *testing.T) {
+	// Keep the Unix socket path short enough for macOS.
+	d, err := os.MkdirTemp("/tmp", "safe-")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(d) })
+	t.Chdir(d)
+	must(t, os.Mkdir("operator", 0700))
+	l, err := net.Listen("unix", "operator/safe.sock")
+	must(t, err)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q share.Request
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.Action != "revoke" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, q.ID)
+	})}
+	go srv.Serve(l)
+	t.Cleanup(func() { srv.Close() })
+
+	plan := []byte("node: {name: web, network: demo}\nruntime: {state: " + d + "}\n")
+	must(t, os.WriteFile("safe.yaml", plan, 0600))
+	const other = "-file0123456789_"
+	must(t, os.WriteFile(other, plan, 0600))
+	for _, id := range []string{"-abcDEF01234567_", "--bcDEF01234567_", "---cDEF01234567_"} {
+		for _, args := range [][]string{{"revoke", id}, {"revoke", "--", id}, {"revoke", "-c", other, id}, {"revoke", id, "-c", other}} {
+			if got := string(invoke(t, args...)); got != id {
+				t.Errorf("%v: got ID %q, want %q", args, got, id)
+			}
+		}
+	}
+	rejected(t, "revoke", "--invalid")
 }

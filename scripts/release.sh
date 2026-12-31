@@ -16,7 +16,7 @@ for os in linux darwin; do
         file="safe_${version#v}_${os}_${arch}.tar.gz"
         GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath \
             -ldflags="-s -w -X main.version=$version" -o "$out/safe" ./cmd/safe
-        COPYFILE_DISABLE=1 tar -czf "$out/$file" -C "$out" safe -C "$PWD" safe.yaml safe.schema.json README.md docs
+        COPYFILE_DISABLE=1 tar -czf "$out/$file" -C "$out" safe -C "$PWD" safe.yaml safe.schema.json README.md docs examples
         (cd "$out" && "${checksums[@]}" "$file") >> "$out/SHA256SUMS"
     done
 done

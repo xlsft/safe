@@ -38,6 +38,26 @@ recovery:
 3. Export a versioned bundle on initialization and after config, keychain or repository identity changes. Include resolved configuration and includes, store descriptors, profile names, required external dependencies, trusted host fingerprints and optional secret entries. Encrypt before upload. Require an acknowledged bundle before activating changed credentials. Keep the previous generation. An outage leaves the previous plan in effect and triggers an alarm.
 4. Public-key encryption alone cannot establish who produced a bundle. Record a trusted generation ID and digest independently, for example through an operator-controlled offline export. Treat unverified newer bundles as untrusted input. Never execute restored hooks or enable sharing automatically.
 
+Initialize the store named by `recovery.to` last. Prepare the keychain first if included. Safe assembles and encrypts the initial bundle before writing this store. A failure at this stage leaves the prefix untouched and you can retry `safe init`. If the store is created but publication or readback fails, check access and run `safe recovery-export` after correcting the problem. Preserve the existing repository.
+
+Go applications publishing recovery bundles must pass a complete plan loaded by `config.Load`. After an edit, load the revised YAML again. Export refuses an empty plan or a configuration that no longer matches its merged YAML, including changes to included settings or parent routes.
+
+### Recipient compatibility
+
+Safe records the working and optional recovery recipients inside each new encrypted repository key envelope. Export checks every store before uploading. It refuses a working key, a newly added recipient, or a replacement recipient. Restore the original recipient file to undo an accidental change. Safe has no in-place rewrap command.
+
+### Confirming an existing recipient after an upgrade
+
+v0.1.0 and v0.2.0 envelopes lack the recipient record. Data and existing bundles remain readable with the original identities. New exports require confirmation for each legacy store, including exports at scheduler startup and reload. Complete these steps before restarting the upgraded worker with recovery enabled.
+
+1. Keep old keys, plans and pinned bundles. On a separate trusted recovery machine, prepare a [store-only recovery descriptor](runbook.md#clean-machine-recovery) with the original offline identity. Omit `sources`, `node` and `recovery`. Verify the descriptor, recipient and store location against your independent records. Keep the offline private key off the worker.
+2. In addition to normal read access, allow this machine to create objects only under the store's `v1/recovery-confirm/` prefix. Run `safe recovery-confirm archive -c rescue.yaml` for each legacy store, substituting its name for `archive`. Compare the returned repository ID with your records. Remove temporary write access afterwards.
+3. On the worker, keep the original public recipient and run `safe recovery-export`. Save the returned digest offsite and test recovery of both a snapshot and the new bundle on the recovery machine. Resume the scheduler.
+
+Confirmation opens the original envelope and writes one encrypted, create-only record tied to the exact descriptor, envelope, repository ID and identity used. You can repeat the command safely. No existing object is rewritten. Legacy envelopes do not label key roles. Using the working identity by mistake cannot authorize export to that same key. Repeat with the original offline identity. The record checks compatibility for trusted operators. A compromised worker with repository keys could fabricate it.
+
+A new identity cannot confirm an old envelope. For a store created without an offline recipient, use a fresh prefix **and an unused store name** with recovery enabled. Verification journals bind each name to one repository ID. Update `sources.*.to` and `recovery.to` in the new plan. Keep the original store in a separate YAML with its original name and keys for past data. On a receiver, existing peer bindings also pin the store. Plan a separate receiver migration before switching destinations. If confirmation must be deferred, explicitly removing the recovery policy allows scheduling without new bundles. Preserve the working identity and configuration independently in that case.
+
 ### On a clean machine
 
 1. Use the offline S3 access method. Retrieve the pinned key envelope and verify the store descriptor against the external record. Open it with the offline identity on a trusted recovery machine. The private key stays off the replacement worker.

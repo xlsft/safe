@@ -22,6 +22,9 @@ import (
 
 func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	old := a.Config()
+	if (old.Share == nil) != (next.Share == nil) {
+		return errors.New("starting or stopping the download listener requires restart")
+	}
 	if !reflect.DeepEqual(old.Node, next.Node) || !reflect.DeepEqual(old.Receive, next.Receive) || old.Runtime.State != next.Runtime.State || old.Runtime.Cache != next.Runtime.Cache || old.Limits.Concurrency != next.Limits.Concurrency || old.Limits.Bandwidth != next.Limits.Bandwidth || !reflect.DeepEqual(old.Metrics, next.Metrics) || old.Keychain != next.Keychain || !reflect.DeepEqual(old.Recovery, next.Recovery) {
 		return errors.New("runtime paths, listener or trust settings require restart")
 	}
@@ -46,7 +49,36 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	a.mu.Unlock()
 	return nil
 }
+
+// Keep each job's store at admission, even if a reload moves its source.
+type storeUse struct {
+	name      string
+	exclusive bool
+}
+
+func scheduledStore(c *config.Config, key string) storeUse {
+	if source, ok := strings.CutPrefix(key, "run-"); ok {
+		return storeUse{name: c.Sources[source].To}
+	}
+	return storeUse{name: strings.TrimPrefix(key, "verify-"), exclusive: true}
+}
+
+func (want storeUse) conflicts(running map[string]storeUse) bool {
+	for _, use := range running {
+		if want.name == use.name && (want.exclusive || use.exclusive) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) Serve(parent context.Context) error {
+	return ServeWithReady(parent, a, nil)
+}
+
+// ServeWithReady closes ready after startup recovery, before the first
+// scheduling pass. On startup failure only the return value is signaled.
+func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error {
 	ctx, cancel := context.WithCancel(parent)
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
@@ -89,7 +121,10 @@ func (a *App) Serve(parent context.Context) error {
 			return e
 		}
 	}
-	running := map[string]bool{}
+	if ready != nil {
+		close(ready)
+	}
+	running := map[string]storeUse{}
 	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
 	type result struct {
@@ -128,12 +163,14 @@ func (a *App) Serve(parent context.Context) error {
 		var ready []*schedule.Tick
 		for k, s := range jobs {
 			t := ticks[k]
-			if t == nil || !running[k] && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
+			_, active := running[k]
+			if t == nil || !active && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
 				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
 				}
 				ticks[k] = t
+				delete(retryAt, k)
 			}
 			if name, ok := strings.CutPrefix(k, "run-"); ok {
 				timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
@@ -149,7 +186,7 @@ func (a *App) Serve(parent context.Context) error {
 					}
 				}
 			}
-			if t.Next.After(now) || retryAt[k].After(now) {
+			if t.Next.After(now) {
 				continue
 			}
 			if t.Due.IsZero() {
@@ -158,18 +195,33 @@ func (a *App) Serve(parent context.Context) error {
 					return e
 				}
 			}
-			if !running[k] {
+			if !active {
 				ready = append(ready, t)
 			}
 		}
-		sort.Slice(ready, func(i, j int) bool { return ready[i].Due.Before(ready[j].Due) })
+		sort.Slice(ready, func(i, j int) bool {
+			if ready[i].Due.Equal(ready[j].Due) {
+				return ready[i].Key < ready[j].Key
+			}
+			return ready[i].Due.Before(ready[j].Due)
+		})
+		// A queued verification must eventually drain earlier shared users.
+		waiting := map[string]bool{}
 		queued := len(ready)
 		for _, t := range ready {
 			if len(running) >= c.Limits.Concurrency {
 				break
 			}
+			if retryAt[t.Key].After(now) {
+				continue
+			}
+			use := scheduledStore(c, t.Key)
+			if waiting[use.name] || use.conflicts(running) {
+				waiting[use.name] = true
+				continue
+			}
 			k, id := t.Key, t.ID()
-			running[k] = true
+			running[k] = use
 			queued--
 			c := c
 			wg.Go(func() {
@@ -178,9 +230,7 @@ func (a *App) Serve(parent context.Context) error {
 					_, err = a.run(ctx, name, id)
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)
-					bounded, done := context.WithTimeout(ctx, timeout)
-					defer done()
-					err = a.Verify(bounded, strings.TrimPrefix(k, "verify-"), false)
+					err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
 				}
 				select {
 				case results <- result{k, err}:
@@ -203,6 +253,12 @@ func (a *App) Serve(parent context.Context) error {
 			}
 			if ctx.Err() != nil {
 				return nil
+			}
+			if errors.Is(res.err, local.ErrBusy) {
+				// Another process, stream or export holds a lock. Retry admission
+				// on a later beat with the same durable Due, before any hooks.
+				retryAt[res.k] = time.Now().Add(time.Second)
+				continue
 			}
 			if res.err != nil {
 				slog.Warn("scheduled operation failed", "job", res.k)

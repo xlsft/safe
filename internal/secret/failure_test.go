@@ -191,7 +191,7 @@ func TestWriteFailurePreservesPreviousGeneration(t *testing.T) {
 	tmp, e := os.CreateTemp(d, ".safe-")
 	check(t, e)
 	check(t, tmp.Close())
-	reject(t, commitTemp(tmp, dest, []byte("partial"), false))
+	reject(t, CommitTemp(tmp, dest, []byte("partial"), false))
 	b, e := os.ReadFile(dest)
 	check(t, e)
 	if string(b) != "old" {

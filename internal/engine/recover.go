@@ -15,6 +15,23 @@ import (
 	"github.com/xlsft/safe/internal/secret"
 )
 
+// ConfirmRecovery uses a rescue descriptor on a trusted recovery machine.
+// Never load the offline identity into the worker to perform this step.
+func (a *App) ConfirmRecovery(ctx context.Context, store string) (string, error) {
+	c := a.Config()
+	if c.Recovery != nil || len(c.Sources) != 0 || c.Node != nil {
+		return "", errors.New("use a store-only recovery descriptor with the original offline identity")
+	}
+	r, e := a.repository(ctx, c, store, nil)
+	if e != nil {
+		return "", e
+	}
+	if e = r.ConfirmRecovery(ctx); e != nil {
+		return "", e
+	}
+	return r.ID, nil
+}
+
 // RecoverBundle accepts a digest obtained independently of the untrusted store.
 // It never executes the restored configuration or writes out cleartext entries.
 func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) error {

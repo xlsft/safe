@@ -44,7 +44,11 @@ func (t *Tick) Advance(s config.Schedule, now time.Time) error {
 	if e != nil {
 		return e
 	}
-	if t.Due.In(now.Location()).Format("200601021504") == next.Format("200601021504") {
+	// A backward clock transition can revisit several matching minutes.
+	// Compare in the configured zone since a reloaded Due has a fixed offset.
+	const minute = "200601021504"
+	handled := t.Due.In(now.Location()).Format(minute)
+	for e == nil && next.Format(minute) <= handled {
 		next, e = s.Next(next)
 	}
 	t.Next = next

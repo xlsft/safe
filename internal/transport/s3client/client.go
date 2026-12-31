@@ -68,10 +68,18 @@ func (c *Client) Charge(ctx context.Context, n int) error {
 func (c *Client) Key(k string) *string { return aws.String(c.Config.Prefix + k) }
 func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.Time) error) error {
 	p := s3.NewListObjectsV2Paginator(c.API, &s3.ListObjectsV2Input{Bucket: &c.Config.Bucket, Prefix: c.Key(prefix)})
+	seen := make(map[string]bool)
 	for p.HasMorePages() {
 		v, e := p.NextPage(ctx)
 		if e != nil {
 			return e
+		}
+		if aws.ToBool(v.IsTruncated) {
+			token := aws.ToString(v.NextContinuationToken)
+			if token == "" || seen[token] {
+				return errors.New("incomplete S3 listing: missing or repeated continuation token")
+			}
+			seen[token] = true
 		}
 		for _, o := range v.Contents {
 			k, ok := strings.CutPrefix(aws.ToString(o.Key), c.Config.Prefix)
@@ -81,9 +89,6 @@ func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.T
 			if e = fn(k, aws.ToTime(o.LastModified)); e != nil {
 				return e
 			}
-		}
-		if aws.ToBool(v.IsTruncated) && v.NextContinuationToken == nil {
-			return errors.New("incomplete S3 listing")
 		}
 	}
 	return nil

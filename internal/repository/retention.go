@@ -89,10 +89,25 @@ func (r *Repo) Retire(ctx context.Context, all, expired []Snapshot) error {
 	if len(held) > 0 {
 		return errors.New("repository has unresolved holds")
 	}
+	if len(expired) == 0 {
+		return nil
+	}
+	retiring := make(map[string]bool, len(expired))
+	for _, s := range expired {
+		retiring[s.ID] = true
+	}
+	var live []Snapshot
 	for _, s := range all {
-		if e = r.Check(ctx, s, 0, 0); e != nil {
-			return e
+		if !retiring[s.ID] {
+			live = append(live, s)
 		}
+	}
+	if e = r.CheckMany(ctx, expired, 0, 0); e != nil {
+		return e
+	}
+	// A successful HEAD cannot establish that the remaining copy is readable.
+	if e = r.CheckMany(ctx, live, 0, 1); e != nil {
+		return e
 	}
 	for _, s := range expired {
 		if e := r.put(ctx, r.record(s, "retired"), []byte(s.ID)); e != nil {
@@ -121,30 +136,26 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			return e
 		}
 	}
-	candidates := map[string]bool{}
-	sweep := func() error {
-		if len(candidates) == 0 {
-			return nil
-		}
-		for _, s := range live {
-			if e := r.Refs(ctx, s, func(k string) error { delete(candidates, k); return nil }); e != nil {
-				return e
-			}
-		}
-		for k := range candidates {
-			if e := r.Storage.Delete(ctx, k); e != nil {
-				return e
-			}
-		}
-		clear(candidates)
-		return nil
-	}
+	// Discover every retirement before sweeping. An old snapshot may share
+	// a block with a younger retirement listed later, even in another source.
+	protected := live
+	var pending []Snapshot
+	cutoff := time.Now().Add(-grace)
 	e = r.Storage.Walk(ctx, "v1/", func(k string, t time.Time) error {
-		if !strings.Contains(k, "/retired/") || time.Since(t) < grace {
+		if !strings.Contains(k, "/retired/") {
 			return nil
 		}
 		id, e := r.get(ctx, k, 256)
 		if e != nil {
+			return e
+		}
+		done := strings.Replace(k, "/retired/", "/collected/", 1)
+		if previous, e := r.get(ctx, done, 256); e == nil {
+			if string(previous) != string(id) {
+				return ErrCorrupt
+			}
+			return nil
+		} else if !errors.Is(e, ErrMissing) {
 			return e
 		}
 		key := strings.Replace(k, "/retired/", "/commits/", 1)
@@ -156,7 +167,64 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		if json.Unmarshal(b, &s) != nil || s.ID != string(id) || r.record(s, "retired") != k {
 			return ErrCorrupt
 		}
-		return r.Refs(ctx, s, func(key string) error {
+		if grace > 0 && t.After(cutoff) {
+			protected = append(protected, s)
+		} else {
+			pending = append(pending, s)
+		}
+		return nil
+	})
+	if e != nil {
+		return e
+	}
+	checked := false
+	candidates := map[string]bool{}
+	type receipt struct {
+		key string
+		id  []byte
+	}
+	var completed []receipt
+	sweep := func() error {
+		if len(candidates) == 0 && len(completed) == 0 {
+			return nil
+		}
+		for _, s := range protected {
+			if e := r.Refs(ctx, s, func(k string) error { delete(candidates, k); return nil }); e != nil {
+				return e
+			}
+		}
+		// The grace period may have elapsed since retirement. Authenticate
+		// the live payload once, just before the first destructive batch.
+		if !checked && len(candidates) > 0 {
+			if e := r.CheckMany(ctx, live, 0, 1); e != nil {
+				return e
+			}
+			checked = true
+		}
+		for k := range candidates {
+			// An earlier attempt may have stopped partway through this batch.
+			if e := r.Storage.Head(ctx, k); errors.Is(e, ErrMissing) {
+				continue
+			} else if e != nil {
+				return e
+			}
+			if e := r.Storage.Delete(ctx, k); e != nil {
+				return e
+			}
+		}
+		// A snapshot shared with a live receipt will be reconsidered
+		// through that receipt when it too is retired.
+		for _, done := range completed {
+			if e := r.put(ctx, done.key, done.id); e != nil {
+				return e
+			}
+		}
+		completed = completed[:0]
+		clear(candidates)
+		return nil
+	}
+	for _, s := range pending {
+		e = r.Refs(ctx, s, func(key string) error {
 			if strings.Contains(key, "/blocks/") {
 				candidates[key] = true
 			}
@@ -165,9 +233,15 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			}
 			return nil
 		})
-	})
-	if e != nil {
-		return e
+		if e != nil {
+			return e
+		}
+		completed = append(completed, receipt{r.record(s, "collected"), []byte(s.ID)})
+		if len(completed) >= 4096 {
+			if e = sweep(); e != nil {
+				return e
+			}
+		}
 	}
 	return sweep()
 }

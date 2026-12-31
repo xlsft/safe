@@ -101,6 +101,8 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 	if h.app.Config().Sources[reply.Path].Parent != "" {
 		_, e = h.app.RunOccurrence(ctx, reply.Path, reply.ID)
 		switch {
+		case errors.Is(e, state.ErrBusy), errors.Is(e, engine.ErrUnconfirmed):
+			return nil // Retry admission on the next poll with the same ID.
 		case errors.Is(e, engine.ErrParentOffline):
 			return e
 		case errors.Is(e, engine.ErrHeld):
@@ -204,7 +206,10 @@ func (h *hub) serve(ctx context.Context) error {
 func Serve(ctx context.Context, a *engine.App) error {
 	c := a.Config()
 	s := share.New(a)
-	jobs := []func(context.Context) error{a.Serve}
+	ready := make(chan struct{})
+	jobs := []func(context.Context) error{func(ctx context.Context) error {
+		return engine.ServeWithReady(ctx, a, ready)
+	}}
 	if c.Share != nil {
 		jobs = append(jobs, s.Serve)
 	}
@@ -220,7 +225,14 @@ func Serve(ctx context.Context, a *engine.App) error {
 		}
 		jobs = append(jobs, h.serve)
 		if c.Node.Network != "" {
-			jobs = append(jobs, h.watch)
+			jobs = append(jobs, func(ctx context.Context) error {
+				select {
+				case <-ready:
+					return h.watch(ctx)
+				case <-ctx.Done():
+					return nil
+				}
+			})
 		}
 	}
 	child, cancel := context.WithCancel(ctx)

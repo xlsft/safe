@@ -45,7 +45,7 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	label := fmt.Sprintf("{source=%q}", source)
 	m.record("safe_backup_last_duration_seconds"+label, time.Since(begin).Seconds(), false)
 	if err == nil {
-		for k, v := range map[string]int64{"success_timestamp_seconds": s.Completed.Unix(), "logical_bytes": s.Bytes, "uploaded_bytes": s.Uploaded, "reused_bytes": s.Reused} {
+		for k, v := range map[string]int64{"success_timestamp_seconds": s.Completed.Unix(), "logical_bytes": s.LogicalSize(), "uploaded_bytes": s.Uploaded, "reused_bytes": s.Reused} {
 			m.record("safe_backup_last_"+k+label, float64(v), false)
 		}
 	}

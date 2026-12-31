@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -137,8 +138,58 @@ func TestWebhookBoundaries(t *testing.T) {
 	if e := webhook.Post(ctx, url, "", nil); e == nil || strings.Contains(e.Error(), "private") {
 		t.Fatal(e)
 	}
-	reject(t, webhook.Post(ctx, url, "secret", nil))
+	if e := webhook.Post(ctx, url, "secret", nil); e == nil || e.Error() != "integration rejected event" {
+		t.Fatalf("expected a redacted rejection, got %v", e)
+	}
 	if calls != 2 {
 		t.Fatal("unexpected outbound request")
 	}
+}
+
+func TestWebhookRetryAfter(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	c.Integrations["audit"].Webhook.Token = config.Secret{}
+	a := &App{cfg: c}
+	a.emit(event.Event{Kind: "completed"})
+
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		start := time.Now().UTC()
+		steps := []struct {
+			status int
+			header string
+			wait   time.Duration
+		}{
+			{429, "30", 30 * time.Second},
+			{503, start.Add(7 * time.Minute).Format(http.TimeFormat), 6*time.Minute + 30*time.Second},
+			{429, "1", 4 * time.Second},
+			{429, "0", 8 * time.Second},
+			{429, start.Format(http.TimeFormat), 16 * time.Second},
+			{429, "invalid", 32 * time.Second},
+			{429, "10000000000", 64 * time.Second},
+		}
+		next := start
+		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			if now := time.Now(); !now.Equal(next) {
+				t.Errorf("retried after %v, want %v", now.Sub(start), next.Sub(start))
+			}
+			if len(steps) == 0 {
+				cancel()
+				return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+			}
+			step := steps[0]
+			steps = steps[1:]
+			next = next.Add(step.wait)
+			return &http.Response{StatusCode: step.status, Header: http.Header{"Retry-After": {step.header}}, Body: http.NoBody}, nil
+		})
+		a.deliver(ctx, "audit")
+		if ctx.Err() != context.Canceled {
+			t.Fatal("retry timed out")
+		}
+	})
 }

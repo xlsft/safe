@@ -83,3 +83,19 @@ func TestQueueIsolationAndMetrics(t *testing.T) {
 		t.Fatal("reload mutated live config")
 	}
 }
+
+func TestReloadKeepsGatewayLifecycleConsistent(t *testing.T) {
+	c, e := config.Load("../../examples/fleet/safe.yaml")
+	must(t, e)
+	without := *c
+	without.Share = nil
+	for _, pair := range [][2]*config.Config{{c, &without}, {&without, c}} {
+		a, e := Open(t.Context(), pair[0], Options{AllowHooks: true})
+		must(t, e)
+		reject(t, a.Reload(t.Context(), pair[1]))
+		if a.Config() != pair[0] {
+			t.Fatal("activated a plan with an unavailable listener")
+		}
+		a.Close()
+	}
+}

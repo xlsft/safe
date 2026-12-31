@@ -147,13 +147,15 @@ func TestRestoreRejectsBadTrees(t *testing.T) {
 	malformed.Size = 1
 	hard := ent("hardlink", "link")
 	hard.Link = []byte("missing")
+	dirty := hard
+	dirty.Link = []byte("./x")
 	sym := ent("symlink", "x")
 	sym.Link = []byte("destination")
 	invalid := ent("dir", "bad")
 	invalid.Attrs = map[string][]byte{"bad\x00attr": {1}}
 	for idx, seq := range [][]repo.Entry{
 		{file}, {base, ent("file", "../escape")}, {base, ent("file", "unknown/path")}, {base, ent("unknown", "x")},
-		{base, hard}, {base, file, sym}, {base, file, file}, {base, sub, file, sub}, {base, malformed}, {base, invalid}, {base, invalid, file},
+		{base, hard}, {base, file, dirty}, {base, file, sym}, {base, file, file}, {base, sub, file, sub}, {base, malformed}, {base, invalid}, {base, invalid, file},
 	} {
 		e := Restore(ctx, t.TempDir()+"/out", func(s Sink) error {
 			for _, v := range seq {
