@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -200,13 +202,55 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	if a.Server.Local {
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
-		return cmd.Run()
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		err := cmd.Wait()
+		// A shell may exit before its children, including during cancellation.
+		// Give the group a bounded time to drain even if ctx has expired.
+		end := time.Now().Add(time.Second)
+		for HookGroupActive(cmd.Process.Pid) {
+			if time.Now().After(end) {
+				return errors.Join(err, &PendingHook{Group: cmd.Process.Pid})
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return err
 	}
 	var quoted []string
 	for _, s := range args {
 		quoted = append(quoted, "'"+strings.ReplaceAll(s, "'", "'\\''")+"'")
 	}
 	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
+}
+
+// PendingHook prevents cleanup from racing a local hook's remaining children.
+type PendingHook struct{ Group int }
+
+func (e *PendingHook) Error() string {
+	return fmt.Sprintf("local hook process group %d may still be running", e.Group)
+}
+
+// HookGroupActive probes the group without signaling processes on a later
+// retry, when its numeric ID could have been reused.
+func HookGroupActive(group int) bool {
+	return groupActive(group, os.Getpid() == 1)
+}
+
+func groupActive(group int, reap bool) bool {
+	for !errors.Is(unix.Kill(-group, 0), unix.ESRCH) {
+		// As container init we inherit orphaned descendants. Reap only
+		// children from this group and only after the leader has exited.
+		if !reap {
+			return true
+		}
+		if pid, _ := unix.Wait4(-group, nil, unix.WNOHANG, nil); pid <= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error { return WriteEntry(out, v, r) }

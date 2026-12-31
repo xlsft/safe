@@ -257,6 +257,22 @@ func (a *App) terminal(name, store, run string, snap repo.Snapshot, err error, s
 	a.emit(event.Event{Source: name, Store: store, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
 }
 
+// Older journals contain only the embedded Server fields. A local process
+// group is recorded only when we could not confirm that a hook stopped.
+type cleanupJournal struct {
+	config.Server
+	Group int `json:",omitempty"`
+}
+
+func retainHookGroup(c *config.Config, path string, v config.Server, err error) error {
+	pending, ok := errors.AsType[*server.PendingHook](err)
+	if !ok {
+		return err
+	}
+	raw, _ := json.Marshal(cleanupJournal{v, pending.Group})
+	return errors.Join(err, local.Write(c, path, raw, false))
+}
+
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
 	v := *s.Server
 	// Reject a known private root before hooks. Resolve mount and link
@@ -297,9 +313,13 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 			return e
 		}
 		defer func() {
+			if _, pending := errors.AsType[*server.PendingHook](err); pending {
+				err = fmt.Errorf("%w: %w", errCleanup, retainHookGroup(c, journal, v, err))
+				return
+			}
 			stop, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			e := access.Hook(stop, v.Hooks.After)
+			e := retainHookGroup(c, journal, v, access.Hook(stop, v.Hooks.After))
 			if e == nil {
 				e = os.Remove(journal)
 			}
@@ -338,13 +358,16 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 	if e != nil {
 		return e
 	}
-	var old config.Server
+	var old cleanupJournal
 	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || !slices.Equal(old.Hooks.After, s.Server.Hooks.After) {
 		return errors.New("cleanup configuration changed: manual review required")
 	}
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
+	if old.Group != 0 && (old.Group < 2 || server.HookGroupActive(old.Group)) {
+		return &server.PendingHook{Group: old.Group}
+	}
 	if e = access.Hook(ctx, s.Server.Hooks.After); e != nil {
-		return e
+		return retainHookGroup(c, path, *s.Server, e)
 	}
 	return os.Remove(path)
 }

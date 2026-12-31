@@ -100,6 +100,8 @@ server:
 
 The operator installs these example programs. The proposed runner requires `--allow-hooks` or the embedded equivalent to enable them. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
 
+Keep local hooks in the foreground and in the process group Safe creates for them. On cancellation Safe terminates the group and waits for it to exit before starting `after`. If a process remains, Safe keeps the cleanup journal. Check the service and the reported process group before retrying `safe cleanup`. A detached process or a remote command can outlive cancellation.
+
 1. Preflight credentials, capacity, executable access and the destination. Record the pending cleanup durably before attempting `before`.
 2. Run `before`, validate the resulting root and capture files to the encrypted store in bounded chunks. A nonzero exit, timeout or lost SSH session fails capture.
 3. Attempt configured `after` even after a partial `before`, failed copy or cancellation. Run it with an independent deadline after the last source read and before publishing the snapshot. Network stalls can prolong capture. Prefer hooks that mount a stable snapshot to stopping writers for the entire upload. If it fails, block new runs for the source, alert and require successful cleanup. Never publish that attempt.
