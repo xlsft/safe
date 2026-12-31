@@ -176,7 +176,9 @@ func (a Access) Capture(ctx context.Context, sink Sink) error {
 	if e != nil {
 		return e
 	}
-	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error { return receive(r, sink) })
+	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error {
+		return receiveTree(r, v.Mounts, sink)
+	})
 }
 func (a Access) Hook(ctx context.Context, args []string) error {
 	if len(args) == 0 {

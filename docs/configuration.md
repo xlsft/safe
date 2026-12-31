@@ -45,12 +45,15 @@ Choose exactly one access method. Use `server: {local: true}` to read files on t
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
 | `hooks` | Optional commands around capture. Omit to run neither. See [capture hooks](#capture-hooks). |
+| `mounts` | Optional list of required Linux mount points relative to the selected root, e.g. `[/data, /srv]`. Use `[/]` when the root itself must be mounted. |
 | `include` | Optional nonempty list of distinct paths anchored at the selected root. Omit to take the entire tree. |
 | `exclude` | Optional nonempty list of distinct paths to omit from the selection. Defaults to no additional exclusions. |
 
 Match a file or a directory and its descendants at path boundaries. With `root: /host`, `include: [/srv]` and `exclude: [/srv/logs]`, Safe reads `/host/srv/data`, skips `/host/srv/logs` and still includes `/host/srv/logstash`. Walk necessary ancestors without including their siblings. Do not follow symlink components to resolve filters. Missing explicit includes fail the run. An absent exclusion is harmless.
 
 Exclusions win regardless of order. Reject relative paths, traversal, globs and a selection entirely masked by exclusions. Apply mandatory mount and self-exclusion rules even when explicitly included. The top-level `include` loads YAML files and is independent of these filters.
+
+On Linux, Safe records selected mount boundaries in the root entry. A change during the walk fails capture. A boundary missing since the previous successful capture of the same selection fails publication, even if the underlying directory exists. For a planned removal, change the selection explicitly and review the held snapshot. The first capture and upgrades from older snapshots have no baseline. Specify `mounts` to require volumes from the first run. Upgrade SSH readers and network peers together. The check observes mount paths in the reader's namespace and cannot identify a replacement disk mounted in the same place.
 
 Local reads use the process identity and mount namespace. In a container, mount the intended host tree read-only and use an explicit root such as `server: {local: true, root: /host}`. An exclusion of `/var/tmp` then skips `/host/var/tmp`. Check the mount before scanning. The container's own root is a different tree.
 

@@ -29,6 +29,9 @@ type Entry struct {
 	Metadata map[string]string `json:",omitempty"`
 	Version  string            `json:",omitempty"`
 
+	// Only the root entry carries selected Linux mount boundaries.
+	Mounts [][]byte `json:",omitempty"`
+
 	// Darwin stores native ACLs separately from extended attributes.
 	DarwinACL []byte `json:",omitempty"`
 }

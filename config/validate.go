@@ -133,6 +133,11 @@ func (c *Config) Validate() error {
 					return f("server", "invalid path "+p)
 				}
 			}
+			for _, p := range v.Mounts {
+				if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") || !Selected(p, v.Include, v.Exclude, true) {
+					return f("server.mounts", "expected a selected absolute path")
+				}
+			}
 			for _, p := range v.Include {
 				if !Selected(p, nil, v.Exclude, false) {
 					return f("server.include", "excluded path "+p)

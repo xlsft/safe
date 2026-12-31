@@ -252,6 +252,11 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 	if prev.Selection != s.Selection {
 		return "selection_changed", nil
 	}
+	if s.Kind == "server" && prev.Kind == "server" {
+		if err := r.requirePreviousMounts(ctx, prev, s); err != nil {
+			return "", err
+		}
+	}
 	if c.Guard.MaxDeletion == "" || prev.Count == 0 {
 		return "", nil
 	}

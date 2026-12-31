@@ -46,12 +46,18 @@ func loadMounts(root, table string) (map[string]bool, error) {
 			return nil, errors.New("invalid mountinfo")
 		}
 		p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(fields[4])
-		if p == root || !config.Inside(p, root) {
+		if p == root || p != "/" && config.Inside(root, p) {
+			// A requested root is always walked, including a mounted volume or bind root.
+			out[p] = false
+			continue
+		}
+		if !config.Inside(p, root) {
 			continue
 		}
 		switch rest[0] {
 		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "bcachefs":
 			if fields[3] == "/" || rest[0] == "btrfs" {
+				out[p] = false
 				continue
 			}
 		}
@@ -125,6 +131,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
+	boundaries := mountPaths(abs, v, skip)
+	if err := requireMounts(v.Mounts, boundaries); err != nil {
+		return err
+	}
 	hidden := make(map[[2]uint64]bool, len(private))
 	for _, info := range private {
 		st := info.Sys().(*syscall.Stat_t)
@@ -167,6 +177,9 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			}
 		}
 		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
+		if rel == "." {
+			ent.Mounts = boundaries
+		}
 		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			return nil
 		}
@@ -206,6 +219,13 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	})
 	if e != nil {
 		return e
+	}
+	after, e := inventory(abs)
+	if e != nil {
+		return e
+	}
+	if !sameMounts(boundaries, mountPaths(abs, v, after)) {
+		return errors.New("mount layout changed during capture")
 	}
 	for _, p := range v.Include {
 		if !found[p] {

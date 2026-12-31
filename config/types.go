@@ -90,6 +90,7 @@ type Server struct {
 	Local            bool
 	Identity         Secret
 	Include, Exclude []string
+	Mounts           []string
 	Hooks            struct{ Before, After []string }
 }
 type Integration struct {

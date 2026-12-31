@@ -51,7 +51,7 @@ func TestMountSelection(t *testing.T) {
 `), 0600))
 	skip, e := loadMounts("/data", file)
 	ok(t, e)
-	if !skip["/data/temp files"] || !skip["/data/bind"] || len(skip) != 2 {
+	if !skip["/data/temp files"] || !skip["/data/bind"] || len(skip) != 4 || skip["/data"] || skip["/data/boot"] {
 		t.Fatal(skip)
 	}
 }
