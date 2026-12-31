@@ -136,6 +136,47 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			return e
 		}
 	}
+	// Discover every retirement before sweeping. An old snapshot may share
+	// a block with a younger retirement listed later, even in another source.
+	protected := live
+	var pending []Snapshot
+	cutoff := time.Now().Add(-grace)
+	e = r.Storage.Walk(ctx, "v1/", func(k string, t time.Time) error {
+		if !strings.Contains(k, "/retired/") {
+			return nil
+		}
+		id, e := r.get(ctx, k, 256)
+		if e != nil {
+			return e
+		}
+		done := strings.Replace(k, "/retired/", "/collected/", 1)
+		if previous, e := r.get(ctx, done, 256); e == nil {
+			if string(previous) != string(id) {
+				return ErrCorrupt
+			}
+			return nil
+		} else if !errors.Is(e, ErrMissing) {
+			return e
+		}
+		key := strings.Replace(k, "/retired/", "/commits/", 1)
+		b, e := r.get(ctx, key, maxMeta)
+		if e != nil {
+			return e
+		}
+		var s Snapshot
+		if json.Unmarshal(b, &s) != nil || s.ID != string(id) || r.record(s, "retired") != k {
+			return ErrCorrupt
+		}
+		if grace > 0 && t.After(cutoff) {
+			protected = append(protected, s)
+		} else {
+			pending = append(pending, s)
+		}
+		return nil
+	})
+	if e != nil {
+		return e
+	}
 	checked := false
 	candidates := map[string]bool{}
 	type receipt struct {
@@ -147,7 +188,7 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		if len(candidates) == 0 && len(completed) == 0 {
 			return nil
 		}
-		for _, s := range live {
+		for _, s := range protected {
 			if e := r.Refs(ctx, s, func(k string) error { delete(candidates, k); return nil }); e != nil {
 				return e
 			}
@@ -182,32 +223,7 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		clear(candidates)
 		return nil
 	}
-	e = r.Storage.Walk(ctx, "v1/", func(k string, t time.Time) error {
-		if !strings.Contains(k, "/retired/") || time.Since(t) < grace {
-			return nil
-		}
-		id, e := r.get(ctx, k, 256)
-		if e != nil {
-			return e
-		}
-		done := strings.Replace(k, "/retired/", "/collected/", 1)
-		if previous, e := r.get(ctx, done, 256); e == nil {
-			if string(previous) != string(id) {
-				return ErrCorrupt
-			}
-			return nil
-		} else if !errors.Is(e, ErrMissing) {
-			return e
-		}
-		key := strings.Replace(k, "/retired/", "/commits/", 1)
-		b, e := r.get(ctx, key, maxMeta)
-		if e != nil {
-			return e
-		}
-		var s Snapshot
-		if json.Unmarshal(b, &s) != nil || s.ID != string(id) || r.record(s, "retired") != k {
-			return ErrCorrupt
-		}
+	for _, s := range pending {
 		e = r.Refs(ctx, s, func(key string) error {
 			if strings.Contains(key, "/blocks/") {
 				candidates[key] = true
@@ -220,14 +236,12 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		if e != nil {
 			return e
 		}
-		completed = append(completed, receipt{done, id})
+		completed = append(completed, receipt{r.record(s, "collected"), []byte(s.ID)})
 		if len(completed) >= 4096 {
-			return sweep()
+			if e = sweep(); e != nil {
+				return e
+			}
 		}
-		return nil
-	})
-	if e != nil {
-		return e
 	}
 	return sweep()
 }

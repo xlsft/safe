@@ -101,3 +101,31 @@ func TestCollectionCheckpointAfterSuccess(t *testing.T) {
 	r.Storage = brokenStore{m, "get", "/manifests/"}
 	must(t, r.Collect(ctx, 0))
 }
+
+type retirementTimes struct {
+	memory
+	ages map[string]time.Duration
+}
+
+func (m retirementTimes) Walk(ctx context.Context, prefix string, fn func(string, time.Time) error) error {
+	return m.memory.Walk(ctx, prefix, func(k string, now time.Time) error {
+		return fn(k, now.Add(-m.ages[k]))
+	})
+}
+
+func TestCollectRespectsMostRecentRetirement(t *testing.T) {
+	ctx := t.Context()
+	r, m := fresh(t)
+	first := publish(t, r, capture(t, r, "web", "shared", "old"), "")
+	second := publish(t, r, capture(t, r, "files", "shared"), "")
+	must(t, r.Retire(ctx, []Snapshot{first, second}, []Snapshot{first}))
+	must(t, r.Retire(ctx, []Snapshot{second}, []Snapshot{second}))
+	ages := map[string]time.Duration{r.record(first, "retired"): 25 * time.Hour}
+	r.Storage = retirementTimes{m, ages}
+	must(t, r.Collect(ctx, 24*time.Hour))
+	must(t, r.Check(ctx, second, 0, 1))
+	failed(t, r.Check(ctx, first, 0, 1))
+	ages[r.record(second, "retired")] = 25 * time.Hour
+	must(t, r.Collect(ctx, 24*time.Hour))
+	failed(t, r.Check(ctx, second, 0, 1))
+}
