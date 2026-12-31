@@ -74,7 +74,10 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		if json.Unmarshal(b, &state) != nil {
 			return errors.New("invalid verification journal")
 		}
-	} else if !os.IsNotExist(e) {
+	} else if os.IsNotExist(e) {
+		_, e = os.Lstat(path + ".failed")
+		state.Failed = !os.IsNotExist(e)
+	} else {
 		// Older versions could write a journal too large to reopen.
 		// Only a fresh full scan can replace such a private journal.
 		info, statErr := os.Lstat(path)
@@ -88,9 +91,16 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	state.Failed = true
 	if e = state.save(c, path); e != nil {
 		if !failed && state.Cursor == 0 && state.ID != "" {
-			return errors.Join(e, os.Remove(path))
+			// Rename needs no second copy of the journal. Its presence
+			// preserves the full-check requirement across restarts.
+			if moveErr := os.Rename(path, path+".failed"); moveErr != nil {
+				return errors.Join(e, moveErr, os.Remove(path))
+			}
 		}
 		return e
+	}
+	if failed {
+		_ = os.Remove(path + ".failed")
 	}
 	r, e := a.repository(ctx, c, name, nil)
 	if e != nil {

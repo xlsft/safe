@@ -154,6 +154,22 @@ func TestVerificationJournalWriteFailureRevokesPrune(t *testing.T) {
 	c.Limits.Disk.Max = budget
 	_, e := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
 	reject(t, e)
+	// Losing the ability to write the failure flag must not look like
+	// a fresh installation without any previous verification errors.
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", false))
+	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	reject(t, e)
+	must(t, f.Verify(ctx, "archive", true))
+	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	must(t, e)
+	// Even a blocked fallback path must not leave the old success in place.
+	must(t, os.Mkdir(c.Runtime.State+"/verify-archive.json.failed", 0700))
+	c.Limits.Disk.Max = "1B"
+	reject(t, f.Verify(ctx, "archive", true))
+	c.Limits.Disk.Max = budget
+	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+	reject(t, e)
 }
 
 func TestPruneRequiresVerifiedInventory(t *testing.T) {
