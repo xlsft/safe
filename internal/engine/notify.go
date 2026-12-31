@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -99,6 +100,9 @@ func (a *App) deliver(ctx context.Context, name string) {
 			a.metrics.add("safe_integration_errors_total", name, 1)
 			slog.Warn("delivery failed", "integration", name)
 			wait = delay
+			if rejection, ok := errors.AsType[*webhook.Rejection](e); ok {
+				wait = max(wait, rejection.RetryAfter)
+			}
 			delay = min(5*time.Minute, delay*2)
 		} else {
 			delay = time.Second
