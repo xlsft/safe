@@ -41,3 +41,26 @@ func TestReject(t *testing.T) {
 		}
 	}
 }
+
+func TestIncludeInLiteralDirectory(t *testing.T) {
+	d := filepath.Join(t.TempDir(), "inventory [daily]")
+	if err := os.Mkdir(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := os.ReadFile("../safe.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "part.yaml"), plan, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(d, "safe.yaml")
+	for _, pat := range []string{"part.yaml", "./part*.yaml"} {
+		if err := os.WriteFile(file, []byte("include: ['"+pat+"']"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(file); err != nil {
+			t.Errorf("include %q: %v", pat, err)
+		}
+	}
+}

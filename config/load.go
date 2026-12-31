@@ -10,6 +10,7 @@ import (
 	js "github.com/santhosh-tekuri/jsonschema/v6"
 	"go.yaml.in/yaml/v3"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -239,14 +240,15 @@ func (l *loader) read(file string, root bool) error {
 		l.loc[k] = at
 	}
 	if list, ok := data["include"].([]any); ok {
+		dir := filepath.Dir(file)
 		for _, x := range list {
 			pat := x.(string)
-			names, e := filepath.Glob(filepath.Join(filepath.Dir(file), pat))
+			names, e := fs.Glob(os.DirFS(dir), filepath.ToSlash(filepath.Clean(pat)))
 			if e != nil || len(names) == 0 {
 				return fmt.Errorf("%s: unmatched include %s", file, pat)
 			}
 			for _, name := range names {
-				if e := l.read(name, false); e != nil {
+				if e := l.read(filepath.Join(dir, name), false); e != nil {
 					return e
 				}
 			}
