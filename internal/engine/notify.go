@@ -183,9 +183,6 @@ func (a *App) deliver(ctx context.Context, name string) {
 				}
 				if e == nil && slices.Contains(v.Events, ev.Kind) {
 					file, e = a.sendQueued(ctx, c, v, name, file, ev)
-					if e != nil && e == ctx.Err() {
-						return // interrupted during a persisted cooldown
-					}
 				}
 				if e == nil {
 					e = os.Remove(file)
@@ -194,6 +191,9 @@ func (a *App) deliver(ctx context.Context, name string) {
 			}
 		}
 		if e != nil {
+			if errors.Is(e, ctx.Err()) {
+				return
+			}
 			a.metrics.add("safe_integration_errors_total", name, 1)
 			slog.Warn("delivery failed", "integration", name)
 			wait = delay

@@ -56,6 +56,9 @@ func Post(ctx context.Context, endpoint, token string, data any) error {
 	cl := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := cl.Do(req)
 	if e != nil {
+		if ctx.Err() != nil && errors.Is(e, ctx.Err()) {
+			return ctx.Err()
+		}
 		return errors.New("integration request failed")
 	}
 	defer res.Body.Close()
