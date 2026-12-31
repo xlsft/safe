@@ -38,6 +38,8 @@ type App struct {
 	global    *rate.Limiter
 	stop      context.CancelFunc
 	life      context.Context
+
+	incidentMu sync.Mutex
 }
 
 func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {

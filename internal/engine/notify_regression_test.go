@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -194,4 +196,88 @@ func TestParentAdmissionRetriesHaveOneTerminalEvent(t *testing.T) {
 			t.Errorf("got %d terminal events for %d attempts of one occurrence", len(rows), calls)
 		}
 	})
+}
+
+func TestFullOutboxRetainsIncidentAcrossRestart(t *testing.T) {
+	c := notificationPlan(t)
+	v := c.Integrations["audit"]
+	v.Events = []string{"failed", "expired", "recovered"}
+	c.Integrations = map[string]config.Integration{"audit": v, "second": v}
+	dir := filepath.Join(c.Runtime.State, "outbox", "audit")
+	must(t, os.MkdirAll(dir, 0700))
+	for i := range 256 {
+		must(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%020d-event.json", i)), []byte(`{"kind":"failed"}`), 0600))
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var emitted []string
+		a := &App{cfg: c, opts: Options{OnEvent: func(v event.Event) { emitted = append(emitted, v.ID) }}}
+		for _, kind := range []string{"expired", "recovered", "expired", "recovered"} {
+			a.emit(event.Event{Kind: kind, Source: "web"})
+			time.Sleep(time.Millisecond)
+		}
+		files, err := os.ReadDir(dir)
+		must(t, err)
+		if len(files) != 256 || strings.Contains(metricsText(a), "safe_integration_dropped_total") {
+			t.Errorf("ordinary outbox size %d, metrics %s", len(files), metricsText(a))
+		}
+		for _, name := range []string{"audit", "second"} {
+			var ids []string
+			var failures int
+			http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				var ev event.Event
+				must(t, json.NewDecoder(r.Body).Decode(&ev))
+				if ev.Kind == "failed" {
+					failures++
+				} else {
+					ids = append(ids, ev.ID)
+				}
+				return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			(&App{cfg: c}).deliver(ctx, name)
+			cancel()
+			want := emitted
+			if name == "audit" {
+				want = []string{emitted[0], emitted[3]}
+				if failures != 256 {
+					t.Errorf("got %d previous events", failures)
+				}
+			}
+			if !slices.Equal(ids, want) {
+				t.Errorf("%s delivered %v, want %v", name, ids, want)
+			}
+		}
+	})
+}
+
+func TestIncidentJournalInterruptedPromotion(t *testing.T) {
+	c := notificationPlan(t)
+	a := &App{cfg: c}
+	v := event.Event{ID: "same", Source: "web", Kind: "recovered", At: time.Now().UTC()}
+	must(t, queueEvent(c, "audit", v))
+	path := filepath.Join(c.Runtime.State, "incidents", "audit.json")
+	must(t, os.MkdirAll(filepath.Dir(path), 0700))
+	data, e := json.Marshal([]event.Event{v})
+	must(t, e)
+	must(t, os.WriteFile(path, data, 0600))
+	must(t, a.enqueueIncident(c, "audit", v))
+	must(t, a.enqueueIncident(c, "audit", event.Event{ID: "other", Source: "db", Kind: "expired", At: v.At}))
+	must(t, a.enqueueIncident(c, "audit", v))
+	pending, e := pendingIncidents(path)
+	must(t, e)
+	if len(pending) != 2 {
+		t.Fatal(pending)
+	}
+	must(t, a.promoteIncident(c, "audit"))
+	pending, e = pendingIncidents(path)
+	must(t, e)
+	if len(pending) != 1 || pending[0].ID != "other" {
+		t.Fatal(pending)
+	}
+	c.Limits.Disk.Max = "1B"
+	reject(t, a.promoteIncident(c, "audit"))
+	must(t, os.Remove(path))
+	must(t, os.Mkdir(path, 0700))
+	reject(t, a.enqueueIncident(c, "audit", v))
+	reject(t, a.promoteIncident(c, "audit"))
 }

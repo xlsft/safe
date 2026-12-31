@@ -27,15 +27,25 @@ func (a *App) enqueue(v event.Event) {
 		if !slices.Contains(adapter.Events, v.Kind) {
 			continue
 		}
-		dir := filepath.Join(c.Runtime.State, "outbox", name)
-		b, _ := json.Marshal(v)
-		path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID))
-		if local.Enqueue(c, path, b, 256) != nil {
+		var err error
+		if v.Kind == "expired" || v.Kind == "recovered" {
+			err = a.enqueueIncident(c, name, v)
+		} else {
+			err = queueEvent(c, name, v)
+		}
+		if err != nil {
 			a.metrics.add("safe_integration_dropped_total", name, 1)
 			slog.Warn("delivery queue full or unavailable", "integration", name)
 		}
 	}
 }
+
+func queueEvent(c *config.Config, name string, v event.Event) error {
+	file := fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID)
+	b, _ := json.Marshal(v)
+	return local.Enqueue(c, filepath.Join(c.Runtime.State, "outbox", name, file), b, 256)
+}
+
 func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, ev event.Event) error {
 	resolve := a.resolver(c)
 	switch {
@@ -208,6 +218,9 @@ func (a *App) deliver(ctx context.Context, name string) {
 			saveRetry(c, name, e)
 			wait, _ = time.ParseDuration(v.Heartbeat.Every)
 		} else if e == nil {
+			if err := a.promoteIncident(c, name); err != nil {
+				slog.Warn("could not restore pending incident", "integration", name)
+			}
 			dir := filepath.Join(c.Runtime.State, "outbox", name)
 			var file string
 			file, e = nextQueued(dir)
