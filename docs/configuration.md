@@ -58,7 +58,20 @@ For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `b
 
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 
-Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Preserve ownership by numeric ID, modes, timestamps, hard links, symbolic links, ACLs and extended attributes. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
+Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
+
+### File metadata on restore
+
+| Attribute | Linux | macOS |
+| --- | --- | --- |
+| File and directory names | Raw bytes, including non-UTF-8 names | Names accepted by the destination filesystem |
+| Numeric owner and group, file and directory mode | Preserved | Preserved |
+| Hard links and symbolic link targets | Preserved | Preserved |
+| Modification time | Includes dangling symlinks | Includes dangling symlinks |
+| Extended attributes | As exposed by the filesystem | As exposed by the filesystem |
+| Access control lists | POSIX ACLs exposed as extended attributes | Native macOS ACLs, checked after writing |
+
+Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata, including a native macOS ACL on Linux. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 
 ### Capture hooks
 

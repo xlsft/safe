@@ -173,6 +173,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		if e != nil {
 			return e
 		}
+		ent.DarwinACL, e = readDarwinACL(path)
+		if e != nil {
+			return fmt.Errorf("read ACL %q: %w", rel, e)
+		}
 		switch {
 		case info.IsDir():
 			ent.Kind = "dir"
@@ -246,10 +250,20 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 			defer parent.Close()
 			ts := unix.NsecToTimespec(v.Modified)
-			return unix.UtimesNanoAt(int(parent.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
+			err = unix.UtimesNanoAt(int(parent.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
+			if err != nil {
+				return err
+			}
+		} else {
+			t := time.Unix(0, v.Modified)
+			if err := r.Chtimes(name, t, t); err != nil {
+				return err
+			}
 		}
-		t := time.Unix(0, v.Modified)
-		return r.Chtimes(name, t, t)
+		if err := restoreDarwinACL(filepath.Join(dest, name), v.DarwinACL); err != nil {
+			return fmt.Errorf("restore ACL %q: %w", name, err)
+		}
+		return nil
 	}
 	pop := func() error { n := len(stack) - 1; v := stack[n]; stack = stack[:n]; return meta(v) }
 	e = each(func(v repo.Entry, rd io.Reader) error {

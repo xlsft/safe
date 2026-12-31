@@ -93,3 +93,11 @@ func TestSymlinkMtime(t *testing.T) {
 		t.Fatal("external symlink target modified")
 	}
 }
+
+func TestRejectInvalidDarwinACL(t *testing.T) {
+	d := t.TempDir() + "/restore"
+	err := Restore(t.Context(), d, func(s Sink) error {
+		return s(repo.Entry{Path: []byte("."), Kind: "dir", Mode: 0700, UID: os.Getuid(), GID: os.Getgid(), DarwinACL: []byte{1}}, nil)
+	})
+	bad(t, err)
+}

@@ -27,6 +27,9 @@ type Entry struct {
 	Headers  map[string]string `json:",omitempty"`
 	Metadata map[string]string `json:",omitempty"`
 	Version  string            `json:",omitempty"`
+
+	// Darwin stores native ACLs separately from extended attributes.
+	DarwinACL []byte `json:",omitempty"`
 }
 type Root struct {
 	Prefix                         string
