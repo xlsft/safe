@@ -53,3 +53,17 @@ func TestCaptureExcludesPrivateAliases(t *testing.T) {
 	c.Keychain.File = d + "/loop"
 	reject(t, capture(tree))
 }
+
+func TestPrivateRootRejectedBeforeHooks(t *testing.T) {
+	c, e := config.Load("../../safe.yaml")
+	must(t, e)
+	c.Runtime.State = t.TempDir()
+	s := c.Sources["web"]
+	s.Server = &config.Server{Local: true, Root: c.Runtime.State}
+	marker := t.TempDir() + "/started"
+	s.Server.Hooks.Before = []string{"/usr/bin/touch", marker}
+	reject(t, new(App).capture(t.Context(), c, "web", s, nil))
+	if _, e := os.Stat(marker); !os.IsNotExist(e) {
+		t.Fatal("hook ran before rejecting private root")
+	}
+}

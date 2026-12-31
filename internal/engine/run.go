@@ -237,6 +237,15 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 }
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
 	v := *s.Server
+	// Reject a known private root before hooks. Resolve mount and link
+	// targets again after preparation to account for changes on disk.
+	if v.Local {
+		for _, p := range append(secret.Paths(c), c.Runtime.State, c.Runtime.Cache) {
+			if p != "" && config.Inside(v.Root, p) {
+				return fmt.Errorf("refusing to capture private Safe path %s", v.Root)
+			}
+		}
+	}
 	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
 	if _, e := os.Stat(journal); !os.IsNotExist(e) {
