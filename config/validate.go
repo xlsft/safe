@@ -44,6 +44,9 @@ func (c *Config) Validate() error {
 		if c.Node == nil || c.Node.Listen == "" {
 			return fmt.Errorf("receive: node.listen required")
 		}
+		if v.Concurrency < 1 || v.Concurrency > 128 {
+			return fmt.Errorf("receive.%s.concurrency: expected a count from 1 to 128", name)
+		}
 		if _, ok := c.Stores[v.To]; !ok {
 			return fmt.Errorf("receive.%s: unknown store", name)
 		}
@@ -74,6 +77,9 @@ func (c *Config) Validate() error {
 	}
 	if Bytes(c.Limits.Disk.Max) <= 0 || Bytes(c.Limits.Disk.Reserve) <= 0 || Bytes(c.Limits.Bandwidth) < 0 {
 		return fmt.Errorf("limits: invalid size")
+	}
+	if c.Limits.Concurrency < 1 {
+		return fmt.Errorf("limits.concurrency: must be positive")
 	}
 	if !validRetries(c.Limits.Retries) {
 		return fmt.Errorf("limits.retries: expected a count from 0 to 10")
