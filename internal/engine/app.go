@@ -25,6 +25,7 @@ import (
 )
 
 type Options struct {
+	Forward    Forward
 	AllowHooks bool
 	Resolve    secret.Resolver
 	OnEvent    func(event.Event)
@@ -164,6 +165,7 @@ func (a *App) Init(ctx context.Context, name string) error {
 }
 
 type Recovery struct {
+	Network json.RawMessage `json:",omitempty"`
 	Plan    []byte
 	Entries map[string][]byte
 	Stores  map[string]string
@@ -180,6 +182,12 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 		return "", e
 	}
 	bundle := Recovery{Plan: c.YAML(), Stores: map[string]string{}}
+	if c.Node != nil {
+		bundle.Network, e = networkInventory(c)
+		if e != nil {
+			return "", e
+		}
+	}
 	if v.Keychain {
 		bundle.Entries, e = secret.From(c).Entries()
 		if e != nil {
@@ -233,7 +241,8 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 	counts := map[string]int{}
 	for i, v := range rows {
 		counts[v.Source]++
-		n := a.Config().Sources[v.Source].Tags
+		s, _ := lookupSource(a.Config(), v.Source)
+		n := s.Tags
 		if n > 0 && counts[v.Source] > n {
 			rows[i].Tag = ""
 		}
@@ -248,7 +257,7 @@ func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.S
 		if e != nil {
 			return nil, s, e
 		}
-		source, ok := c.Sources[src]
+		source, ok := lookupSource(c, src)
 		if !ok {
 			return nil, s, repo.ErrMissing
 		}
@@ -281,7 +290,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 		if e != nil {
 			return e
 		}
-		if cfg.Sources[name].To != store {
+		if source, ok := lookupSource(cfg, name); !ok || source.To != store {
 			return errors.New("selector does not belong to this store")
 		}
 	}

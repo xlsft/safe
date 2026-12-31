@@ -49,6 +49,10 @@ return app.Serve(ctx)
 
 Recovery commands accept a store-only recovery descriptor and need no source login. Normal scheduling requires both stores and sources.
 
+## Optional private network
+
+[Safe Network](network.md) connects existing instances. A receiver runs the repository writer and registry. Each sender runs its local plan and initiates the connection. The standalone path below remains the default.
+
 ## One coordinator
 
 Run a single Go process. Use the same runner for scheduled and manual jobs. No control plane, database service or persistent agent on source hosts is required.

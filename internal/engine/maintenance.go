@@ -156,6 +156,13 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 			sources[k] = s
 		}
 	}
+	for _, row := range rows {
+		if _, ok := sources[row.Source]; !ok {
+			if s, ok := lookupSource(c, row.Source); ok && s.To == name {
+				sources[row.Source] = s
+			}
+		}
+	}
 	loc, e := time.LoadLocation(c.Runtime.Timezone)
 	if e != nil {
 		return nil, e

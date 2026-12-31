@@ -237,3 +237,35 @@ func TestCancelledWait(t *testing.T) {
 	cancel()
 	reject(t, wait(ctx, 1<<20))
 }
+
+func TestNetworkRecoveryIsOffline(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	c.Node = &config.Node{Name: "vault"}
+	c.Receive = map[string]config.Receiver{"main": {To: "archive", Allow: []string{"web/system", "other/tree"}}}
+	_, e := networkInventory(c)
+	must(t, e)
+	file := filepath.Join(c.Runtime.State, "network", "registry.json")
+	must(t, secret.Atomic(file, []byte("corrupt"), true))
+	_, e = f.ExportRecovery(t.Context())
+	reject(t, e)
+	must(t, secret.Atomic(file, []byte(`{"Network":"demo","Members":{"id":{"Name":"web"}},"Invites":{"sensitive":true},"Jobs":{"sensitive":true}}`), false))
+	path := policyPath(c, "web.system")
+	must(t, secret.Atomic(path, []byte(`{"Tags":3}`), true))
+	key, e := f.ExportRecovery(t.Context())
+	must(t, e)
+	must(t, os.WriteFile(f.dir+"/key", []byte(f.offline.String()), 0600))
+	dest := t.TempDir() + "/review"
+	must(t, f.RecoverBundle(t.Context(), "archive", strings.TrimSuffix(filepath.Base(key), ".age"), dest))
+	raw, e := os.ReadFile(dest + "/network-review.json")
+	must(t, e)
+	if !strings.Contains(string(raw), "web/system") || !strings.Contains(string(raw), "demo") || strings.Contains(string(raw), "sensitive") {
+		t.Fatal("unexpected network inventory")
+	}
+	must(t, os.Chmod(path, 0644))
+	_, e = networkInventory(c)
+	reject(t, e)
+	must(t, os.Chmod(file, 0644))
+	_, e = networkInventory(c)
+	reject(t, e)
+}

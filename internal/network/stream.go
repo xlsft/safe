@@ -1,0 +1,132 @@
+package network
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/xlsft/safe/internal/engine"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/sources/server"
+)
+
+func (c *Client) request(ctx context.Context, q Request, body io.Reader) (*http.Response, error) {
+	r, e := http.NewRequestWithContext(ctx, "POST", c.URL+"/v1", body)
+	if e != nil {
+		return nil, e
+	}
+	r.Header.Set("X-Safe", encode(q))
+	return c.http.Do(r)
+}
+func check(out Reply, e error) (Reply, error) {
+	if e != nil {
+		return Reply{}, e
+	}
+	switch out.Error {
+	case "":
+		return out, nil
+	case "held":
+		return out, engine.ErrHeld
+	case denied.Error():
+		return out, denied
+	default:
+		return out, errors.New(out.Error)
+	}
+}
+func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error) {
+	res, e := c.request(ctx, q, nil)
+	if e != nil {
+		return Reply{}, e
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 200 && res.Header.Get("Content-Type") == "application/x-tar" {
+		if q.Action != "read" || dst == nil || res.ContentLength <= 0 {
+			return Reply{}, denied
+		}
+		_, e = io.CopyN(dst, res.Body, res.ContentLength)
+		return Reply{}, e
+	}
+	var out Reply
+	e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&out)
+	return check(out, e)
+}
+
+// Forward waits for a slot and an explicit ready frame before executing
+// either hook. An early result (such as a replay) skips capture entirely.
+func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
+	in, out := io.Pipe()
+	defer out.Close()
+	res, e := c.request(ctx, Request{Action: "upload", Offer: &q}, in)
+	if e != nil {
+		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
+	}
+	defer res.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(res.Body, 1<<20))
+	var reply Reply
+	if e = dec.Decode(&reply); e != nil {
+		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
+	}
+	if reply.Ready {
+		if _, e = io.WriteString(out, "SAFE1"); e == nil {
+			e = send(func(v repo.Entry, r io.Reader) error { return server.WriteEntry(out, v, r) })
+		}
+		if e == nil {
+			e = binary.Write(out, binary.BigEndian, uint32(0))
+		}
+		out.CloseWithError(e)
+		if e != nil {
+			return repo.Snapshot{}, e
+		}
+		reply = Reply{}
+		e = dec.Decode(&reply)
+	}
+	reply, e = check(reply, e)
+	if reply.Snapshot == nil {
+		if e == nil {
+			e = repo.ErrCorrupt
+		}
+		return repo.Snapshot{}, e
+	}
+	return *reply.Snapshot, e
+}
+
+func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w http.ResponseWriter, body io.ReadCloser) (Reply, error) {
+	slots := h.slots[q.Target]
+	if slots == nil {
+		return Reply{}, denied
+	}
+	timeout, _ := time.ParseDuration(h.app.Config().Limits.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return Reply{}, ctx.Err()
+	}
+	stop := context.AfterFunc(ctx, func() { body.Close() })
+	defer stop()
+	snap, e := h.app.Receive(ctx, m.Name, id, q, func(add server.Sink) error {
+		respond(w, Reply{Ready: true}, nil)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return err
+		}
+		return server.Receive(body, q.Kind == "s3", func(v repo.Entry, r io.Reader) error {
+			if q.Kind == "s3" {
+				if v.Kind != "object" || !strings.HasPrefix(string(v.Path), q.Prefix) {
+					return repo.ErrCorrupt
+				}
+			} else if !slices.Contains([]string{"dir", "file", "hardlink", "symlink"}, v.Kind) || v.Kind != "file" && v.Size != 0 {
+				return repo.ErrCorrupt
+			}
+			return add(v, r)
+		})
+	})
+	return Reply{Snapshot: &snap}, e
+}

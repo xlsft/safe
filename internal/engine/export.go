@@ -36,7 +36,7 @@ func (a *App) Export(ctx context.Context, ref, sub string) (*Export, error) {
 	if e != nil {
 		return nil, e
 	}
-	s, ok := c.Sources[src]
+	s, ok := lookupSource(c, src)
 	if !ok {
 		return nil, repo.ErrMissing
 	}

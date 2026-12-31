@@ -47,7 +47,11 @@ func Read(ctx context.Context, in io.Reader, out io.Writer) error {
 	}
 	return binary.Write(out, binary.BigEndian, uint32(0))
 }
-func receive(in io.Reader, sink Sink) error {
+func receive(in io.Reader, sink Sink) error { return Receive(in, false, sink) }
+
+// Receive reads a complete SAFE1 stream. Object keys are opaque, while file
+// paths must stay relative to the root of the capture.
+func Receive(in io.Reader, objects bool, sink Sink) error {
 	var magic [5]byte
 	if _, e := io.ReadFull(in, magic[:]); e != nil || string(magic[:]) != "SAFE1" {
 		return errors.New("invalid Safe stream")
@@ -72,7 +76,7 @@ func receive(in io.Reader, sink Sink) error {
 			return e
 		}
 		var v repo.Entry
-		if json.Unmarshal(b, &v) != nil || v.Size < 0 || !filepath.IsLocal(string(v.Path)) || filepath.Clean(string(v.Path)) != string(v.Path) {
+		if json.Unmarshal(b, &v) != nil || v.Size < 0 || !objects && (!filepath.IsLocal(string(v.Path)) || filepath.Clean(string(v.Path)) != string(v.Path)) {
 			return repo.ErrCorrupt
 		}
 		rd := &io.LimitedReader{R: in, N: v.Size}
@@ -192,7 +196,10 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
 }
 
-func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error {
+func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error { return WriteEntry(out, v, r) }
+
+// WriteEntry emits a single bounded metadata frame and its payload.
+func WriteEntry(out io.Writer, v repo.Entry, r io.Reader) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e

@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../../safe.schema.json
+node: {name: vault, listen: "10.0.0.5:7443"}
+stores:
+  archive:
+    s3: {profile: offsite, bucket: example-backups, credentials: {key: archive_writer}}
+    repository: {identity: {key: archive_identity}, block: 4MiB}
+receive:
+  archive:
+    to: archive
+    allow: [gitlab/system, web/system, dev/system, proxy/system]
+    concurrency: 2

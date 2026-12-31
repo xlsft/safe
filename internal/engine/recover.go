@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/internal/secret"
@@ -56,6 +57,11 @@ func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) err
 	if e = secret.Atomic(filepath.Join(dest, "safe.yaml"), v.Plan, true); e != nil {
 		return e
 	}
+	if v.Network != nil {
+		if e = secret.Atomic(filepath.Join(dest, "network-review.json"), v.Network, true); e != nil {
+			return e
+		}
+	}
 	if v.Entries != nil {
 		keys := secret.Chain{File: filepath.Join(dest, "keychain.age"), Key: filepath.Join(dest, "private", "safe.agekey")}
 		if e = keys.Init(); e != nil {
@@ -71,4 +77,36 @@ func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) err
 		return fmt.Errorf("review recovered settings: %w", e)
 	}
 	return nil
+}
+
+// Inventory is for offline review only. Do not resurrect expired sessions,
+// pending jobs or one-time invitations from an old recovery generation.
+func networkInventory(c *config.Config) (json.RawMessage, error) {
+	var v struct {
+		Network  string
+		Members  json.RawMessage
+		Policies map[string]json.RawMessage
+	}
+	b, e := secret.File(filepath.Join(c.Runtime.State, "network", "registry.json"), true)
+	if e == nil {
+		if e = json.Unmarshal(b, &v); e != nil {
+			return nil, e
+		}
+	} else if !os.IsNotExist(e) {
+		return nil, e
+	}
+	v.Policies = map[string]json.RawMessage{}
+	for _, receiver := range c.Receive {
+		for _, name := range receiver.Allow {
+			raw, e := secret.File(policyPath(c, strings.Replace(name, "/", ".", 1)), true)
+			if os.IsNotExist(e) {
+				continue
+			}
+			if e != nil {
+				return nil, e
+			}
+			v.Policies[name] = raw
+		}
+	}
+	return json.Marshal(v)
 }

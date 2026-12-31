@@ -46,6 +46,7 @@ type stream interface {
 	Close()
 }
 type grant struct {
+	owner                string
 	info                 Info
 	token, code, session [32]byte
 	data                 stream
@@ -71,7 +72,7 @@ func digest(s string) [32]byte { return sha256.Sum256([]byte(s)) }
 func same(a, b [32]byte) bool  { return subtle.ConstantTimeCompare(a[:], b[:]) == 1 }
 func (s *Service) allowed(g *grant) bool {
 	p := s.App.Config().Share
-	return !g.revoked && p != nil && slices.Contains(p.Sources, g.info.Source) && time.Now().Before(g.info.Expires)
+	return !g.revoked && p != nil && slices.Contains(p.Sources, strings.Replace(g.info.Source, ".", "/", 1)) && time.Now().Before(g.info.Expires)
 }
 func (s *Service) drop(g *grant) {
 	delete(s.grants, g.info.ID)
@@ -92,9 +93,14 @@ func (s *Service) sweep(all bool) {
 	}
 }
 func (s *Service) issue(ctx context.Context, q Request) (Issued, error) {
+	return s.Issue(ctx, q, "", time.Time{})
+}
+
+// Issue binds a network grant to its issuing device and access deadline.
+func (s *Service) Issue(ctx context.Context, q Request, owner string, until time.Time) (Issued, error) {
 	p := s.App.Config().Share
 	src, _, ok := strings.Cut(q.Ref, "@")
-	if !ok || p == nil || !slices.Contains(p.Sources, src) || q.All == (q.Path != "") {
+	if !ok || p == nil || !slices.Contains(p.Sources, strings.Replace(src, ".", "/", 1)) || q.All == (q.Path != "") {
 		return Issued{}, errors.New("source disabled or select exactly one of --all and --path")
 	}
 	maxTTL, _ := time.ParseDuration(p.TTL)
@@ -110,16 +116,55 @@ func (s *Service) issue(ctx context.Context, q Request) (Issued, error) {
 		return Issued{}, e
 	}
 	tok, code := random(32), random(16)
-	g := &grant{info: Info{ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path, Size: x.Size, Expires: time.Now().UTC().Add(ttl)}, data: x, token: digest(tok), code: digest(code)}
+	g := &grant{owner: owner, info: Info{ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path, Size: x.Size, Expires: time.Now().UTC().Add(ttl)}, data: x, token: digest(tok), code: digest(code)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.allowed(g) || len(s.grants) >= 128 {
+	if !until.IsZero() && until.Before(g.info.Expires) {
+		g.info.Expires = until
+	}
+	if ctx.Err() != nil || !s.allowed(g) || len(s.grants) >= 128 {
 		x.Close()
 		return Issued{}, errors.New("grant unavailable")
 	}
 	s.grants[g.info.ID] = g
 	return Issued{g.info, p.URL + "/#" + tok, code}, nil
 }
+
+// RevokeOwner also interrupts any in-flight downloads for this device.
+func (s *Service) RevokeOwner(owner string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range s.grants {
+		if owner != "" && g.owner == owner {
+			s.drop(g)
+		}
+	}
+}
+
+// Grants never returns a link, code or session token. An optional revoke
+// is performed under the same owner check as a listing.
+func (s *Service) Grants(owner string, admin bool, revoke string) ([]Info, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Info
+	for _, g := range s.grants {
+		if !admin && (owner == "" || owner != g.owner) {
+			continue
+		}
+		if revoke != "" && revoke == g.info.ID {
+			s.drop(g)
+			return nil, nil
+		}
+		if s.allowed(g) {
+			out = append(out, g.info)
+		}
+	}
+	if revoke != "" {
+		return nil, errors.New("unknown grant")
+	}
+	return out, nil
+}
+
 func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
 	var q Request
 	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q) != nil {
@@ -137,23 +182,24 @@ func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
 		}
 		enc.Encode(v)
 	case "shares", "revoke":
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		if q.Action == "revoke" && q.ID == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if q.Action == "shares" {
+			q.ID = ""
+		}
+		out, e := s.Grants("", true, q.ID)
+		if e != nil {
+			http.NotFound(w, r)
+			return
+		}
 		if q.Action == "revoke" {
-			g := s.grants[q.ID]
-			if g == nil {
-				http.NotFound(w, r)
-				return
-			}
-			s.drop(g)
 			enc.Encode(true)
 			return
 		}
-		out := []Info{}
-		for _, g := range s.grants {
-			if s.allowed(g) {
-				out = append(out, g.info)
-			}
+		if out == nil {
+			out = []Info{}
 		}
 		enc.Encode(out)
 	default:

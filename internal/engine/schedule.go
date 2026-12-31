@@ -22,7 +22,7 @@ import (
 
 func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	old := a.Config()
-	if old.Runtime.State != next.Runtime.State || old.Runtime.Cache != next.Runtime.Cache || old.Limits.Concurrency != next.Limits.Concurrency || old.Limits.Bandwidth != next.Limits.Bandwidth || !reflect.DeepEqual(old.Metrics, next.Metrics) || old.Keychain != next.Keychain || !reflect.DeepEqual(old.Recovery, next.Recovery) {
+	if !reflect.DeepEqual(old.Node, next.Node) || !reflect.DeepEqual(old.Receive, next.Receive) || old.Runtime.State != next.Runtime.State || old.Runtime.Cache != next.Runtime.Cache || old.Limits.Concurrency != next.Limits.Concurrency || old.Limits.Bandwidth != next.Limits.Bandwidth || !reflect.DeepEqual(old.Metrics, next.Metrics) || old.Keychain != next.Keychain || !reflect.DeepEqual(old.Recovery, next.Recovery) {
 		return errors.New("runtime paths, listener or trust settings require restart")
 	}
 	for name, v := range old.Stores {
@@ -90,6 +90,7 @@ func (a *App) Serve(parent context.Context) error {
 		}
 	}
 	running := map[string]bool{}
+	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
 	type result struct {
 		k   string
@@ -148,7 +149,7 @@ func (a *App) Serve(parent context.Context) error {
 					}
 				}
 			}
-			if t.Next.After(now) {
+			if t.Next.After(now) || retryAt[k].After(now) {
 				continue
 			}
 			if t.Due.IsZero() {
@@ -215,6 +216,13 @@ func (a *App) Serve(parent context.Context) error {
 				}
 				t.Missed = time.Time{}
 			}
+			// Preserve the journaled occurrence and original schedule anchor
+			// while the receiver is unreachable. Never retry hooks in this loop.
+			if errors.Is(res.err, ErrParentOffline) {
+				retryAt[res.k] = time.Now().Add(30 * time.Second)
+				continue
+			}
+			delete(retryAt, res.k)
 			if e = t.Advance(s, time.Now().In(loc)); e != nil {
 				return e
 			}

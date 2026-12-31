@@ -63,6 +63,21 @@ func load(file string, recovery bool) (*Config, error) {
 	if err = l.read(file, true); err != nil {
 		return nil, err
 	}
+	// Keep the original YAML intact for recovery. The public Go Source.To
+	// remains a string for existing callers.
+	original, err := yaml.Marshal(l.values)
+	if err != nil {
+		return nil, err
+	}
+	parents := map[string]string{}
+	sources, _ := l.values["sources"].(map[string]any)
+	for k, item := range sources {
+		m := item.(map[string]any)
+		if p, ok := m["to"].(map[string]any); ok {
+			parents[k] = p["parent"].(string)
+			delete(m, "to")
+		}
+	}
 	raw, err := json.Marshal(l.values)
 	if err != nil {
 		return nil, err
@@ -71,12 +86,14 @@ func load(file string, recovery bool) (*Config, error) {
 	if err = json.Unmarshal(raw, &c); err != nil {
 		return nil, err
 	}
-	c.original, err = yaml.Marshal(l.values)
-	if err != nil {
-		return nil, err
+	c.original = original
+	for k, p := range parents {
+		s := c.Sources[k]
+		s.Parent = p
+		c.Sources[k] = s
 	}
 	c.Defaults()
-	if len(c.Stores) == 0 || (!recovery && len(c.Sources) == 0) {
+	if c.Node == nil && (len(c.Stores) == 0 || (!recovery && len(c.Sources) == 0)) {
 		return nil, fmt.Errorf("%s: missing stores or sources", file)
 	}
 	if err := c.Validate(); err != nil {

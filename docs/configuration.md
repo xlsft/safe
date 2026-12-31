@@ -19,8 +19,10 @@ Start with [safe.yaml](../safe.yaml). Split large inventories with [include](../
 | `recovery` | Optional [offline recovery](recovery.md#loss-of-the-coordinator), root only | Manual recovery material |
 | `integrations` | Named [independent integrations](integrations.md), may be split across includes | None |
 | `metrics` | [Private Prometheus endpoint](operations.md#metrics), root only | Disabled |
-| `sources` | Named sources | Required across the loaded files |
-| `stores` | Named S3 destinations | Required across the loaded files |
+| `node` | Optional [network identity and listener](network.md), root only | Disabled |
+| `receive` | Incoming allowlists and store mappings, root only | Disabled |
+| `sources` | Named sources | Optional on a network node |
+| `stores` | Named S3 destinations | Required for local destinations |
 
 Resolve each pattern relative to its file, in sorted order. Reject absolute includes, parent traversal, empty matches, repeated files and cycles. Allow nested includes. Load one YAML document per file. Names match `^[a-z][a-z0-9_]{0,62}$` and are unique within their section across files. Never override duplicate definitions.
 
@@ -118,7 +120,7 @@ Each `sources.<name>` entry has one destination and one schedule. To copy the sa
 
 | Field under `sources.<name>` | Meaning |
 | --- | --- |
-| `to` | Required reference to a named store |
+| `to` | Named local store or `{parent: NAME}` for a [network receiver](network.md) |
 | `schedule.cron` | Five numeric cron fields in `runtime.timezone` (default UTC), for example `"0 2 * * *"`. Supports lists, ranges, steps and wildcards. |
 | `schedule.every` | Positive whole number followed by `m` or `h`, for example `30m` or `6h`. First run immediately, then at fixed intervals from that first scheduled time. |
 | `limits` | Optional [per-source limits](operations.md#limits) for bandwidth, timeout and retries. |
