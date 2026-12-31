@@ -86,7 +86,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("share.url: invalid origin")
 		}
 		for i, k := range c.Share.Sources {
-			if _, ok := c.Sources[k]; !ok && !routes[k] {
+			source, ok := c.Sources[k]
+			if source.Parent != "" {
+				return fmt.Errorf("share.sources.%d: configure sharing for %q on the receiver", i, k)
+			}
+			if !ok && !routes[k] {
 				return fmt.Errorf("share.sources.%d: unknown source %q", i, k)
 			}
 		}
