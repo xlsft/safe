@@ -219,10 +219,27 @@ func (r *Repo) Review(ctx context.Context, source, id string, approve bool) erro
 	return ErrMissing
 }
 
+// The server root carries restore metadata even when no path was selected.
+func (v Entry) isRoot() bool {
+	return v.Kind == "dir" && string(v.Path) == "."
+}
+
 // Compare bounded batches so even millions of file names fit a small worker.
 func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, error) {
 	if s.Count == 0 {
 		return "empty", nil
+	}
+	if s.Kind == "server" && s.Count == 1 && s.Bytes == 0 {
+		var rootOnly bool
+		if err := r.Each(ctx, s, func(v Entry, _ io.Reader) error {
+			rootOnly = v.isRoot()
+			return nil
+		}); err != nil {
+			return "", err
+		}
+		if rootOnly {
+			return "empty", nil
+		}
 	}
 	if s.Bytes < config.Bytes(c.Guard.MinSize) {
 		return "min_size", nil

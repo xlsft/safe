@@ -37,7 +37,7 @@ Reserve a slot and disk capacity before hooks. Enforce one monotonic deadline pe
 
 ## Guard
 
-Set `sources.<name>.guard` on a server or bucket. Omit the block to disable thresholds. An unexpected empty selection still requires a review. A missing mount, unreadable source or incomplete scan always fails capture. Never present partial data as a reviewable successful backup.
+Set `sources.<name>.guard` on a server or bucket. Omit the block to disable thresholds. An unexpected empty selection still requires a review, even on the first run. A server manifest containing only the root directory (`.`) is empty. A selected zero-byte file or empty subdirectory is a real path. A missing mount, unreadable source or incomplete scan always fails capture. Never present partial data as a reviewable successful backup.
 
 | Field | Rule |
 | --- | --- |
