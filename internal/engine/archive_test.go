@@ -311,3 +311,58 @@ func TestRecoveryRecipientBinding(t *testing.T) {
 	_, e = f.ExportRecovery(ctx)
 	must(t, e)
 }
+
+func TestRecoveryInitPreflight(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	st := c.Stores["archive"]
+	st.S3.Prefix = "pending/"
+	c.Stores["archive"] = st
+	st.S3.Prefix = "other/"
+	c.Stores["other"] = st
+	var writes atomic.Int32
+	count := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/pending/") {
+			writes.Add(1)
+		}
+	})
+	f.fault.Store(&count)
+	failed := func() {
+		t.Helper()
+		if e := f.Init(ctx, "archive"); e == nil || !strings.Contains(e.Error(), "prepare recovery") || writes.Load() != 0 {
+			t.Fatalf("preflight: %v, writes=%d", e, writes.Load())
+		}
+	}
+	failed()
+	must(t, f.Init(ctx, "other"))
+	key := c.Keychain.Identity
+	must(t, os.Rename(key, key+".saved"))
+	failed()
+	must(t, os.Rename(key+".saved", key))
+	must(t, f.Init(ctx, "archive"))
+	if writes.Load() != 3 {
+		t.Fatalf("want envelope, descriptor and bundle, got %d writes", writes.Load())
+	}
+}
+
+func TestRecoveryInitPublicationFailure(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	st := c.Stores["archive"]
+	st.S3.Prefix = "pending/"
+	c.Stores["archive"] = st
+	f.deny("PUT", "/recovery/")
+	if e := f.Init(ctx, "archive"); e == nil || !strings.Contains(e.Error(), "created") || !strings.Contains(e.Error(), "safe recovery-export") {
+		t.Fatalf("missing continuation instructions: %v", e)
+	}
+	f.fault.Store(nil)
+	before, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	_, e = f.ExportRecovery(ctx)
+	must(t, e)
+	after, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	if before.ID != after.ID {
+		t.Fatal("replaced repository during retry")
+	}
+}

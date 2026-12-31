@@ -60,13 +60,19 @@ const maxBlock = 64 << 20
 const descriptorPath = "v1/store.json"
 
 func Init(ctx context.Context, st Storage, c config.Store, recipients ...*age.X25519Recipient) error {
+	return InitWithID(ctx, st, c, Nonce(), recipients...)
+}
+
+// InitWithID lets the caller prepare a recovery bundle for a fresh Nonce
+// before committing any objects to storage.
+func InitWithID(ctx context.Context, st Storage, c config.Store, id string, recipients ...*age.X25519Recipient) error {
 	if e := st.Head(ctx, descriptorPath); !errors.Is(e, ErrMissing) {
 		if e == nil {
 			return ErrExists
 		}
 		return e
 	}
-	k := keys{ID: Nonce(), Encryption: make([]byte, 32), Content: make([]byte, 32)}
+	k := keys{ID: id, Encryption: make([]byte, 32), Content: make([]byte, 32)}
 	var targets []age.Recipient
 	for _, recipient := range recipients {
 		k.Recipients = append(k.Recipients, recipient.String())

@@ -141,6 +141,8 @@ func (a *App) Init(ctx context.Context, name string) error {
 	if e != nil {
 		return e
 	}
+	storeID := repo.Nonce()
+	var sealed []byte
 	recipients := []*age.X25519Recipient{id.Recipient()}
 	if c.Recovery != nil {
 		v, e := secret.Public(c.Recovery.Recipient)
@@ -151,17 +153,29 @@ func (a *App) Init(ctx context.Context, name string) error {
 			return errors.New("use independent recovery identity")
 		}
 		recipients = append(recipients, v)
+		if c.Recovery.To == name {
+			sealed, e = a.prepareRecovery(ctx, c, v, storeID)
+			if e != nil {
+				return fmt.Errorf("prepare recovery before creating %q: %w", name, e)
+			}
+		}
 	}
-	if e = repo.Init(ctx, b, c.Stores[name], recipients...); e != nil {
+	if e = repo.InitWithID(ctx, b, c.Stores[name], storeID, recipients...); e != nil {
 		return e
 	}
-	if _, e = a.repository(ctx, c, name, nil); e != nil {
-		return e
+	r, e := repo.Open(ctx, b, c.Stores[name], id)
+	if e == nil && r.ID != storeID {
+		e = repo.ErrCorrupt
 	}
-	if c.Recovery != nil && c.Recovery.To == name {
-		_, e = a.ExportRecovery(ctx)
+	if e != nil {
+		return fmt.Errorf("store %q created but readback failed; check store access before continuing: %w", name, e)
 	}
-	return e
+	if sealed != nil {
+		if _, e = publishRecovery(ctx, b, sealed); e != nil {
+			return fmt.Errorf("store %q created but recovery publication failed; correct the error and run safe recovery-export: %w", name, e)
+		}
+	}
+	return nil
 }
 
 type Recovery struct {
@@ -181,44 +195,7 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	bundle := Recovery{Plan: c.YAML(), Stores: map[string]string{}}
-	if c.Node != nil {
-		bundle.Network, e = networkInventory(c)
-		if e != nil {
-			return "", e
-		}
-	}
-	if v.Keychain {
-		bundle.Entries, e = secret.From(c).Entries()
-		if e != nil {
-			return "", e
-		}
-	}
-	for k := range c.Stores {
-		client, id, e := a.store(ctx, c, k, nil)
-		if e != nil {
-			return "", e
-		}
-		if id.Recipient().String() == target.String() {
-			return "", fmt.Errorf("store %q: use independent recovery identity", k)
-		}
-		r, e := repo.Open(ctx, client, c.Stores[k], id)
-		if e != nil {
-			return "", fmt.Errorf("store %q: %w", k, e)
-		}
-		if e = r.CheckRecovery(target); e != nil {
-			return "", fmt.Errorf("store %q (%s): %w", k, r.ID, e)
-		}
-		bundle.Stores[k] = r.ID
-	}
-	b, e := json.Marshal(bundle)
-	if e != nil {
-		return "", e
-	}
-	if len(b) > 16<<20 {
-		return "", errors.New("recovery bundle exceeds limit")
-	}
-	sealed, e := secret.Seal(b, target)
+	sealed, e := a.prepareRecovery(ctx, c, target, "")
 	if e != nil {
 		return "", e
 	}
@@ -226,8 +203,60 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
+	return publishRecovery(ctx, client, sealed)
+}
+
+// During init the recovery target has no descriptor yet. The same fresh ID
+// and recipient are used for its envelope and this pre-sealed bundle.
+func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age.X25519Recipient, pendingID string) ([]byte, error) {
+	var e error
+	bundle := Recovery{Plan: c.YAML(), Stores: map[string]string{}}
+	if c.Node != nil {
+		bundle.Network, e = networkInventory(c)
+		if e != nil {
+			return nil, e
+		}
+	}
+	if c.Recovery.Keychain {
+		bundle.Entries, e = secret.From(c).Entries()
+		if e != nil {
+			return nil, e
+		}
+	}
+	for k := range c.Stores {
+		if pendingID != "" && k == c.Recovery.To {
+			bundle.Stores[k] = pendingID
+			continue
+		}
+		client, id, e := a.store(ctx, c, k, nil)
+		if e != nil {
+			return nil, e
+		}
+		if id.Recipient().String() == target.String() {
+			return nil, fmt.Errorf("store %q: use independent recovery identity", k)
+		}
+		r, e := repo.Open(ctx, client, c.Stores[k], id)
+		if e != nil {
+			return nil, fmt.Errorf("store %q must be initialized and readable before recovery export: %w", k, e)
+		}
+		if e = r.CheckRecovery(target); e != nil {
+			return nil, fmt.Errorf("store %q (%s): %w", k, r.ID, e)
+		}
+		bundle.Stores[k] = r.ID
+	}
+	b, e := json.Marshal(bundle)
+	if e != nil {
+		return nil, e
+	}
+	if len(b) > 16<<20 {
+		return nil, errors.New("recovery bundle exceeds limit")
+	}
+	return secret.Seal(b, target)
+}
+
+func publishRecovery(ctx context.Context, client *s3target.Store, sealed []byte) (string, error) {
 	key := fmt.Sprintf("v1/recovery/%x.age", sha256.Sum256(sealed))
-	if e = client.Create(ctx, key, sealed); e != nil {
+	if e := client.Create(ctx, key, sealed); e != nil {
 		return "", e
 	}
 	check, e := client.Get(ctx, key, 17<<20)
