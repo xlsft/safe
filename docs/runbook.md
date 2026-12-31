@@ -104,6 +104,8 @@ Full export requires explicit `--all`. Anyone holding the link and separate secr
 
 ## Clean-machine recovery
 
+For a bundle, pass the independently saved 64-character digest or the decoded object key returned by `safe recovery-export` (without JSON quotes).
+
 Use a store-only YAML with the original store name, S3 profile, prefix and deduplication scope. Point `repository.identity.file` at the offline key on a trusted machine. Supply independently recovered S3 read access. Never run restored hooks automatically.
 
 ```sh

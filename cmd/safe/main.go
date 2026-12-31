@@ -274,11 +274,32 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "cleanup":
 		return app.Cleanup(ctx, arg(0))
 	case "restore", "recover":
-		if command == "recover" && *bundle != "" {
-			return app.RecoverBundle(ctx, arg(0), *bundle, *into)
-		}
-		if command == "recover" && arg(1) == "" {
-			return print(app.Snapshots(ctx, arg(0), false))
+		if command == "recover" {
+			var requested, intoSet bool
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "bundle" {
+					requested = true
+				}
+				if f.Name == "into" {
+					intoSet = true
+				}
+			})
+			if requested {
+				if *bundle == "" || len(pos) != 1 {
+					return errors.New("supply one trusted recovery bundle and no snapshot ID")
+				}
+				digest := *bundle
+				if strings.HasPrefix(digest, "v1/recovery/") && strings.HasSuffix(digest, ".age") {
+					digest = strings.TrimSuffix(strings.TrimPrefix(digest, "v1/recovery/"), ".age")
+				}
+				return app.RecoverBundle(ctx, arg(0), digest, *into)
+			}
+			if len(pos) == 1 && !intoSet {
+				return print(app.Snapshots(ctx, arg(0), false))
+			}
+			if len(pos) != 2 || arg(1) == "" {
+				return errors.New("recover --into requires a snapshot ID or --bundle")
+			}
 		}
 		if *into == "" {
 			return errors.New("--into is required")
