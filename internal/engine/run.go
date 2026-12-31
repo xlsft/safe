@@ -215,17 +215,6 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 }
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
 	v := *s.Server
-	if v.Local {
-		v.Exclude = append([]string(nil), v.Exclude...)
-		for _, d := range []string{c.Runtime.State, c.Runtime.Cache, c.Keychain.File, c.Keychain.Identity} {
-			if config.Inside(v.Root, d) {
-				return fmt.Errorf("refusing to capture private Safe path %s", v.Root)
-			}
-			if config.Inside(d, v.Root) {
-				v.Exclude = append(v.Exclude, "/"+strings.TrimPrefix(strings.TrimPrefix(d, v.Root), "/"))
-			}
-		}
-	}
 	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
 	if _, e := os.Stat(journal); !os.IsNotExist(e) {
@@ -251,6 +240,12 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	}
 	if e := access.Hook(ctx, v.Hooks.Before); e != nil {
 		return fmt.Errorf("before: %w", e)
+	}
+	// A before hook may mount the source. Resolve it only once the tree exists.
+	if v.Local {
+		if err := excludePrivate(c, &access); err != nil {
+			return err
+		}
 	}
 	return access.Capture(ctx, add)
 }

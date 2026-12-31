@@ -95,7 +95,7 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 func Capture(ctx context.Context, v config.Server, sink Sink) error {
 	return captureTree(ctx, v, sink, mounts)
 }
-func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error)) error {
+func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error), private ...os.FileInfo) error {
 	abs, e := filepath.EvalSymlinks(v.Root)
 	if e != nil {
 		return e
@@ -108,6 +108,11 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	skip, e := inventory(abs)
 	if e != nil {
 		return e
+	}
+	hidden := make(map[[2]uint64]bool, len(private))
+	for _, info := range private {
+		st := info.Sys().(*syscall.Stat_t)
+		hidden[[2]uint64{uint64(st.Dev), st.Ino}] = true
 	}
 	links := map[[2]uint64][]byte{}
 	found := map[string]bool{}
@@ -129,16 +134,22 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			}
 			return nil
 		}
-		for _, inc := range v.Include {
-			if name == inc {
-				found[name] = true
-			}
-		}
 		info, e := root.Lstat(rel)
 		if e != nil {
 			return e
 		}
 		st := info.Sys().(*syscall.Stat_t)
+		if hidden[[2]uint64{uint64(st.Dev), st.Ino}] {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		for _, inc := range v.Include {
+			if name == inc {
+				found[name] = true
+			}
+		}
 		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
 		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			return nil

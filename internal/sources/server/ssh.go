@@ -93,6 +93,7 @@ type Access struct {
 	Server  config.Server
 	Resolve secret.Resolver
 	Dir     string
+	Private []os.FileInfo // Local-only exclusions, including hard links.
 }
 
 func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume func(io.Reader) error) error {
@@ -169,7 +170,7 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 func (a Access) Capture(ctx context.Context, sink Sink) error {
 	v := a.Server
 	if v.Local {
-		return Capture(ctx, v, sink)
+		return captureTree(ctx, v, sink, mounts, a.Private...)
 	}
 	b, e := json.Marshal(request{1, v.Root, v.Include, v.Exclude})
 	if e != nil {
