@@ -256,7 +256,7 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 		return "", nil
 	}
 	threshold, _ := strconv.ParseInt(strings.TrimSuffix(c.Guard.MaxDeletion, "%"), 10, 64)
-	var missing int64
+	var missing, paths int64
 	batch := map[string]bool{}
 	flush := func() error {
 		if len(batch) == 0 {
@@ -268,6 +268,10 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 		return e
 	}
 	e = r.Each(ctx, prev, func(v Entry, _ io.Reader) error {
+		if v.isRoot() {
+			return nil
+		}
+		paths++
 		batch[string(v.Path)] = true
 		if len(batch) >= 8192 {
 			return flush()
@@ -280,7 +284,7 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 	if e = flush(); e != nil {
 		return "", e
 	}
-	if missing*100 > prev.Count*threshold {
+	if missing*100 > paths*threshold {
 		return "max_deletion", nil
 	}
 	return "", nil
