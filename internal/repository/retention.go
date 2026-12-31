@@ -154,6 +154,9 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 		if !strings.Contains(k, "/retired/") {
 			return nil
 		}
+		if t.IsZero() {
+			return errors.New("retirement timestamp missing from storage listing")
+		}
 		id, e := r.get(ctx, k, 256)
 		if e != nil {
 			return e
