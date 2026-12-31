@@ -217,7 +217,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			// A crash can leave Due behind after publication. Let the Run
 			// lookup resolve it before testing the deadline.
-			if !resuming[k] && !t.Unconfirmed && t.ReviewRun == "" && a.expire(c, t, now) {
+			// While a backup runs its final reply may arrive after the
+			// deadline. Judge the receipt's timestamp when that happens.
+			if !active && !resuming[k] && !t.Unconfirmed && t.ReviewRun == "" && a.expire(c, t, now) {
 				if e = t.Save(c); e != nil {
 					return e
 				}

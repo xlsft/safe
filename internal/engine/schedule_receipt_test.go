@@ -88,6 +88,8 @@ func TestUnconfirmedScheduleSurvivesRestartWithoutCapture(t *testing.T) {
 				}
 				if !q.Probe {
 					captures++
+					// The publication preceded the deadline but the dropped reply did not.
+					time.Sleep(3 * time.Second)
 					return repo.Snapshot{}, ErrUnconfirmed
 				}
 				probes++
