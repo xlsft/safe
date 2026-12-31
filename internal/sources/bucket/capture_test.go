@@ -95,3 +95,26 @@ func TestListingAndCapture(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureRejectsInvalidContinuation(t *testing.T) {
+	for name, tokens := range map[string][]string{
+		"empty":   {""},
+		"stalled": {"a", "a"},
+		"cycle":   {"a", "b", "a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pages := 0
+			c := s3test.New(func(r *http.Request) *http.Response {
+				if pages >= len(tokens) {
+					t.Fatal("requested another page after invalid token")
+				}
+				token := tokens[pages]
+				pages++
+				return s3test.Response(200, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>"+token+"</NextContinuationToken></ListBucketResult>")
+			})
+			if e := Capture(t.Context(), c, nil); e == nil || pages != len(tokens) {
+				t.Fatalf("pages=%d error=%v", pages, e)
+			}
+		})
+	}
+}
