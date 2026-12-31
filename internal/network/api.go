@@ -109,22 +109,29 @@ func (h *hub) membership(id string, q Request) (Reply, error) {
 	return out, nil
 }
 
+// The first terminal result wins. A delayed acknowledgement must never
+// overwrite a published result or a newer command for this source.
+func (h *hub) finishLocked(key, id, result string) error {
+	j, ok := h.data.Jobs[key]
+	if !ok || j.ID != id || j.Result != "" && (j.Result != "expired" || j.RunUntil.IsZero()) {
+		return nil
+	}
+	if !slices.Contains([]string{"failed", "held", "completed"}, result) {
+		return denied
+	}
+	return h.updateLocked(func(d *registry) error {
+		j.Result = result
+		d.Jobs[key] = j
+		return nil
+	})
+}
+
 func (h *hub) poll(m Member, q Request) (Reply, error) {
 	h.Lock()
 	defer h.Unlock()
 	h.seen[m.Name] = time.Now().UTC()
 	if q.Selector != "" {
-		return Reply{}, h.updateLocked(func(d *registry) error {
-			key := m.Name + "/" + q.Source
-			if j, ok := d.Jobs[key]; ok && j.ID == q.Selector && (j.Result == "" || j.Result == "expired" && !j.RunUntil.IsZero()) {
-				if !slices.Contains([]string{"failed", "held", "completed"}, q.Result) {
-					return denied
-				}
-				j.Result = q.Result
-				d.Jobs[key] = j
-			}
-			return nil
-		})
+		return Reply{}, h.finishLocked(m.Name+"/"+q.Source, q.Selector, q.Result)
 	}
 	// Persist delivery before replying. A redelivery after restart renews
 	// the same occurrence. Idle polls need no registry write.

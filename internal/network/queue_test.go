@@ -14,6 +14,7 @@ import (
 
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/sources/server"
 	"github.com/xlsft/safe/internal/state"
 )
 
@@ -173,5 +174,49 @@ func TestLongRunSurvivesQueueDeadlineAndRestart(t *testing.T) {
 	reject(t, err)
 	if next.ID != "" {
 		t.Fatal("delivered without durable registry")
+	}
+}
+
+func TestLostPublicationResponseReplaysWithoutCapture(t *testing.T) {
+	cfg := plan(t, "node: {name: web, network: demo, parent: vault}\nsources:\n  system:\n    server: {local: true, root: "+t.TempDir()+"}\n    to: {parent: backup}\n    schedule: {every: 1h}\n")
+	id := repo.Nonce()
+	ack := ""
+	uploads, captures := 0, 0
+	c := &Client{Profile: Profile{URL: "http://local"}, http: &http.Client{Transport: fixture(func(r *http.Request) (*http.Response, error) {
+		var q Request
+		must(t, decode(r.Header.Get("X-Safe"), &q))
+		reply := Reply{ID: id, Path: "system"}
+		if q.Action == "poll" {
+			ack = q.Result
+		} else {
+			uploads++
+			if q.Offer.Run != id {
+				t.Fatal("changed occurrence")
+			}
+			if uploads == 1 {
+				reply = Reply{Ready: true}
+				go func() { io.Copy(io.Discard, r.Body); r.Body.Close() }()
+			} else {
+				r.Body.Close()
+				reply = Reply{Snapshot: &repo.Snapshot{ID: "published"}}
+			}
+		}
+		raw, err := json.Marshal(reply)
+		must(t, err)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+	})}}
+	a, err := engine.Open(t.Context(), cfg, engine.Options{Forward: func(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
+		return c.Forward(ctx, q, func(add server.Sink) error { captures++; return send(add) })
+	}})
+	must(t, err)
+	defer a.Close()
+	h := hub{app: a}
+	must(t, h.step(t.Context(), c))
+	if ack != "" {
+		t.Fatal("acknowledged unknown outcome", ack)
+	}
+	must(t, h.step(t.Context(), c))
+	if ack != "completed" || uploads != 2 || captures != 1 {
+		t.Fatal(ack, uploads, captures)
 	}
 }
