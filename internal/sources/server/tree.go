@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -213,6 +214,9 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	}
 	return nil
 }
+
+const accessACL = "system.posix_acl_access"
+
 func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
 		return errors.New("restore requires a fresh absolute directory")
@@ -231,13 +235,20 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 		if e := r.Lchown(name, v.UID, v.GID); e != nil {
 			return e
 		}
-		if v.Kind != "symlink" {
-			if e := r.Chmod(name, os.FileMode(v.Mode)); e != nil {
+		// Ordinary attributes need write access. Apply them while the new
+		// inode is private and writable, before restoring a read-only mode.
+		path := filepath.Join(dest, name)
+
+		for k, b := range v.Attrs {
+			if runtime.GOOS == "linux" && k == accessACL {
+				continue
+			}
+			if e := unix.Lsetxattr(path, k, b, 0); e != nil {
 				return e
 			}
 		}
-		for k, b := range v.Attrs {
-			if e := unix.Lsetxattr(filepath.Join(dest, name), k, b, 0); e != nil {
+		if v.Kind != "symlink" {
+			if e := r.Chmod(name, os.FileMode(v.Mode)); e != nil {
 				return e
 			}
 		}
@@ -260,10 +271,10 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return err
 			}
 		}
-		if err := restoreDarwinACL(filepath.Join(dest, name), v.DarwinACL); err != nil {
+		if err := restoreDarwinACL(path, v.DarwinACL); err != nil {
 			return fmt.Errorf("restore ACL %q: %w", name, err)
 		}
-		return nil
+		return restoreAccessACL(path, v.Attrs)
 	}
 	pop := func() error { n := len(stack) - 1; v := stack[n]; stack = stack[:n]; return meta(v) }
 	e = each(func(v repo.Entry, rd io.Reader) error {
