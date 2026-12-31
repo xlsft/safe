@@ -17,6 +17,9 @@ import (
 	"time"
 )
 
+const MaxParts = 10_000
+const MaxObjectSize int64 = MaxParts * (5 << 30)
+
 type retryKey struct{}
 
 func WithRetries(ctx context.Context, n int) context.Context {

@@ -23,6 +23,9 @@ func Capture(ctx context.Context, c *s3client.Client, add func(repo.Entry, io.Re
 		if e != nil {
 			return e
 		}
+		if aws.ToInt64(v.ContentLength) > s3client.MaxObjectSize {
+			return errors.New("source object exceeds S3 multipart restore limit")
+		}
 		if aws.ToInt32(v.MissingMeta) != 0 {
 			return errors.New("incomplete S3 metadata in HeadObject")
 		}

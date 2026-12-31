@@ -138,7 +138,11 @@ func TestRestoreMultipart(t *testing.T) {
 		})
 	}
 	c := stub(func(*http.Request) *http.Response { t.Fatal("unexpected network"); return nil })
-	for _, v := range []repo.Entry{{}, {Kind: "object", Size: 1}, {Kind: "object", Size: 10001 << 23}} {
+	for _, v := range []repo.Entry{
+		{},
+		{Kind: "object", Path: []byte("small"), Size: 1},
+		{Kind: "object", Path: []byte("huge"), Size: 10_000*(5<<30) + 1},
+	} {
 		if e := c.Restore(ctx, v, iotest.ErrReader(io.ErrClosedPipe), ""); e == nil {
 			t.Fatal("invalid restore")
 		}

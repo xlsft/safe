@@ -40,6 +40,9 @@ func (c *Store) restoreKey(entry repo.Entry, sourcePrefix string) (*string, erro
 	if !ok || entry.Kind != "object" || len(entry.Path) == 0 {
 		return nil, repo.ErrCorrupt
 	}
+	if entry.Size > s3client.MaxObjectSize {
+		return nil, errors.New("object exceeds S3 multipart restore limit")
+	}
 	key := c.Key(tail)
 	if *key == "" {
 		return nil, errors.New("an S3 key equals the source prefix and would map to an empty key, choose a non-empty destination prefix")
@@ -74,18 +77,15 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 	if expires := h("expires"); expires != nil {
 		opts = append(opts, s3.WithAPIOptions(smithyhttp.SetHeaderValue("Expires", *expires)))
 	}
-	const part = 8 << 20
-	if entry.Size <= part {
-		b, e := secret.Read(reader, part)
+	const unit int64 = 8 << 20
+	if entry.Size <= unit {
+		b, e := secret.Read(reader, unit)
 		if e != nil {
 			return e
 		}
 		in.Body = bytes.NewReader(b)
 		_, e = c.API.PutObject(ctx, in, opts...)
 		return e
-	}
-	if entry.Size > 10000*int64(part) {
-		return errors.New("object exceeds multipart restore limit")
 	}
 	m, e := c.API.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: in.Bucket, Key: k, Metadata: in.Metadata,
@@ -108,19 +108,40 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		}
 	}()
 	var parts []types.CompletedPart
-	buf := make([]byte, part)
+	// Round up to an 8 MiB multiple to align with common block sizes.
+	// Buffer ordinary parts. Large parts replay the manifest on SDK retries.
+	part := ((entry.Size-1)/(s3client.MaxParts*unit) + 1) * unit
+	var buf []byte
+	if part == unit {
+		buf = make([]byte, unit)
+	}
 	for left := entry.Size; left > 0; {
-		b := buf[:min(left, part)]
-		if _, e = io.ReadFull(reader, b); e != nil {
-			return e
+		n := min(left, part)
+		var body io.ReadSeeker
+		if buf != nil {
+			if _, e = io.ReadFull(reader, buf[:n]); e != nil {
+				return e
+			}
+			body = bytes.NewReader(buf[:n])
+		} else if stream, ok := reader.(interface {
+			NextPart(int64) (io.ReadSeeker, error)
+		}); ok {
+			body, e = stream.NextPart(n)
+			if e != nil {
+				return e
+			}
+		} else if source, ok := reader.(io.ReaderAt); ok {
+			body = io.NewSectionReader(source, entry.Size-left, n)
+		} else {
+			return errors.New("large S3 restore requires a replayable reader")
 		}
 		pn := int32(len(parts) + 1)
-		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: bytes.NewReader(b)})
+		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: body})
 		if e != nil {
 			return e
 		}
 		parts = append(parts, types.CompletedPart{ETag: p.ETag, PartNumber: &pn})
-		left -= int64(len(b))
+		left -= n
 	}
 	_, e = c.API.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}, IfNoneMatch: in.IfNoneMatch})
 	done = e == nil
