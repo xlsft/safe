@@ -17,6 +17,7 @@ import (
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
+	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/schedule"
 	local "github.com/xlsft/safe/internal/state"
 )
@@ -143,9 +144,11 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	running := map[string]storeUse{}
 	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
+	resuming := map[string]bool{}
 	type result struct {
-		k   string
-		err error
+		k    string
+		snap repo.Snapshot
+		err  error
 	}
 	results := make(chan result, c.Limits.Concurrency)
 	var previous *config.Config
@@ -191,6 +194,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					return e
 				}
 				ticks[k] = t
+				resuming[k] = !t.Due.IsZero()
 				delete(retryAt, k)
 			}
 			if name, ok := strings.CutPrefix(k, "run-"); ok {
@@ -199,7 +203,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				if due.IsZero() {
 					due = t.Next
 				}
-				if !t.Alert && now.After(due.Add(timeout)) {
+				// A crash can leave Due behind after publication. Let the Run
+				// lookup in execute resolve it before testing the deadline.
+				if !resuming[k] && !t.Alert && now.After(due.Add(timeout)) {
 					a.emit(event.Event{Source: name, Kind: "expired"})
 					t.Alert = true
 					if e = t.Save(c); e != nil {
@@ -247,14 +253,15 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			c := c
 			wg.Go(func() {
 				var err error
+				var snap repo.Snapshot
 				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					_, err = a.run(ctx, name, id)
+					snap, err = a.run(ctx, name, id)
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)
 					err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
 				}
 				select {
-				case results <- result{k, err}:
+				case results <- result{k, snap, err}:
 				case <-ctx.Done():
 				}
 			})
@@ -281,6 +288,16 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				retryAt[res.k] = time.Now().Add(time.Second)
 				continue
 			}
+			anchor := time.Now().In(loc)
+			if resuming[res.k] && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
+				// Coalesce only intervals that were already due at publication.
+				// If the next one elapsed during downtime it needs a new Run.
+				anchor = res.snap.Completed.In(loc)
+				if anchor.Before(t.Due) {
+					anchor = t.Due.In(loc)
+				}
+			}
+			delete(resuming, res.k)
 			if res.err != nil {
 				slog.Warn("scheduled operation failed", "job", res.k)
 				if t.Missed.IsZero() {
@@ -300,7 +317,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			delete(retryAt, res.k)
-			if e = t.Advance(s, time.Now().In(loc)); e != nil {
+			if e = t.Advance(s, anchor); e != nil {
 				return e
 			}
 			t.Due = time.Time{}
