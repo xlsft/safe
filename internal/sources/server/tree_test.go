@@ -47,3 +47,16 @@ func TestRemoteTree(t *testing.T) {
 		t.Fatal("lost link")
 	}
 }
+
+func TestUnixPathValidation(t *testing.T) {
+	for _, name := range []string{".", "a", "a/\xff", "x\xfe/\x80", `a\b`} {
+		if !validTreePath(name) {
+			t.Errorf("rejected %q", name)
+		}
+	}
+	for _, name := range []string{"", "/", "/\xff", "..", "../\xff", "a/../x", "x/.", "./name", "a//b", "a/", "a\x00b"} {
+		if validTreePath(name) {
+			t.Errorf("accepted %q", name)
+		}
+	}
+}

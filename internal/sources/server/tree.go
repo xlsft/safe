@@ -92,6 +92,21 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	}
 	return out, nil
 }
+
+// os.Root.FS requires UTF-8 even for directories. WalkDir only needs to
+// open directories, so keep its sorted traversal and use rooted Unix opens.
+type treeFS struct{ root *os.Root }
+
+func (tree treeFS) Open(name string) (fs.File, error) {
+	return tree.root.OpenFile(name, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+}
+
+// Unix names are bytes. Reject noncanonical components and NUL independently
+// of character encoding, including for hard-link sources.
+func validTreePath(name string) bool {
+	return filepath.IsLocal(name) && filepath.Clean(name) == name && !strings.ContainsRune(name, 0)
+}
+
 func Capture(ctx context.Context, v config.Server, sink Sink) error {
 	return captureTree(ctx, v, sink, mounts)
 }
@@ -116,7 +131,7 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	}
 	links := map[[2]uint64][]byte{}
 	found := map[string]bool{}
-	e = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+	e = fs.WalkDir(treeFS{root}, ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -234,7 +249,7 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			return e
 		}
 		name := string(v.Path)
-		if !fs.ValidPath(name) || name == "." && v.Kind != "dir" {
+		if !validTreePath(name) || name == "." && v.Kind != "dir" {
 			return repo.ErrCorrupt
 		}
 		for len(stack) > 0 && !strings.HasPrefix(name, string(stack[len(stack)-1].Path)+"/") && string(stack[len(stack)-1].Path) != "." {
@@ -272,6 +287,9 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			}
 		case "hardlink":
 			src := string(v.Link)
+			if !validTreePath(src) {
+				return repo.ErrCorrupt
+			}
 			info, e := r.Lstat(src)
 			if e != nil || !info.Mode().IsRegular() {
 				return repo.ErrCorrupt
