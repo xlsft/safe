@@ -15,13 +15,16 @@ import (
 
 func TestHeldReplyAtSender(t *testing.T) {
 	run := repo.Nonce()
-	held := &repo.Snapshot{ID: strings.Repeat("a", 64), Root: repo.Root{Run: run, Bytes: 4}, LogicalBytes: 8, Reason: "min_size"}
+	held := &repo.Snapshot{ID: strings.Repeat("a", 64), Root: repo.Root{Run: repo.Nonce(), Bytes: 4}, LogicalBytes: 8, Reason: "min_size"}
+	replay := *held
+	replay.Run = run
 	for _, tc := range []struct {
 		name     string
 		snapshot *repo.Snapshot
 	}{
 		{"with receipt", held},
 		{"legacy parent", nil},
+		{"replay", &replay},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := plan(t, "node: {name: web, network: demo, parent: vault}\nsources:\n  system:\n    server: {local: true, root: "+t.TempDir()+"}\n    to: {parent: backup}\n    schedule: {every: 1h}\n")
@@ -37,6 +40,12 @@ func TestHeldReplyAtSender(t *testing.T) {
 			must(t, err)
 			defer app.Close()
 			got, err := app.RunOccurrence(t.Context(), "system", run)
+			if tc.snapshot == &replay {
+				if !errors.Is(err, engine.ErrHeld) || got != replay || ev.Kind != "" {
+					t.Fatalf("replayed hold: snapshot=%+v event=%+v err=%v", got, ev, err)
+				}
+				return
+			}
 			if !errors.Is(err, engine.ErrHeld) || ev.Kind != "held" || ev.Run != run {
 				t.Fatalf("event=%+v err=%v", ev, err)
 			}
