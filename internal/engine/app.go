@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,10 @@ func (a *App) resolver(c *config.Config) secret.Resolver {
 	return secret.From(c).Resolve
 }
 func (a *App) emit(v event.Event) {
+	if v.Kind == "cleanup_failed" {
+		// The operator needs a local alert even without event subscribers.
+		slog.Error("cleanup_failed", "source", v.Source, "retry", "safe cleanup "+v.Source+" --allow-hooks")
+	}
 	v.At = time.Now().UTC()
 	v.Version = 1
 	v.ID = repo.Nonce()

@@ -77,6 +77,8 @@ Use `safe keychain init` once with writable, protected paths on a provisioning h
 
 Run `safe serve` or `docker compose up -d safe`. Use `--allow-hooks` only for operator-reviewed configurations. Review all includes and pin a trusted release before giving the reader broad filesystem access. Hooks execute as the source user. Arrange an independent restart timer for any hook that suspends an application. A live file traversal cannot guarantee consistency of a running database.
 
+If an `after` hook fails during a backup or on startup, look for `cleanup_failed` on stderr. This error includes the source and a retry command even when no integrations are configured. Check the affected service immediately. Resolve the cause, then run `safe cleanup SOURCE --allow-hooks` with the same configuration and state volume. Safe keeps the cleanup journal and blocks that source until cleanup succeeds.
+
 Signal the scheduler with SIGHUP to reload. Changing listener addresses, keychain paths, global bandwidth or concurrency requires restart. Configure the [private metrics endpoint](operations.md#metrics) and an [external heartbeat](integrations.md). The scheduler writes machine-readable output to stderr. Do not publish private metrics or administrator sockets.
 
 ```sh

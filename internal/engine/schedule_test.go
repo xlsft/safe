@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -371,5 +373,48 @@ func TestVerificationTimeoutStartsAfterAdmission(t *testing.T) {
 	<-f.available
 	if err := <-done; !errors.Is(err, state.ErrBusy) {
 		t.Fatalf("expected store admission after worker release: %v", err)
+	}
+}
+
+func TestServeLogsFailedStartupCleanupWithoutIntegrations(t *testing.T) {
+	c, err := config.Load("../../safe.yaml")
+	must(t, err)
+	delete(c.Sources, "uploads")
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	web := c.Sources["web"]
+	web.Server = &config.Server{Local: true, Root: t.TempDir()}
+	web.Server.Hooks.After = []string{"/usr/bin/false", "private-hook-argument"}
+	c.Sources["web"] = web
+	data, err := json.Marshal(web.Server)
+	must(t, err)
+	journal := c.Runtime.State + "/cleanup-web.json"
+	must(t, os.WriteFile(journal, data, 0600))
+
+	var log bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	a, err := Open(ctx, c, Options{AllowHooks: true})
+	must(t, err)
+	defer a.Close()
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- ServeWithReady(ctx, a, ready) }()
+	select {
+	case <-ready:
+		cancel()
+		must(t, <-done)
+	case err := <-done:
+		t.Fatalf("scheduler exited before startup cleanup: %v", err)
+	}
+	var record struct{ Level, Msg, Source, Retry string }
+	must(t, json.Unmarshal(log.Bytes(), &record))
+	if record.Level != "ERROR" || record.Msg != "cleanup_failed" || record.Source != "web" || record.Retry != "safe cleanup web --allow-hooks" || strings.Contains(log.String(), "private-hook-argument") {
+		t.Fatalf("unexpected cleanup log: %s", log.String())
+	}
+	got, err := os.ReadFile(journal)
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("pending cleanup changed")
 	}
 }
