@@ -71,3 +71,33 @@ func TestProbeOnlyReadsOwnedReceipt(t *testing.T) {
 		t.Fatal(err, events)
 	}
 }
+
+func TestProbeCannotInferFailureFromUnavailableStore(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	run := repo.Nonce()
+	check := func(ctx context.Context) {
+		t.Helper()
+		if _, err := f.ResolveOccurrence(ctx, "web", run); !errors.Is(err, ErrUnconfirmed) {
+			t.Fatalf("unavailable lookup reported a terminal result: %v", err)
+		}
+		if strings.Contains(metricsText(f.App), "safe_backup_runs_total") {
+			t.Fatal(metricsText(f.App))
+		}
+	}
+	f.available <- struct{}{}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	check(cancelled)
+	<-f.available
+	unlock, err := state.Lock(c.Runtime.State, "store-archive", true)
+	must(t, err)
+	check(t.Context())
+	unlock()
+	f.deny("GET", "store.json")
+	check(t.Context())
+	s := c.Sources["web"]
+	s.To, s.Parent = "", "backup"
+	c.Sources["web"] = s
+	check(t.Context())
+}
