@@ -237,6 +237,14 @@ func parseRange(header string, size int64) (int64, int64, error) {
 	if header == "" {
 		return 0, size, nil
 	}
+	if suffix, ok := strings.CutPrefix(header, "bytes=-"); ok {
+		n, err := strconv.ParseUint(suffix, 10, 63)
+		if err != nil || n == 0 || size <= 0 {
+			return 0, 0, errors.New("invalid range")
+		}
+		length := min(int64(n), size)
+		return size - length, length, nil
+	}
 	a, b, ok := strings.Cut(strings.TrimPrefix(header, "bytes="), "-")
 	start, err := strconv.ParseInt(a, 10, 64)
 	if !ok || !strings.HasPrefix(header, "bytes=") || err != nil || start < 0 || start >= size {

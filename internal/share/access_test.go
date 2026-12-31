@@ -156,3 +156,38 @@ func TestSocketConflicts(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestSuffixRanges(t *testing.T) {
+	s := testService(t)
+	s.grants["test"] = &grant{data: new(fake), session: digest("valid"), info: Info{Claimed: true, Source: "gitlab", ID: "test", Expires: time.Now().Add(time.Hour), Size: 6}}
+	handler := s.Public()
+	for _, tc := range []struct {
+		header, contentRange, body string
+		status                     int
+	}{
+		{"bytes=-2", "bytes 4-5/6", "ef", 206},
+		{"bytes=-6", "bytes 0-5/6", "abcdef", 206},
+		{"bytes=-12", "bytes 0-5/6", "abcdef", 206},
+		{"bytes=-0", "bytes */6", "", 416},
+		{"bytes=-", "bytes */6", "", 416},
+		{"bytes=--2", "bytes */6", "", 416},
+		{"bytes=-+2", "bytes */6", "", 416},
+		{"bytes=-1,-2", "bytes */6", "", 416},
+		{"items=-2", "bytes */6", "", 416},
+	} {
+		for _, method := range []string{"GET", "HEAD"} {
+			r := httptest.NewRequest(method, "/file", nil)
+			r.AddCookie(&http.Cookie{Name: cookie, Value: "valid"})
+			r.Header.Set("Range", tc.header)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			body := tc.body
+			if method == "HEAD" {
+				body = ""
+			}
+			if w.Code != tc.status || w.Header().Get("Content-Range") != tc.contentRange || w.Body.String() != body {
+				t.Errorf("%s %s: got %d, %q, %q", method, tc.header, w.Code, w.Header().Get("Content-Range"), w.Body.String())
+			}
+		}
+	}
+}
