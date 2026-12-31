@@ -96,8 +96,9 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	failed = state.Failed
 	// A full check never resumes inline rows. Do not re-encode an older
 	// inventory merely to set the failure flag: it may exceed today's budget.
-	if parts == 1 {
+	if parts == 1 && state.Rows != nil {
 		state.Rows = nil
+		state.Cursor = 0
 	}
 	// Invalidate the previous success before the first repository request.
 	state.Failed = true
