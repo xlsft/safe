@@ -406,20 +406,35 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	return nil
 }
 func writeFile(f *os.File, r io.Reader, size int64) error {
+	const block = 4096
 	var buf [32768]byte
-	for left := size; left > 0; {
-		b := buf[:min(left, int64(len(buf)))]
+	var zeros [block]byte
+	for offset := int64(0); offset < size; {
+		b := buf[:min(size-offset, int64(len(buf)))]
 		if _, e := io.ReadFull(r, b); e != nil {
 			return e
 		}
-		if bytes.Count(b, []byte{0}) == len(b) {
-			if _, e := f.Seek(int64(len(b)), io.SeekCurrent); e != nil {
+		// Skip zero blocks within a buffer, but coalesce adjacent data
+		// blocks so that dense files still use one write per buffer.
+		start := 0
+		for i := 0; i < len(b); i += block {
+			end := min(i+block, len(b))
+			if !bytes.Equal(b[i:end], zeros[:end-i]) {
+				continue
+			}
+			if start < i {
+				if _, e := f.WriteAt(b[start:i], offset+int64(start)); e != nil {
+					return e
+				}
+			}
+			start = end
+		}
+		if start < len(b) {
+			if _, e := f.WriteAt(b[start:], offset+int64(start)); e != nil {
 				return e
 			}
-		} else if _, e := f.Write(b); e != nil {
-			return e
 		}
-		left -= int64(len(b))
+		offset += int64(len(b))
 	}
 	return f.Truncate(size)
 }
