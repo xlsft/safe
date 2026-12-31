@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -113,6 +114,20 @@ func (c *Config) Validate() error {
 	}
 	for k, s := range c.Sources {
 		f := func(key, msg string) error { return fmt.Errorf("sources.%s.%s: %s", k, key, msg) }
+		if s.Tags < 0 {
+			return f("tags", "must not be negative")
+		}
+		if s.Keep != nil && len(s.Keep) == 0 {
+			return f("keep", "specify at least one retention rule")
+		}
+		for kind, count := range s.Keep {
+			if !slices.Contains([]string{"last", "daily", "weekly", "monthly", "yearly"}, kind) {
+				return f("keep."+kind, "unknown retention rule")
+			}
+			if count < 1 {
+				return f("keep."+kind, "count must be positive")
+			}
+		}
 		if s.Parent != "" {
 			if c.Node == nil || c.Node.Parent == "" || s.To != "" {
 				return f("to", "requires node.network and node.parent without a local destination")
