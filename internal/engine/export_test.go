@@ -78,3 +78,30 @@ func TestRejectUnsafeTarPath(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestExportChecksSelectedPayloads(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	must(t, os.WriteFile(f.dir+"/tree/empty", nil, 0600))
+	for _, source := range []string{"web", "files"} {
+		_, e := f.Run(ctx, source)
+		must(t, e)
+	}
+
+	x, e := f.Export(ctx, "files@latest", "")
+	must(t, e)
+	f.deny("GET", "/blocks/")
+	// Losing a block after preparation must also interrupt the transfer.
+	reject(t, x.WriteRange(ctx, io.Discard, 0, x.Size))
+	x.Close()
+	for _, ref := range []string{"web@latest", "files@latest"} {
+		if x, e := f.Export(ctx, ref, ""); e == nil {
+			x.Close()
+			t.Fatalf("%s: prepared export with an unreadable block", ref)
+		}
+	}
+	// Unavailable siblings must not prevent a scoped export.
+	x, e = f.Export(ctx, "web@latest", "/empty")
+	must(t, e)
+	x.Close()
+}

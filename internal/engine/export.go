@@ -73,7 +73,12 @@ func (x *Export) stream(ctx context.Context, w io.Writer, start, end int64) (int
 	emit := func(r io.Reader, n int64) error {
 		base := offset
 		offset += n
-		if w == nil || offset <= start || base >= end {
+		if w == nil {
+			// Preparation must read every selected block. Each skips unread payloads.
+			_, e := io.CopyN(io.Discard, r, n)
+			return e
+		}
+		if offset <= start || base >= end {
 			return nil
 		}
 		skip := max(int64(0), start-base)
