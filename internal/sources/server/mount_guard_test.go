@@ -23,7 +23,7 @@ func TestVolumeDisappearsDuringWalk(t *testing.T) {
 	inventory := func(path string) (map[string]bool, error) { return loadMounts(path, table) }
 	err := captureTree(context.Background(), config.Server{Root: root, Include: []string{"/vol"}}, func(e repo.Entry, _ io.Reader) error {
 		if string(e.Path) == "." {
-			return os.WriteFile(table, nil, 0600)
+			return os.WriteFile(table, []byte("1 0 1:2 / / rw - ext4 dev rw\n"), 0600)
 		}
 		return nil
 	}, inventory)
@@ -64,5 +64,17 @@ func TestFailWhenFinalMountInventoryIsUnreadable(t *testing.T) {
 	})
 	if err != os.ErrPermission || calls != 2 || entries != 1 {
 		t.Fatalf("calls=%d entries=%d err=%v", calls, entries, err)
+	}
+}
+
+func TestRequiredMountInventory(t *testing.T) {
+	path := t.TempDir() + "/mountinfo"
+	if _, err := mountInventory("/", path, true); !os.IsNotExist(err) {
+		t.Fatalf("missing mountinfo: %v", err)
+	}
+	for _, line := range []string{"", "1 0 1:1 / nonabsolute rw - ext4 dev rw\n", "1 0 1:1 / /data/../vol rw - ext4 dev rw\n"} {
+		ok(t, os.WriteFile(path, []byte(line), 0600))
+		_, err := mountInventory("/", path, true)
+		bad(t, err)
 	}
 }

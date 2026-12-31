@@ -36,7 +36,7 @@ func bad(t *testing.T, e error) {
 func TestMountSelection(t *testing.T) {
 	d := t.TempDir()
 	file := d + "/mounts"
-	_, e := loadMounts("/", file)
+	_, e := mountInventory("/", file, false)
 	ok(t, e)
 	_, e = loadMounts("/", d)
 	bad(t, e)

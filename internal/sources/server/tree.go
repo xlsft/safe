@@ -25,21 +25,28 @@ import (
 type Sink func(repo.Entry, io.Reader) error
 
 func mounts(root string) (map[string]bool, error) {
-	return loadMounts(root, "/proc/self/mountinfo")
+	return mountInventory(root, "/proc/self/mountinfo", runtime.GOOS == "linux")
+}
+
+func mountInventory(root, table string, required bool) (map[string]bool, error) {
+	entries, err := loadMounts(root, table)
+	if !required && os.IsNotExist(err) {
+		return map[string]bool{}, nil
+	}
+	return entries, err
 }
 func loadMounts(root, table string) (map[string]bool, error) {
 	out := map[string]bool{}
 	f, e := os.Open(table)
-	if os.IsNotExist(e) {
-		return out, nil
-	}
 	if e != nil {
 		return nil, e
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 1<<20)
+	seen := false
 	for sc.Scan() {
+		seen = true
 		a, b, ok := strings.Cut(sc.Text(), " - ")
 		fields := strings.Fields(a)
 		rest := strings.Fields(b)
@@ -47,6 +54,9 @@ func loadMounts(root, table string) (map[string]bool, error) {
 			return nil, errors.New("invalid mountinfo")
 		}
 		p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(fields[4])
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return nil, errors.New("invalid mount path")
+		}
 		if p == root || p != "/" && config.Inside(root, p) {
 			// A requested root is always walked, including a mounted volume or bind root.
 			out[p] = false
@@ -64,7 +74,13 @@ func loadMounts(root, table string) (map[string]bool, error) {
 		}
 		out[p] = true
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if !seen {
+		return nil, errors.New("empty mount table")
+	}
+	return out, nil
 }
 func attrs(path string) (map[string][]byte, error) {
 	return readAttrs(path, unix.Llistxattr, unix.Lgetxattr)
