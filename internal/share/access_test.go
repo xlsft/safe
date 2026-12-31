@@ -17,11 +17,16 @@ import (
 
 func testService(t *testing.T) *Service {
 	t.Helper()
+	return testServiceAt(t, t.TempDir())
+}
+
+func testServiceAt(t *testing.T, state string) *Service {
+	t.Helper()
 	c, e := config.Load("../../examples/fleet/safe.yaml")
 	if e != nil {
 		t.Fatal(e)
 	}
-	c.Runtime.State = t.TempDir()
+	c.Runtime.State = state
 	a, e := engine.Open(t.Context(), c, engine.Options{AllowHooks: true})
 	if e != nil {
 		t.Fatal(e)
@@ -111,14 +116,12 @@ func TestRevokeDuringStream(t *testing.T) {
 }
 
 func TestSocketConflicts(t *testing.T) {
-	s := testService(t)
 	d, e := os.MkdirTemp("/tmp", "safe-sock-")
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer os.RemoveAll(d)
-	c := s.App.Config()
-	c.Runtime.State = d
+	s := testServiceAt(t, d)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	for _, name := range []string{"operator", "gateway"} {
