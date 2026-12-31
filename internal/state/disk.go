@@ -18,6 +18,17 @@ import (
 // Journal and outbox writes are Safe's only scratch users. Serialize temporary
 // reservations across processes on this coordinator, independently of job locks.
 func Write(c *config.Config, path string, data []byte, create bool) error {
+	return write(c, path, data, create, 0)
+}
+
+var ErrQueueFull = errors.New("queue full")
+
+// Enqueue checks capacity under the same interprocess lock as file creation.
+func Enqueue(c *config.Config, path string, data []byte, limit int) error {
+	return write(c, path, data, true, limit)
+}
+
+func write(c *config.Config, path string, data []byte, create bool, limit int) error {
 	if !config.Inside(filepath.Clean(path), c.Runtime.State) {
 		return errors.New("state write outside state directory")
 	}
@@ -27,6 +38,15 @@ func Write(c *config.Config, path string, data []byte, create bool) error {
 		}
 		if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 			return e
+		}
+		if limit > 0 {
+			entries, err := os.ReadDir(filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+			if len(entries) >= limit {
+				return ErrQueueFull
+			}
 		}
 		tmp, e := os.CreateTemp(dir, "write-")
 		if e != nil {
