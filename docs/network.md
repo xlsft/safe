@@ -67,7 +67,7 @@ safe snapshots gitlab/system
 safe download gitlab/system@latest --all --into snapshot.tar
 ```
 
-`safe run` returns a queued operation ID. An online sender polls every five seconds. The request expires after 15 minutes. Repeated requests for a pending source return the same ID. Wait for `LastCommand` and `Result` in `safe status` before downloading. `Pending` identifies an outstanding request. `LastSeen` is the last poll, which can be delayed by long jobs. A local operator can also run `safe run system` on gitlab.
+`safe run` returns a queued operation ID. An online sender polls every five seconds. The request expires after 15 minutes. Repeated requests for a pending source return the same ID while the issuer retains permission to run it. If that permission expires before delivery, status shows `expired` and another operator can queue a new request. Wait for `LastCommand` and `Result` in `safe status` before downloading. `Pending` identifies an outstanding request. `LastSeen` is the last poll, which can be delayed by long jobs. A local operator can also run `safe run system` on gitlab.
 
 Use `--network NAME` to select a profile for one command. Profiles and device keys live in an encrypted client keychain under `SAFE_HOME` (default `safe` under the OS user config directory). Set `SAFE_CLIENT_IDENTITY` before the first login to keep the unlock key on a separate protected mount. The default is `private/client.agekey` under the same directory. Protect both files. A login replaces the local profile with the same network name. Revoke unused devices on the registry too.
 

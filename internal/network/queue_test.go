@@ -85,3 +85,40 @@ func TestQueueAfterStartupCleanup(t *testing.T) {
 		t.Fatal(ack)
 	}
 }
+
+func TestExpiredIssuerAllowsAdminHandoff(t *testing.T) {
+	r, err := openRegistry(t.TempDir() + "/registry")
+	must(t, err)
+	must(t, r.create("demo"))
+	h := hub{registryFile: r, seen: map[string]time.Time{}}
+	q := Request{Source: "web/system"}
+	issuer := Member{Role: "user", On: q.Source, Allow: []string{"run"}, Until: time.Now().Add(time.Hour)}
+	r.data.Members["ops"] = issuer
+	old, err := h.queue("ops", q)
+	must(t, err)
+	again, err := h.queue("", q)
+	must(t, err)
+	if again.ID != old.ID {
+		t.Fatal("duplicate pending run")
+	}
+	issuer.Until = time.Now().Add(-time.Second)
+	r.data.Members["ops"] = issuer
+	node := Member{Name: "web", Role: "node"}
+	absent, err := h.poll(node, Request{})
+	must(t, err)
+	if absent.ID != "" || r.data.job(q.Source).Result != "expired" {
+		t.Fatal("still authorized")
+	}
+	fresh, err := h.queue("", q)
+	must(t, err)
+	if fresh.ID == old.ID {
+		t.Fatal("reused expired authority")
+	}
+	_, err = h.poll(node, Request{Source: "system", Selector: old.ID, Result: "failed"})
+	must(t, err)
+	next, err := h.poll(node, Request{})
+	must(t, err)
+	if next.ID != fresh.ID {
+		t.Fatal("admin job not delivered")
+	}
+}

@@ -112,8 +112,8 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 	var out Reply
 	h.Lock()
 	h.seen[m.Name] = time.Now().UTC()
-	for source, j := range h.data.Jobs {
-		if j.Result == "" && strings.HasPrefix(source, m.Name+"/") && time.Now().Before(j.Expires) && h.data.actor(j.Issuer).can("run", source) {
+	for source := range h.data.Jobs {
+		if j := h.data.job(source); strings.HasPrefix(source, m.Name+"/") && j.Result == "" {
 			out.ID = j.ID
 			out.Path = strings.TrimPrefix(source, m.Name+"/")
 			break
@@ -141,7 +141,7 @@ func (h *hub) queue(id string, q Request) (Reply, error) {
 		if !d.actor(id).can("run", q.Source) {
 			return denied
 		}
-		if old, ok := d.Jobs[q.Source]; ok && old.Result == "" {
+		if old := d.job(q.Source); old.ID != "" && old.Result == "" {
 			job = old
 		} else {
 			d.Jobs[q.Source] = job
@@ -181,10 +181,10 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 				node, _, _ := strings.Cut(src, "/")
 				h.Lock()
 				info := Status{Source: src, LastSeen: h.seen[node]}
-				job := h.data.Jobs[src]
+				job := h.data.job(src)
 				if job.Result != "" {
 					info.LastCommand, info.Result = job.ID, job.Result
-				} else if time.Now().Before(job.Expires) {
+				} else {
 					info.Pending = job.ID
 				}
 				h.Unlock()
