@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -112,5 +113,60 @@ func TestStateWriteBoundaries(t *testing.T) {
 func TestMissingFilesystem(t *testing.T) {
 	if checkSpace(t.TempDir()+"/missing", config.Limits{}, 0) == nil {
 		t.Fatal("unavailable filesystem reported space")
+	}
+}
+
+func TestReclaimPreservesConfiguredSecrets(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := t.TempDir()
+	c.Runtime.State, c.Runtime.Cache = d+"/state", d+"/cache"
+	c.Keychain.File, c.Keychain.Identity = d+"/keychain", d+"/identity"
+	scratch := c.Runtime.State + "/.safe-scratch"
+	if err := os.MkdirAll(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A repository key and a credential reached through a symlink both
+	// match the exact naming and age rules for disposable writes.
+	identity, credentials := scratch+"/write-42", scratch+"/write-43"
+	store := c.Stores["archive"]
+	store.Repository.Identity = config.Secret{File: identity}
+	store.S3.Credentials = config.Secret{File: d + "/credentials"}
+	c.Stores["archive"] = store
+	if err := os.Symlink(credentials, d+"/credentials"); err != nil {
+		t.Fatal(err)
+	}
+	c.Recovery.Recipient = scratch + "/write-44"
+	c.Receive = map[string]config.Receiver{"backup": {Maintenance: config.Secret{File: scratch + "/write-45"}}}
+	c.Integrations["alerts"].Telegram.Token = config.Secret{File: scratch + "/write-46"}
+	c.Integrations["audit"].Webhook.Token = config.Secret{File: scratch + "/write-47"}
+	c.Integrations["uptime"].Heartbeat.URL = config.Secret{File: scratch + "/write-48"}
+	c.Sources = map[string]config.Source{
+		"remote": {Server: &config.Server{Identity: config.Secret{File: scratch + "/write-49"}}},
+		"bucket": {S3: &config.S3{Credentials: config.Secret{File: scratch + "/write-50"}}},
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for i := 42; i <= 51; i++ {
+		path := fmt.Sprintf("%s/write-%d", scratch, i)
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Reclaim(c); err != nil {
+		t.Fatal(err)
+	}
+	for i := 42; i <= 50; i++ {
+		path := fmt.Sprintf("%s/write-%d", scratch, i)
+		if b, err := os.ReadFile(path); err != nil || string(b) != "fixture" {
+			t.Errorf("lost configured file %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(scratch + "/write-51"); !os.IsNotExist(err) {
+		t.Errorf("stale staging file survived: %v", err)
 	}
 }

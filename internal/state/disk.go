@@ -66,6 +66,7 @@ func Reclaim(c *config.Config) error {
 		if e != nil {
 			return e
 		}
+		paths := secret.Paths(c)
 		var failures error
 		for _, entry := range entries {
 			if !scratchName.MatchString(entry.Name()) {
@@ -75,7 +76,7 @@ func Reclaim(c *config.Config) error {
 			if e != nil || !st.Mode().IsRegular() || time.Since(st.ModTime()) <= 24*time.Hour {
 				continue
 			}
-			if protected(c, st) {
+			if protected(paths, st) {
 				continue
 			}
 			failures = errors.Join(failures, os.Remove(filepath.Join(dir, entry.Name())))
@@ -84,8 +85,8 @@ func Reclaim(c *config.Config) error {
 	})
 }
 
-func protected(c *config.Config, st os.FileInfo) bool {
-	for _, path := range []string{c.Keychain.File, c.Keychain.Identity} {
+func protected(paths []string, st os.FileInfo) bool {
+	for _, path := range paths {
 		info, err := os.Stat(path)
 		if err == nil && os.SameFile(st, info) || err != nil && !os.IsNotExist(err) {
 			return true
