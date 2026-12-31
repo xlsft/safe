@@ -220,32 +220,36 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "init":
 		return app.Init(ctx, arg(0))
 	case "serve":
-		var level slog.Level
-		if e := level.UnmarshalText([]byte(c.Runtime.Log.Level)); e != nil {
+		logger, e := serveLogger(c)
+		if e != nil {
 			return e
 		}
-		opt := &slog.HandlerOptions{Level: level}
-		var logger slog.Handler = slog.NewJSONHandler(os.Stderr, opt)
-		if c.Runtime.Log.Format == "text" {
-			logger = slog.NewTextHandler(os.Stderr, opt)
-		}
-		slog.SetDefault(slog.New(logger))
+		slog.SetDefault(logger)
+		ctx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
 		reload := make(chan os.Signal, 1)
 		signal.Notify(reload, syscall.SIGHUP)
 		defer signal.Stop(reload)
 		go func() {
+			defer close(done)
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-reload:
 					next, e := config.Load(*path)
+					var nextLogger *slog.Logger
+					if e == nil {
+						nextLogger, e = serveLogger(next)
+					}
 					if e == nil {
 						e = app.Reload(ctx, next)
 					}
 					if e != nil {
 						slog.Error("reload rejected")
 					} else {
+						slog.SetDefault(nextLogger)
 						slog.Info("plan reloaded")
 					}
 				}
@@ -336,4 +340,16 @@ func revokeArgs(fs *flag.FlagSet, args []string) []string {
 		}
 	}
 	return args
+}
+
+func serveLogger(c *config.Config) (*slog.Logger, error) {
+	var level slog.Level
+	if e := level.UnmarshalText([]byte(c.Runtime.Log.Level)); e != nil {
+		return nil, e
+	}
+	opt := &slog.HandlerOptions{Level: level}
+	if c.Runtime.Log.Format == "text" {
+		return slog.New(slog.NewTextHandler(os.Stderr, opt)), nil
+	}
+	return slog.New(slog.NewJSONHandler(os.Stderr, opt)), nil
 }
