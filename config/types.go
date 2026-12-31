@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -125,10 +126,22 @@ func Bytes(s string) int64 {
 	}
 	return n * m
 }
+
+// ParseStandard accepts empty list items and silently ignores the end of
+// ranges like "*-5". Check syntax first and leave numeric bounds to cron.
+var cronItem = regexp.MustCompile(`^(\*|[0-9]+(-[0-9]+)?)(/[0-9]+)?$`)
+
 func (s Schedule) Next(t time.Time) (time.Time, error) {
 	if s.Every != "" {
 		d, err := time.ParseDuration(s.Every)
 		return t.Add(d), err
+	}
+	for _, field := range strings.Fields(s.Cron) {
+		for item := range strings.SplitSeq(field, ",") {
+			if !cronItem.MatchString(item) {
+				return t, fmt.Errorf("invalid cron field %q", field)
+			}
+		}
 	}
 	rule, err := cron.ParseStandard(s.Cron)
 	if err != nil {
