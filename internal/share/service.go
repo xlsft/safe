@@ -289,6 +289,8 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request) {
 		g.cancel = nil
 		if g.revoked {
 			g.data.Close()
+		} else if !s.allowed(g) {
+			s.drop(g)
 		}
 	}()
 	// Each grant pins a single immutable representation for its entire lifetime.
@@ -304,6 +306,22 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(416)
 		return
 	}
+	// A canceled context alone cannot interrupt a blocked socket write.
+	// Wait for any running callback before net/http can reuse the connection.
+	controller := http.NewResponseController(w)
+	if controller.SetWriteDeadline(g.info.Expires) == nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			controller.SetWriteDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
+	w.Header().Set(expiryHeader, g.info.Expires.Format(time.RFC3339Nano))
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("Content-Disposition", "attachment; filename=snapshot.tar")
 	w.Header().Set("Accept-Ranges", "bytes")
