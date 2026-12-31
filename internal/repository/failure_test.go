@@ -286,6 +286,8 @@ func TestHoldsAndRetirements(t *testing.T) {
 			failed(t, r.Review(ctx, "web", hold.ID, true))
 			r.Storage = m
 			must(t, r.Review(ctx, "web", hold.ID, true))
+			active, err := r.History(ctx, "", false)
+			must(t, err)
 			stale := publish(t, r, capture(t, r, "web", "stale"), "guard")
 			failed(t, r.Review(ctx, "web", stale.ID, true))
 			must(t, r.Review(ctx, "web", stale.ID, false))

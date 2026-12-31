@@ -68,7 +68,8 @@ func TestCollectRetriesOnlyUnfinishedDeletes(t *testing.T) {
 	ctx := t.Context()
 	r, m := fresh(t)
 	s := publish(t, r, capture(t, r, "web", "first", "second"), "")
-	must(t, r.Retire(ctx, []Snapshot{s}, []Snapshot{s}))
+	keep := publish(t, r, capture(t, r, "web", "current"), "")
+	must(t, r.Retire(ctx, []Snapshot{keep, s}, []Snapshot{s}))
 	storage := &interruptedDeletion{memory: m}
 	r.Storage = storage
 	failed(t, r.Collect(ctx, 0))
@@ -83,11 +84,12 @@ func TestCollectionCheckpointAfterSuccess(t *testing.T) {
 	ctx := t.Context()
 	r, m := fresh(t)
 	s := publish(t, r, capture(t, r, "web", "contents"), "")
-	must(t, r.Retire(ctx, []Snapshot{s}, []Snapshot{s}))
+	keep := publish(t, r, capture(t, r, "web", "current"), "")
+	must(t, r.Retire(ctx, []Snapshot{keep, s}, []Snapshot{s}))
 	for _, fault := range []brokenStore{
 		{m, "get", "/collected/"},
-		{m, "get", "/manifests/"},
-		{m, "head", "/blocks/"},
+		{m, "get", "/manifests/" + s.ID},
+		{m, "head", r.blockPath(s.Source, r.mac(r.scope(s.Source), []byte("contents")))},
 		{m, "create", "/collected/"},
 	} {
 		r.Storage = fault
@@ -98,7 +100,7 @@ func TestCollectionCheckpointAfterSuccess(t *testing.T) {
 	}
 	r.Storage = m
 	must(t, r.Collect(ctx, 0))
-	r.Storage = brokenStore{m, "get", "/manifests/"}
+	r.Storage = brokenStore{m, "get", "/manifests/" + s.ID}
 	must(t, r.Collect(ctx, 0))
 }
 
@@ -118,8 +120,10 @@ func TestCollectRespectsMostRecentRetirement(t *testing.T) {
 	r, m := fresh(t)
 	first := publish(t, r, capture(t, r, "web", "shared", "old"), "")
 	second := publish(t, r, capture(t, r, "files", "shared"), "")
-	must(t, r.Retire(ctx, []Snapshot{first, second}, []Snapshot{first}))
-	must(t, r.Retire(ctx, []Snapshot{second}, []Snapshot{second}))
+	web := publish(t, r, capture(t, r, "web", "current"), "")
+	files := publish(t, r, capture(t, r, "files", "other"), "")
+	must(t, r.Retire(ctx, []Snapshot{files, web, second, first}, []Snapshot{first}))
+	must(t, r.Retire(ctx, []Snapshot{files, web, second}, []Snapshot{second}))
 	ages := map[string]time.Duration{r.record(first, "retired"): 25 * time.Hour}
 	r.Storage = retirementTimes{m, ages}
 	must(t, r.Collect(ctx, 24*time.Hour))

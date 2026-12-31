@@ -97,9 +97,18 @@ func (r *Repo) Retire(ctx context.Context, all, expired []Snapshot) error {
 		retiring[s.ID] = true
 	}
 	var live []Snapshot
+	survives := make(map[string]bool)
 	for _, s := range all {
 		if !retiring[s.ID] {
 			live = append(live, s)
+			survives[s.Source] = true
+		}
+	}
+	// Reject the entire plan before writing any marker, even if the
+	// retention policy supplied by the caller was invalid.
+	for _, s := range expired {
+		if !survives[s.Source] {
+			return fmt.Errorf("cannot retire the last snapshot of %q", s.Source)
 		}
 	}
 	if e = r.CheckMany(ctx, expired, 0, 0); e != nil {
