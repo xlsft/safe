@@ -243,7 +243,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	return nil
 }
 
-const accessACL = "system.posix_acl_access"
+const (
+	accessACL  = "system.posix_acl_access"
+	defaultACL = "system.posix_acl_default"
+)
 
 func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
@@ -312,6 +315,18 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 		name := string(v.Path)
 		if !validTreePath(name) || name == "." && v.Kind != "dir" {
 			return repo.ErrCorrupt
+		}
+		// POSIX group bits can encode an ACL mask rather than the owning
+		// group's rights. Reject incompatible ACLs before creating the entry.
+		if runtime.GOOS != "linux" {
+			_, access := v.Attrs[accessACL]
+			_, defaults := v.Attrs[defaultACL]
+			if access || defaults {
+				return fmt.Errorf("restore %q: POSIX ACL requires a Linux destination", name)
+			}
+		}
+		if runtime.GOOS != "darwin" && len(v.DarwinACL) != 0 {
+			return fmt.Errorf("restore %q: macOS ACL requires a macOS destination", name)
 		}
 		for len(stack) > 0 && !strings.HasPrefix(name, string(stack[len(stack)-1].Path)+"/") && string(stack[len(stack)-1].Path) != "." {
 			if e := pop(); e != nil {

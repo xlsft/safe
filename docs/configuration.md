@@ -80,7 +80,7 @@ Copy local filesystems under the root, including separate boot and data partitio
 
 Safe preserves extended attribute names and values byte for byte. Upgrade senders, receivers and restore tools to v0.3.2 or later before capturing non-UTF-8 attribute names. Older readers reject entries containing such names. Files with ordinary attribute names keep the original encoding. An upgrade cannot recover bytes already replaced in older captures.
 
-Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata, including a native macOS ACL on Linux. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
+Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata. Restore entries with Linux POSIX ACLs on Linux and entries with native macOS ACLs on macOS. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 
 ### Capture hooks
 
