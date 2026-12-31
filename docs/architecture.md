@@ -47,6 +47,8 @@ return app.Serve(ctx)
 | `safe restore archive ID --into /recovery` | `app.Restore` | Restore into an empty tree or explicit S3 destination |
 | `safe prune archive` | `app.Prune` | Preview retention. Require an explicit apply option and maintenance credentials for deletion |
 
+On reload, Safe opens newly added repositories and rechecks stores with changed repository identity or S3 credential references. A failed check leaves the previous plan active. Recovery export checks every store when enabled.
+
 Recovery commands accept a store-only recovery descriptor and need no source login. Normal scheduling requires both stores and sources.
 
 ## Optional private network

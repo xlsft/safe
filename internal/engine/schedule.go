@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -43,6 +44,18 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 		if _, e = fresh.ExportRecovery(ctx); e != nil {
 			a.emit(event.Event{Kind: "recovery_failed"})
 			return e
+		}
+	} else {
+		// Recovery export already opens every store. Without it, verify new
+		// access settings before swapping in a potentially unusable plan.
+		for name, store := range next.Stores {
+			previous, ok := old.Stores[name]
+			if ok && previous.Repository.Identity == store.Repository.Identity && previous.S3.Credentials == store.S3.Credentials {
+				continue
+			}
+			if _, e = fresh.repository(ctx, next, name, nil); e != nil {
+				return fmt.Errorf("reload store %q: %w", name, e)
+			}
 		}
 	}
 	a.mu.Lock()
