@@ -3,6 +3,7 @@ package s3client
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,27 +67,53 @@ func (c *Client) Charge(ctx context.Context, n int) error {
 	return ctx.Err()
 }
 func (c *Client) Key(k string) *string { return aws.String(c.Config.Prefix + k) }
+
+// KeySet detects duplicate objects without retaining variable-length keys or
+// relying on providers to list them in lexicographic order.
+type KeySet map[[sha256.Size]byte]struct{}
+
+func (seen KeySet) Add(key string) error {
+	id := sha256.Sum256([]byte(key))
+	if _, ok := seen[id]; ok {
+		return errors.New("duplicate S3 key")
+	}
+	seen[id] = struct{}{}
+	return nil
+}
+
 func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.Time) error) error {
 	p := s3.NewListObjectsV2Paginator(c.API, &s3.ListObjectsV2Input{Bucket: &c.Config.Bucket, Prefix: c.Key(prefix)})
-	seen := make(map[string]bool)
+	tokens := make(map[string]bool)
+	keys := make(KeySet)
 	for p.HasMorePages() {
 		v, e := p.NextPage(ctx)
 		if e != nil {
 			return e
 		}
+		// No delimiter was requested. Every returned key must be in Contents.
+		if len(v.CommonPrefixes) != 0 || v.KeyCount != nil && int(*v.KeyCount) != len(v.Contents) {
+			return errors.New("inconsistent S3 listing: unexpected prefixes or key count")
+		}
+		token := aws.ToString(v.NextContinuationToken)
 		if aws.ToBool(v.IsTruncated) {
-			token := aws.ToString(v.NextContinuationToken)
-			if token == "" || seen[token] {
+			if token == "" || tokens[token] {
 				return errors.New("incomplete S3 listing: missing or repeated continuation token")
 			}
-			seen[token] = true
+			tokens[token] = true
+		} else if token != "" {
+			return errors.New("inconsistent S3 listing: continuation token on final page")
 		}
 		for _, o := range v.Contents {
-			k, ok := strings.CutPrefix(aws.ToString(o.Key), c.Config.Prefix)
-			if !ok || !strings.HasPrefix(k, prefix) {
+			key := aws.ToString(o.Key)
+			if key == "" || !strings.HasPrefix(key, c.Config.Prefix+prefix) {
 				return errors.New("unexpected S3 key")
 			}
-			if e = fn(k, aws.ToTime(o.LastModified)); e != nil {
+			if e = keys.Add(key); e != nil {
+				return e
+			}
+		}
+		for _, o := range v.Contents {
+			if e = fn(strings.TrimPrefix(*o.Key, c.Config.Prefix), aws.ToTime(o.LastModified)); e != nil {
 				return e
 			}
 		}
