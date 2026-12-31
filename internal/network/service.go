@@ -154,7 +154,6 @@ func openHub(a *engine.App, s *share.Service) (*hub, error) {
 		return nil, e
 	}
 	h := &hub{registryFile: r, app: a, shares: s, id: id, seen: map[string]time.Time{}, slots: map[string]chan struct{}{}}
-	h.runTimeout, _ = time.ParseDuration(c.Limits.Timeout)
 	for k, v := range c.Receive {
 		h.slots[k] = make(chan struct{}, v.Concurrency)
 	}

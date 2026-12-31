@@ -49,12 +49,11 @@ type Reply struct {
 }
 type hub struct {
 	*registryFile
-	app        *engine.App
-	shares     *share.Service
-	id         Identity
-	slots      map[string]chan struct{}
-	seen       map[string]time.Time
-	runTimeout time.Duration
+	app    *engine.App
+	shares *share.Service
+	id     Identity
+	slots  map[string]chan struct{}
+	seen   map[string]time.Time
 }
 
 func (h *hub) profile() Profile {
@@ -143,7 +142,8 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 		err := h.updateLocked(func(d *registry) error {
 			j := d.Jobs[source]
 			if j.Result == "" {
-				j.RunUntil = time.Now().Add(h.runTimeout).Add(15 * time.Minute)
+				timeout, _ := time.ParseDuration(h.app.Config().Limits.Timeout)
+				j.RunUntil = time.Now().Add(timeout).Add(15 * time.Minute)
 				d.Jobs[source] = j
 				out = Reply{ID: j.ID, Path: strings.TrimPrefix(source, m.Name+"/")}
 			}

@@ -87,14 +87,50 @@ func TestQueueAfterStartupCleanup(t *testing.T) {
 	}
 }
 
-func TestExpiredIssuerAllowsAdminHandoff(t *testing.T) {
-	r, err := openRegistry(t.TempDir() + "/registry")
+func queueHub(t *testing.T) *hub {
+	t.Helper()
+	cfg := plan(t, "node: {name: vault, listen: '127.0.0.1:7543'}")
+	a, err := engine.Open(t.Context(), cfg, engine.Options{})
 	must(t, err)
-	must(t, r.create("demo"))
-	h := hub{registryFile: r, seen: map[string]time.Time{}}
+	t.Cleanup(func() { a.Close() })
+	h, err := openHub(a, nil)
+	must(t, err)
+	must(t, h.create("demo"))
+	return h
+}
+
+func TestDeliveryUsesReloadedReceiverTimeout(t *testing.T) {
+	h := queueHub(t)
+	q := Request{Source: "web/system"}
+	job, err := h.queue("", q)
+	must(t, err)
+	node := Member{Name: "web", Role: "node"}
+	for _, timeout := range []string{"1m", "3h"} {
+		next := *h.app.Config()
+		next.Limits.Timeout = timeout
+		previous := h.data.Jobs[q.Source].RunUntil
+		must(t, h.app.Reload(t.Context(), &next))
+		if !h.data.Jobs[q.Source].RunUntil.Equal(previous) {
+			t.Fatal("reload changed an existing deadline")
+		}
+		duration, err := time.ParseDuration(timeout)
+		must(t, err)
+		window := duration + 15*time.Minute
+		earliest := time.Now().Add(window)
+		reply, err := h.poll(node, Request{})
+		must(t, err)
+		deadline := h.data.Jobs[q.Source].RunUntil
+		if reply.ID != job.ID || deadline.Before(earliest) || deadline.After(time.Now().Add(window)) {
+			t.Fatalf("delivery %s got deadline %v, want %s window for %s", reply.ID, deadline, window, job.ID)
+		}
+	}
+}
+
+func TestExpiredIssuerAllowsAdminHandoff(t *testing.T) {
+	h := queueHub(t)
 	q := Request{Source: "web/system"}
 	issuer := Member{Role: "user", On: q.Source, Allow: []string{"run"}, Until: time.Now().Add(time.Hour)}
-	r.data.Members["ops"] = issuer
+	h.data.Members["ops"] = issuer
 	old, err := h.queue("ops", q)
 	must(t, err)
 	again, err := h.queue("", q)
@@ -103,11 +139,11 @@ func TestExpiredIssuerAllowsAdminHandoff(t *testing.T) {
 		t.Fatal("duplicate pending run")
 	}
 	issuer.Until = time.Now().Add(-time.Second)
-	r.data.Members["ops"] = issuer
+	h.data.Members["ops"] = issuer
 	node := Member{Name: "web", Role: "node"}
 	absent, err := h.poll(node, Request{})
 	must(t, err)
-	if absent.ID != "" || r.data.job(q.Source).Result != "expired" {
+	if absent.ID != "" || h.data.job(q.Source).Result != "expired" {
 		t.Fatal("still authorized")
 	}
 	fresh, err := h.queue("", q)
@@ -125,18 +161,15 @@ func TestExpiredIssuerAllowsAdminHandoff(t *testing.T) {
 }
 
 func TestLongRunSurvivesQueueDeadlineAndRestart(t *testing.T) {
-	path := t.TempDir() + "/registry"
-	r, err := openRegistry(path)
-	must(t, err)
-	must(t, r.create("demo"))
-	h := hub{registryFile: r, seen: map[string]time.Time{}, runTimeout: 3 * time.Hour}
+	h := queueHub(t)
+	path := h.path
 	q := Request{Source: "web/system"}
 	job, err := h.queue("", q)
 	must(t, err)
 	node := Member{Name: "web", Role: "node"}
-	first := r.data.Jobs[q.Source]
+	first := h.data.Jobs[q.Source]
 	first.Expires = time.Now().Add(time.Minute)
-	r.data.Jobs[q.Source] = first
+	h.data.Jobs[q.Source] = first
 	next, err := h.poll(node, Request{})
 	must(t, err)
 	if next.ID != job.ID {
