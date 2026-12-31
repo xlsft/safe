@@ -126,3 +126,20 @@ func TestInterruptedVerificationPagePublication(t *testing.T) {
 	reject(t, current.eachPage(path, func([]repo.Snapshot) error { return nil }))
 	reject(t, reclaimPages(path+"/absent", ""))
 }
+
+func TestFullVerifyDropsLegacyRowsBeforeReservingScratch(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	r, e := f.repository(ctx, c, "archive", nil)
+	must(t, e)
+	path := c.Runtime.State + "/verify-archive.json"
+	old := verification{ID: r.ID, Parts: 2, Cursor: 1, Rows: []repo.Snapshot{{Root: repo.Root{Prefix: strings.Repeat("a", 2<<20)}}}}
+	must(t, old.save(c, path))
+	c.Limits.Disk.Max = "1MiB"
+	must(t, f.Verify(ctx, "archive", true))
+	data, e := secret.File(path, true)
+	must(t, e)
+	if len(data) > 1024 {
+		t.Fatal("inline inventory retained after full verification")
+	}
+}

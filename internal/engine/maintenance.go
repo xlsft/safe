@@ -89,6 +89,11 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	// Reclaim abandoned writes before reserving space even for the failure flag.
 	cleanupErr := reclaimPages(path, state.Generation)
 	failed = state.Failed
+	// A full check never resumes inline rows. Do not re-encode an older
+	// inventory merely to set the failure flag: it may exceed today's budget.
+	if parts == 1 {
+		state.Rows = nil
+	}
 	// Invalidate the previous success before the first repository request.
 	state.Failed = true
 	if e = state.save(c, path); e != nil {
