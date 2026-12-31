@@ -160,7 +160,8 @@ func (r *Repo) check(ctx context.Context, s Snapshot, part, total int, seen map[
 	return nil
 }
 func (r *Repo) Commit(ctx context.Context, s Snapshot, reason string) (Snapshot, error) {
-	if e := r.Check(ctx, s, 0, 0); e != nil {
+	// A successful HEAD does not prove that a new or reused block is readable.
+	if e := r.CheckMany(ctx, []Snapshot{s}, 0, 1); e != nil {
 		return s, e
 	}
 	kind := "commits"
@@ -207,9 +208,6 @@ func (r *Repo) Review(ctx context.Context, source, id string, approve bool) erro
 			}
 			if baseline != s.Baseline {
 				return errors.New("approval baseline changed")
-			}
-			if e = r.Check(ctx, s, 0, 1); e != nil {
-				return e
 			}
 			s.Completed = time.Now().UTC()
 			_, e = r.Commit(ctx, s, "")
