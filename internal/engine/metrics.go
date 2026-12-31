@@ -91,13 +91,17 @@ func (a *App) refresh(ctx context.Context, c *config.Config) {
 		if e != nil {
 			continue
 		}
-		rows, e := r.History(ctx, name, false)
-		if e != nil {
-			continue
-		}
-		held, e := r.History(ctx, name, true)
-		if e == nil {
-			a.metrics.history(name, rows, len(held))
-		}
+		a.refreshSource(ctx, r, name)
+	}
+}
+
+func (a *App) refreshSource(ctx context.Context, r *repo.Repo, name string) {
+	rows, e := r.History(ctx, name, false)
+	if e != nil {
+		return
+	}
+	held, e := r.History(ctx, name, true)
+	if e == nil {
+		a.metrics.history(name, rows, len(held))
 	}
 }
