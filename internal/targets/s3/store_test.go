@@ -82,10 +82,19 @@ func TestRestoreMultipart(t *testing.T) {
 	ctx := t.Context()
 	for _, mode := range []string{"create", "part", "complete", "short", "success", "single"} {
 		t.Run(mode, func(t *testing.T) {
+			expires := "Fri, 01 Jun 2040 00:00:00 GMT"
+			if mode == "single" {
+				expires = "0"
+			}
 			aborted := false
 			completed := false
 			c := stub(func(r *http.Request) *http.Response {
 				q := r.URL.Query()
+				if q.Has("uploads") || mode == "single" {
+					if r.Header.Get("Expires") != expires || r.Header.Get("X-Amz-Website-Redirect-Location") != "/new-page" {
+						t.Fatal(r.Header)
+					}
+				}
 				switch {
 				case q.Has("uploads"):
 					if mode == "create" {
@@ -117,7 +126,7 @@ func TestRestoreMultipart(t *testing.T) {
 			if mode == "single" {
 				n = 3
 			}
-			entry := repo.Entry{Kind: "object", Path: []byte("prefix/key"), Size: int64(n), Headers: map[string]string{"type": "text/plain"}}
+			entry := repo.Entry{Kind: "object", Path: []byte("prefix/key"), Size: int64(n), Headers: map[string]string{"type": "text/plain", "expires": expires, "redirect": "/new-page"}}
 			if mode == "short" {
 				n = 2
 			}

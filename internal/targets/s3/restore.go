@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
 	"io"
@@ -27,7 +28,18 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		}
 		return &v
 	}
-	in := &s3.PutObjectInput{Bucket: &c.Config.Bucket, Key: k, Metadata: entry.Metadata, ContentType: h("type"), ContentDisposition: h("disposition"), ContentEncoding: h("encoding"), ContentLanguage: h("language"), CacheControl: h("cache"), IfNoneMatch: aws.String("*")}
+	in := &s3.PutObjectInput{
+		Bucket: &c.Config.Bucket, Key: k, Metadata: entry.Metadata,
+		ContentType: h("type"), ContentDisposition: h("disposition"),
+		ContentEncoding: h("encoding"), ContentLanguage: h("language"),
+		CacheControl: h("cache"), WebsiteRedirectLocation: h("redirect"),
+		IfNoneMatch: aws.String("*"),
+	}
+	// The SDK's time.Time field cannot represent non-date Expires values such as "0".
+	var opts []func(*s3.Options)
+	if expires := h("expires"); expires != nil {
+		opts = append(opts, s3.WithAPIOptions(smithyhttp.SetHeaderValue("Expires", *expires)))
+	}
 	const part = 8 << 20
 	if entry.Size <= part {
 		b, e := secret.Read(reader, part)
@@ -35,13 +47,18 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 			return e
 		}
 		in.Body = bytes.NewReader(b)
-		_, e = c.API.PutObject(ctx, in)
+		_, e = c.API.PutObject(ctx, in, opts...)
 		return e
 	}
 	if entry.Size > 10000*int64(part) {
 		return errors.New("object exceeds multipart restore limit")
 	}
-	m, e := c.API.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: in.Bucket, Key: k, Metadata: in.Metadata, ContentType: in.ContentType, ContentDisposition: in.ContentDisposition, ContentEncoding: in.ContentEncoding, ContentLanguage: in.ContentLanguage, CacheControl: in.CacheControl})
+	m, e := c.API.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: in.Bucket, Key: k, Metadata: in.Metadata,
+		ContentType: in.ContentType, ContentDisposition: in.ContentDisposition,
+		ContentEncoding: in.ContentEncoding, ContentLanguage: in.ContentLanguage,
+		CacheControl: in.CacheControl, WebsiteRedirectLocation: in.WebsiteRedirectLocation,
+	}, opts...)
 	if e != nil {
 		return e
 	}

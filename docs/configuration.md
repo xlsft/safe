@@ -114,7 +114,9 @@ Only an S3 source accepts `include` and `exclude`. Each is an optional nonempty 
 
 A source needs list and read permissions. Use separate credentials for the destination. Reject a destination that overlaps any source on the same S3 service, even across different profiles. Resolve endpoints and verify separation before writing. For example, a whole-bucket source overlaps every prefix in that bucket.
 
-Each snapshot records the current keys, bytes and object metadata under the prefix. Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into an empty prefix outside all configured archives and S3 source selections. Safe compares bucket names and literal prefixes across profiles. A prefix excluded from every source in that bucket is eligible.
+Each snapshot records the current keys and bytes under the prefix. Safe preserves user metadata, `Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires` and `x-amz-website-redirect-location` for both single and multipart restores. Older snapshots can restore only the headers they recorded.
+
+Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into an empty prefix outside all configured archives and S3 source selections. Safe compares bucket names and literal prefixes across profiles. A prefix excluded from every source in that bucket is eligible.
 
 ## Repository settings
 

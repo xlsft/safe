@@ -59,6 +59,8 @@ func TestListingAndCapture(t *testing.T) {
 				}
 				v := s3test.Response(200, "abc")
 				v.Header.Set("Content-Type", "text/plain")
+				v.Header.Set("Expires", "Fri, 01 Jun 2040 00:00:00 GMT")
+				v.Header.Set("X-Amz-Website-Redirect-Location", "/new-page")
 				return v
 			})
 			if mode == "excluded" {
@@ -75,6 +77,9 @@ func TestListingAndCapture(t *testing.T) {
 				b, e := io.ReadAll(r)
 				if string(b) != "abc" || string(ent.Path) != "p/a" || ent.Headers["type"] != "text/plain" {
 					t.Fatal(ent)
+				}
+				if ent.Headers["expires"] != "Fri, 01 Jun 2040 00:00:00 GMT" || ent.Headers["redirect"] != "/new-page" {
+					t.Fatal(ent.Headers)
 				}
 				return e
 			})
