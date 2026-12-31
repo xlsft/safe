@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 // A loopback peer accepts one ephemeral key and only the fixed Safe command.
@@ -152,5 +154,66 @@ func testOpenSSH(t *testing.T, state string) {
 	}
 	if e = <-done; e != nil || got.String() != "via ssh" {
 		t.Fatalf("%v %q", e, got.String())
+	}
+}
+
+func TestPrivateAgentLifetime(t *testing.T) {
+	d, err := os.MkdirTemp("/tmp", "safe ssh-")
+	ok(t, err)
+	defer os.RemoveAll(d)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	ok(t, err)
+	block, err := ssh.MarshalPrivateKey(key, "test")
+	ok(t, err)
+	a := Access{
+		Dir:     d + "/missing",
+		Server:  config.Server{Host: "test", Identity: config.Secret{Key: "test"}},
+		Resolve: func(config.Secret) ([]byte, error) { return pem.EncodeToMemory(block), nil },
+	}
+	t.Setenv("PATH", d)
+	ok(t, os.WriteFile(d+"/ssh", []byte("#!/bin/sh\nprintf %s \"$SSH_AUTH_SOCK\"\n"), 0700))
+	if err := a.Capture(t.Context(), discard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing state directory: %v", err)
+	}
+	a.Dir = d
+	var socket string
+	var conn net.Conn
+	failure := errors.New("simulated interrupted capture")
+	err = a.ssh(t.Context(), "safe read", nil, func(rd io.Reader) error {
+		b, err := io.ReadAll(rd)
+		if err != nil {
+			return err
+		}
+		socket = string(b)
+		dir, err := os.Stat(filepath.Dir(socket))
+		if err != nil {
+			return err
+		}
+		if dir.Mode().Perm() != 0700 {
+			return errors.New("unprotected agent directory")
+		}
+		conn, err = net.DialTimeout("unix", socket, time.Second)
+		if err != nil {
+			return err
+		}
+		if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return err
+		}
+		if _, err = agent.NewClient(conn).List(); err != nil {
+			return err
+		}
+		return failure
+	})
+	if conn != nil {
+		defer conn.Close()
+	}
+	if !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatal("agent client remained connected after capture failure", err)
+	}
+	if _, err := os.Stat(filepath.Dir(socket)); !os.IsNotExist(err) {
+		t.Fatal("private socket remained on disk", err)
 	}
 }
