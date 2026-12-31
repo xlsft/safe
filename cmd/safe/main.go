@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -29,7 +28,10 @@ import (
 
 var version = "dev"
 
-const help = `safe COMMAND [arguments] [-c safe.yaml]
+const help = `safe COMMAND [arguments]
+
+  Use -c PATH for commands that read safe.yaml and --network NAME for client requests.
+  Flags can precede or follow arguments. After -- all arguments are positional.
 
   network create NAME          create a network on a running listener
   network identity             show this running node's public ID
@@ -38,7 +40,7 @@ const help = `safe COMMAND [arguments] [-c safe.yaml]
   network admin                issue a new local administrator invitation
   network ls | network use NAME  list or select a local client profile
   login [URL]                  activate a user invitation from stdin
-  nodes | members | status     inspect the selected network
+  nodes | members | status [NODE/SOURCE]  inspect the selected network
   user invite NAME --on NODE/SOURCE --allow status,run [--ttl 15m --access 30d]
   network revoke DEVICE_ID     revoke a device and its sessions
   download NODE/SOURCE@TAG --all --into FILE  save a private tar archive
@@ -77,20 +79,14 @@ func main() {
 	}
 }
 func run(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		_, e := fmt.Fprint(out, help)
-		return e
+	if len(args) == 0 {
+		args = []string{"help"}
 	}
 	command := args[0]
 	args = args[1:]
-	if command == "read" {
-		return server.Read(ctx, os.Stdin, out)
-	}
-	if command == "version" {
-		_, e := fmt.Fprintln(out, version)
-		return e
-	}
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	// The shared flag set includes options for other commands.
+	fs.SetOutput(io.Discard)
 	path := fs.String("c", "safe.yaml", "YAML path")
 	into := fs.String("into", "", "empty destination")
 	outFile := fs.String("out", "", "new identity path")
@@ -112,19 +108,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	fs.StringVar(&nf.profile, "network", "", "network profile")
 	fs.StringVar(&nf.access, "access", "30d", "membership lifetime")
 	fs.BoolVar(&nf.remote, "remote", false, "use selected network")
-	if command == "revoke" {
-		args = revokeArgs(fs, args)
+	pos, flags, e := parseArgs(fs, args)
+	if errors.Is(e, flag.ErrHelp) {
+		_, e = fmt.Fprint(out, help)
+		return e
 	}
-	var pos []string
-	for len(args) > 0 {
-		if e := fs.Parse(args); e != nil {
-			return e
-		}
-		args = fs.Args()
-		if len(args) > 0 {
-			pos = append(pos, args[0])
-			args = args[1:]
-		}
+	if e != nil {
+		return e
 	}
 	arg := func(i int) string {
 		if i < len(pos) {
@@ -138,7 +128,46 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(v)
 	}
-	if nf.handles(command, arg(0)) {
+	network := nf.handles(command, arg(0))
+	if e := checkArgs(command, pos, flags, network); e != nil {
+		return e
+	}
+	switch command {
+	case "help", "--help":
+		_, e := fmt.Fprint(out, help)
+		return e
+	case "read":
+		return server.Read(ctx, os.Stdin, out)
+	case "version":
+		_, e := fmt.Fprintln(out, version)
+		return e
+	case "download", "share":
+		if *all == (*subtree != "") {
+			return errors.New("choose either --all or --path")
+		}
+		if command == "download" && *into == "" {
+			return errors.New("download requires --into FILE")
+		}
+	case "prune":
+		if *maint != "" && !*apply {
+			return errors.New("--maintenance-file requires --apply")
+		}
+	case "recover":
+		if *bundle != "" && len(pos) != 1 {
+			return errors.New("supply one trusted recovery bundle and no snapshot ID")
+		}
+		if *bundle == "" && len(pos) == 1 && *into != "" {
+			return errors.New("recover --into requires a snapshot ID or --bundle")
+		}
+		if (*bundle != "" || len(pos) == 2) && *into == "" {
+			return errors.New("--into is required")
+		}
+	case "restore":
+		if !network && *into == "" {
+			return errors.New("--into is required")
+		}
+	}
+	if network {
 		return nf.execute(ctx, out, command, arg, *path, *ttl, *subtree, *into, *all, *apply)
 	}
 	if command == "keygen" {
@@ -157,9 +186,6 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if command == "gateway" {
 		return gateway(ctx, *socket, *listen)
-	}
-	if command == "validate" && len(pos) != 0 {
-		return errors.New("validate takes no positional arguments, use -c PATH to select a YAML file")
 	}
 	load := config.Load
 	switch command {
@@ -257,9 +283,6 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}()
 		return safe.Serve(ctx, app)
 	case "recovery-confirm":
-		if len(pos) != 1 {
-			return errors.New("recovery-confirm requires one store")
-		}
 		return print(app.ConfirmRecovery(ctx, arg(0)))
 	case "recovery-export":
 		return print(app.ExportRecovery(ctx))
@@ -279,34 +302,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return app.Cleanup(ctx, arg(0))
 	case "restore", "recover":
 		if command == "recover" {
-			var requested, intoSet bool
-			fs.Visit(func(f *flag.Flag) {
-				if f.Name == "bundle" {
-					requested = true
-				}
-				if f.Name == "into" {
-					intoSet = true
-				}
-			})
-			if requested {
-				if *bundle == "" || len(pos) != 1 {
-					return errors.New("supply one trusted recovery bundle and no snapshot ID")
-				}
+			if *bundle != "" {
 				digest := *bundle
 				if strings.HasPrefix(digest, "v1/recovery/") && strings.HasSuffix(digest, ".age") {
 					digest = strings.TrimSuffix(strings.TrimPrefix(digest, "v1/recovery/"), ".age")
 				}
 				return app.RecoverBundle(ctx, arg(0), digest, *into)
 			}
-			if len(pos) == 1 && !intoSet {
+			if len(pos) == 1 {
 				return print(app.Snapshots(ctx, arg(0), false))
 			}
-			if len(pos) != 2 || arg(1) == "" {
-				return errors.New("recover --into requires a snapshot ID or --bundle")
-			}
-		}
-		if *into == "" {
-			return errors.New("--into is required")
 		}
 		return app.Restore(ctx, arg(0), arg(1), *into)
 	case "prune":
@@ -318,28 +323,6 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return errors.New("unknown command, run safe help")
 	}
-}
-
-// Issued grant IDs are 12 bytes encoded as 16 unpadded base64url characters.
-// Protect a leading dash with the same separator as an explicit "revoke -- ID".
-func revokeArgs(fs *flag.FlagSet, args []string) []string {
-	dashID := regexp.MustCompile(`^-[A-Za-z0-9_-]{15}$`)
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" || !strings.HasPrefix(arg, "-") {
-			break
-		}
-		if dashID.MatchString(arg) {
-			return slices.Insert(slices.Clip(args), i, "--")
-		}
-		// Skip separate flag values, which may themselves look like IDs.
-		if f := fs.Lookup(strings.TrimLeft(arg, "-")); f != nil {
-			if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
-				i++
-			}
-		}
-	}
-	return args
 }
 
 func serveLogger(c *config.Config) (*slog.Logger, error) {
