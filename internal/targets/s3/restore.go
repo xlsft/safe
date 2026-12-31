@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -15,7 +16,7 @@ import (
 	"time"
 )
 
-func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader, sourcePrefix string) error {
+func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader, sourcePrefix string) (err error) {
 	tail, ok := strings.CutPrefix(string(entry.Path), sourcePrefix)
 	if !ok || entry.Kind != "object" {
 		return repo.ErrCorrupt
@@ -67,7 +68,10 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		if !done {
 			stop, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			_, _ = c.API.AbortMultipartUpload(stop, &s3.AbortMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId})
+			_, abortErr := c.API.AbortMultipartUpload(stop, &s3.AbortMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId})
+			if abortErr != nil {
+				err = errors.Join(err, fmt.Errorf("failed to abort S3 multipart upload %q: %w", aws.ToString(m.UploadId), abortErr))
+			}
 		}
 	}()
 	var parts []types.CompletedPart
