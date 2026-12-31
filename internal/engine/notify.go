@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -203,12 +204,30 @@ func nextQueued(dir string) (string, error) {
 	return "", nil
 }
 
+// A failed recovery export ends startup before the normal workers run. Give
+// alert subscribers one bounded chance to drain, without signaling liveness.
+func (a *App) flushStartup(ctx context.Context, c *config.Config) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var workers sync.WaitGroup
+	for name, v := range c.Integrations {
+		if slices.Contains(v.Events, "recovery_failed") || slices.Contains(v.Events, "cleanup_failed") {
+			workers.Go(func() { a.deliveryLoop(ctx, name, true) })
+		}
+	}
+	workers.Wait()
+}
+
 func (a *App) deliver(ctx context.Context, name string) {
+	a.deliveryLoop(ctx, name, false)
+}
+
+func (a *App) deliveryLoop(ctx context.Context, name string, drain bool) {
 	delay := time.Second
 	for ctx.Err() == nil {
 		c := a.Config()
 		v, ok := c.Integrations[name]
-		if !ok {
+		if !ok || drain && v.Heartbeat != nil {
 			return
 		}
 		e := waitRetry(ctx, c, name)
@@ -224,6 +243,9 @@ func (a *App) deliver(ctx context.Context, name string) {
 			dir := filepath.Join(c.Runtime.State, "outbox", name)
 			var file string
 			file, e = nextQueued(dir)
+			if drain && file == "" && e == nil {
+				return
+			}
 			if file != "" {
 				var ev queuedEvent
 				var b []byte
@@ -246,6 +268,9 @@ func (a *App) deliver(ctx context.Context, name string) {
 			}
 			a.metrics.add("safe_integration_errors_total", name, 1)
 			slog.Warn("delivery failed", "integration", name)
+			if drain {
+				return
+			}
 			wait = delay
 			if rejection, ok := errors.AsType[*webhook.Rejection](e); ok {
 				wait = max(wait, rejection.RetryAfter)

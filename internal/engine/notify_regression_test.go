@@ -281,3 +281,64 @@ func TestIncidentJournalInterruptedPromotion(t *testing.T) {
 	reject(t, a.enqueueIncident(c, "audit", v))
 	reject(t, a.promoteIncident(c, "audit"))
 }
+
+func TestRecoveryFailureDrainsStartupAlertsWithoutHeartbeat(t *testing.T) {
+	c := notificationPlan(t)
+	c.Recovery.Recipient = filepath.Join(c.Runtime.State, "absent.pub")
+	var calls int
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "api.telegram.org" {
+			t.Errorf("unexpected startup delivery to %s", r.URL.Host)
+		}
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || !strings.Contains(payload["text"], "recovery_failed") {
+			t.Errorf("unexpected startup alert %v, %v", payload, err)
+		}
+		calls++
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})
+	for range 2 {
+		a, err := Open(t.Context(), c, Options{AllowHooks: true, Resolve: func(config.Secret) ([]byte, error) { return []byte("https://monitor.example.org"), nil }})
+		must(t, err)
+		err = a.Serve(t.Context())
+		if !os.IsNotExist(err) {
+			t.Fatalf("startup error %v", err)
+		}
+		a.Close()
+	}
+	if calls != 2 {
+		t.Errorf("received %d alerts after two failed starts", calls)
+	}
+}
+
+func TestStartupDeliveryBoundAndCooldown(t *testing.T) {
+	c := notificationPlan(t)
+	v := c.Integrations["audit"]
+	v.Events = []string{"recovery_failed"}
+	c.Integrations = map[string]config.Integration{"audit": v}
+	a := &App{cfg: c}
+	synctest.Test(t, func(t *testing.T) {
+		a.emit(event.Event{Kind: "recovery_failed"})
+		calls := 0
+		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"600"}}, Body: http.NoBody}, nil
+		})
+		start := time.Now()
+		a.flushStartup(t.Context(), c)
+		if time.Since(start) != 5*time.Second || calls != 1 {
+			t.Fatalf("slow provider: %v, %d attempts", time.Since(start), calls)
+		}
+		a.flushStartup(t.Context(), c)
+		a.flushStartup(t.Context(), c)
+		file, err := nextQueued(filepath.Join(c.Runtime.State, "outbox", "audit"))
+		must(t, err)
+		if calls != 2 || file == "" || !strings.Contains(metricsText(a), `safe_integration_errors_total{integration="audit"} 1`) {
+			t.Fatalf("startup calls %d, pending %q, metrics %s", calls, file, metricsText(a))
+		}
+	})
+}

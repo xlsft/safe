@@ -135,6 +135,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	if c.Recovery != nil {
 		if _, e = a.ExportRecovery(ctx); e != nil {
 			a.emit(event.Event{Kind: "recovery_failed"})
+			a.flushStartup(ctx, c)
 			return e
 		}
 	}
