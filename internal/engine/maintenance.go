@@ -18,6 +18,10 @@ import (
 )
 
 func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
+	if err := a.acquireWorker(ctx); err != nil {
+		return err
+	}
+	defer func() { <-a.available }()
 	c := a.Config()
 	ctx = s3client.WithRetries(ctx, *c.Limits.Retries)
 	v, ok := c.Stores[name]

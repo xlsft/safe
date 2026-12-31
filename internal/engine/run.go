@@ -73,6 +73,18 @@ func (a *App) Run(ctx context.Context, name string) (repo.Snapshot, error) {
 func (a *App) run(ctx context.Context, name, run string) (repo.Snapshot, error) {
 	return a.execute(ctx, name, run, nil)
 }
+
+func (a *App) acquireWorker(ctx context.Context) error {
+	select {
+	case a.available <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.life.Done():
+		return a.life.Err()
+	}
+}
+
 func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap repo.Snapshot, err error) {
 	c := a.Config()
 	s, ok := c.Sources[name]
@@ -82,14 +94,10 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if !ok {
 		return snap, errors.New("unknown source")
 	}
-	select {
-	case a.available <- struct{}{}:
-		defer func() { <-a.available }()
-	case <-ctx.Done():
-		return snap, ctx.Err()
-	case <-a.life.Done():
-		return snap, a.life.Err()
+	if err := a.acquireWorker(ctx); err != nil {
+		return snap, err
 	}
+	defer func() { <-a.available }()
 	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -297,4 +298,49 @@ func TestServeBusyLockKeepsOccurrence(t *testing.T) {
 	if len(rows) != 1 || rows[0].Run != id {
 		t.Fatalf("expected one receipt for %s, got %v", id, rows)
 	}
+}
+
+func TestVerifySharesWorkerLimit(t *testing.T) {
+	f := newArchive(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		http.Error(w, "denied", http.StatusForbidden)
+	})
+	f.fault.Store(&h)
+	done := make(chan error, 1)
+	go func() { done <- f.Verify(ctx, "archive", true) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("verification never entered repository")
+	}
+	if text := metricsText(f.App); !strings.Contains(text, "safe_runs_active 1") {
+		t.Error(text)
+	}
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := f.Run(stopped, "web"); !errors.Is(err, context.Canceled) {
+		t.Errorf("backup while verifying: %v", err)
+	}
+	close(release)
+	reject(t, <-done)
+	if len(f.available) != 0 {
+		t.Fatal("verification leaked a worker after failure")
+	}
+	f.available <- struct{}{}
+	if err := f.Verify(stopped, "archive", true); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	<-f.available
 }
