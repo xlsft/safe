@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -69,30 +70,10 @@ func load(file string, recovery bool) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	parents := map[string]string{}
-	sources, _ := l.values["sources"].(map[string]any)
-	for k, item := range sources {
-		m := item.(map[string]any)
-		if p, ok := m["to"].(map[string]any); ok {
-			parents[k] = p["parent"].(string)
-			delete(m, "to")
-		}
-	}
-	raw, err := json.Marshal(l.values)
+	c, err := decodePlan(l.values, original)
 	if err != nil {
 		return nil, err
 	}
-	var c Config
-	if err = json.Unmarshal(raw, &c); err != nil {
-		return nil, err
-	}
-	c.original = original
-	for k, p := range parents {
-		s := c.Sources[k]
-		s.Parent = p
-		c.Sources[k] = s
-	}
-	c.Defaults()
 	if c.Node == nil && (len(c.Stores) == 0 || (!recovery && len(c.Sources) == 0)) {
 		return nil, fmt.Errorf("%s: missing stores or sources", file)
 	}
@@ -110,8 +91,54 @@ func load(file string, recovery bool) (*Config, error) {
 		}
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
+	return c, nil
+}
+
+func decodePlan(values map[string]any, original []byte) (*Config, error) {
+	parents := map[string]string{}
+	sources, _ := values["sources"].(map[string]any)
+	for k, item := range sources {
+		m := item.(map[string]any)
+		if p, ok := m["to"].(map[string]any); ok {
+			parents[k] = p["parent"].(string)
+			delete(m, "to")
+		}
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return nil, err
+	}
+	var c Config
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	c.original = original
+	for k, p := range parents {
+		s := c.Sources[k]
+		s.Parent = p
+		c.Sources[k] = s
+	}
+	c.Defaults()
 	return &c, nil
 }
+
+// RecoveryYAML returns the merged plan only if it still describes the
+// effective configuration. Embedded callers can edit Config after Load.
+func (c *Config) RecoveryYAML() ([]byte, error) {
+	if len(c.original) == 0 || c.Node == nil && len(c.Sources) == 0 {
+		return nil, errors.New("recovery requires a complete YAML plan from config.Load")
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(c.original, &values); err != nil {
+		return nil, err
+	}
+	original, err := decodePlan(values, c.original)
+	if err != nil || !reflect.DeepEqual(original, c) {
+		return nil, errors.New("recovery YAML is stale; load the updated plan with config.Load")
+	}
+	return c.YAML(), nil
+}
+
 func (l *loader) read(file string, root bool) error {
 	file, err := filepath.Abs(file)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -21,10 +22,18 @@ import (
 func TestServeMissedJobsAndReload(t *testing.T) {
 	f := newArchive(t)
 	c := f.Config()
-	c.Metrics = &struct{ Listen string }{"127.0.0.1:0"}
-	c.Sources["files"].S3.Credentials = config.Secret{File: f.dir + "/missing"}
+	listener, e := net.Listen("tcp", "127.0.0.1:0")
+	must(t, e)
+	address := listener.Addr().String()
+	must(t, listener.Close())
+	withMetrics := func(plan string) string {
+		return plan + "metrics: {listen: '" + address + "'}\n"
+	}
+	*c = *f.plan(t, func(plan string) string {
+		return withMetrics(strings.Replace(plan, "prefix: files/", "prefix: files/, credentials: {file: "+f.dir+"/missing}", 1))
+	})
 	past := time.Now().UTC().Add(-5 * time.Hour)
-	_, e := schedule.Load(c, "run-web", c.Sources["web"].Schedule, past)
+	_, e = schedule.Load(c, "run-web", c.Sources["web"].Schedule, past)
 	must(t, e)
 	// Recover a durable cleanup journal before running the first occurrence.
 	must(t, os.WriteFile(c.Runtime.State+"/cleanup-web.json", []byte("bad"), 0600))
@@ -60,12 +69,11 @@ func TestServeMissedJobsAndReload(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	next := *c
-	next.Sources = map[string]config.Source{"web": c.Sources["web"]}
-	src := next.Sources["web"]
-	src.Schedule.Every = "2h"
-	next.Sources["web"] = src
-	must(t, f.Reload(ctx, &next))
+	next := f.plan(t, func(plan string) string {
+		web, _, _ := strings.Cut(plan, "  files:")
+		return withMetrics(strings.Replace(web, "    schedule: {every: 1h}", "    schedule: {every: 2h}", 1))
+	})
+	must(t, f.Reload(ctx, next))
 	select {
 	case v := <-events:
 		if v.Kind != "completed" || v.Source != "web" {

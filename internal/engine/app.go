@@ -209,8 +209,11 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 // During init the recovery target has no descriptor yet. The same fresh ID
 // and recipient are used for its envelope and this pre-sealed bundle.
 func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age.X25519Recipient, pendingID string) ([]byte, error) {
-	var e error
-	bundle := Recovery{Plan: c.YAML(), Stores: map[string]string{}}
+	plan, e := c.RecoveryYAML()
+	if e != nil {
+		return nil, e
+	}
+	bundle := Recovery{Plan: plan, Stores: map[string]string{}}
 	if c.Node != nil {
 		bundle.Network, e = networkInventory(c)
 		if e != nil {

@@ -40,6 +40,8 @@ recovery:
 
 Initialize the store named by `recovery.to` last. Prepare the keychain first if included. Safe assembles and encrypts the initial bundle before writing this store. A failure at this stage leaves the prefix untouched and you can retry `safe init`. If the store is created but publication or readback fails, check access and run `safe recovery-export` after correcting the problem. Preserve the existing repository.
 
+Go applications publishing recovery bundles must pass a complete plan loaded by `config.Load`. After an edit, load the revised YAML again. Export refuses an empty plan or a configuration that no longer matches its merged YAML, including changes to included settings or parent routes.
+
 ### Recipient compatibility
 
 Safe records the working and optional recovery recipients inside each new encrypted repository key envelope. Export checks every store before uploading. It refuses a working key, a newly added recipient, or a replacement recipient. Restore the original recipient file to undo an accidental change. Safe has no in-place rewrap command.
