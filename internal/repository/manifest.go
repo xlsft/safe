@@ -306,27 +306,63 @@ func (it *Iterator) Next() (Item, error) {
 type reader struct {
 	it   *Iterator
 	left int64
-	buf  *bytes.Reader
+	buf  []byte
+}
+
+// next skips a whole block by its validated length, or loads and verifies
+// the payload when the caller needs any bytes from it.
+func (r *reader) next(skip int64) error {
+	i, err := r.it.Next()
+	if err != nil || i.Block == nil || int64(i.Block.Length) > r.left {
+		return ErrCorrupt
+	}
+	if n := int64(i.Block.Length); n <= skip {
+		r.left -= n
+		return nil
+	}
+	r.buf, err = r.it.r.ReadBlock(r.it.ctx, r.it.snap.Source, *i.Block)
+	return err
 }
 
 func (r *reader) Read(p []byte) (int, error) {
 	if r.left == 0 {
 		return 0, io.EOF
 	}
-	if r.buf == nil || r.buf.Len() == 0 {
-		i, e := r.it.Next()
-		if e != nil || i.Block == nil || int64(i.Block.Length) > r.left {
-			return 0, ErrCorrupt
+	if len(r.buf) == 0 {
+		if err := r.next(0); err != nil {
+			return 0, err
 		}
-		b, e := r.it.r.ReadBlock(r.it.ctx, r.it.snap.Source, *i.Block)
-		if e != nil {
-			return 0, e
-		}
-		r.buf = bytes.NewReader(b)
 	}
-	n, e := r.buf.Read(p)
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
 	r.left -= int64(n)
-	return n, e
+	return n, nil
+}
+
+// Skip advances an entry reader without fetching complete skipped blocks.
+// Synthetic archive records use ordinary readers and are discarded in memory.
+func Skip(rd io.Reader, n int64) error {
+	r, ok := rd.(*reader)
+	if !ok {
+		_, err := io.CopyN(io.Discard, rd, n)
+		return err
+	}
+	if n < 0 || n > r.left {
+		return ErrCorrupt
+	}
+	end := r.left - n
+	for r.left > end {
+		if len(r.buf) == 0 {
+			if err := r.next(r.left - end); err != nil {
+				return err
+			}
+			continue
+		}
+		discard := min(int64(len(r.buf)), r.left-end)
+		r.buf = r.buf[discard:]
+		r.left -= discard
+	}
+	return nil
 }
 
 // Each permits metadata-only passes. Unread blocks are skipped without fetching payloads.
@@ -354,18 +390,8 @@ func (r *Repo) Each(ctx context.Context, s Snapshot, visit func(Entry, io.Reader
 		if e = visit(*v, rd); e != nil {
 			return e
 		}
-		if rd.buf != nil {
-			rd.left -= int64(rd.buf.Len())
-		}
-		for rd.left > 0 {
-			i, e := it.Next()
-			if e != nil || i.Block == nil {
-				return ErrCorrupt
-			}
-			rd.left -= int64(i.Block.Length)
-		}
-		if rd.left != 0 {
-			return ErrCorrupt
+		if e = Skip(rd, rd.left); e != nil {
+			return e
 		}
 	}
 	if count != s.Count || size != s.Bytes {
