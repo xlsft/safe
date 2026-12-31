@@ -57,7 +57,12 @@ func selection(s config.Source) string {
 		v = []any{b.Profile, b.Bucket, b.Prefix, b.Include, b.Exclude}
 	} else {
 		b := s.Server
-		v = []any{b.Host, b.Port, b.Root, b.Include, b.Exclude}
+		// Keep the existing user@host fingerprint for both SSH login forms.
+		host := b.Host
+		if b.User != "" {
+			host = b.User + "@" + host
+		}
+		v = []any{host, b.Port, b.Root, b.Include, b.Exclude}
 	}
 	raw, _ := json.Marshal(v)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))

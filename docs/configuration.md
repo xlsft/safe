@@ -56,6 +56,10 @@ Local reads use the process identity and mount namespace. In a container, mount 
 
 For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `backup`. Set the port separately. Reject a login supplied twice, even if both values match. Never embed passwords or private keys in the destination.
 
+Safe treats `host: backup@dev.example.org` and `{host: dev.example.org, user: backup}` as the same source. Changing the configured login triggers a `selection_changed` hold. Safe cannot detect login changes made only in the SSH client configuration.
+
+**Upgrading from v0.2.0.** Snapshots created with a separate `user` field omitted the login from their selection fingerprint. Expect a one-time hold on the next capture for these sources. Verify the remote account and selected files before approving the snapshot. Existing `user@host` fingerprints stay unchanged.
+
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 
 Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
