@@ -101,7 +101,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, ErrHeld) {
 			kind = "held"
 		}
-		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.Bytes, Reason: snap.Reason})
+		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e

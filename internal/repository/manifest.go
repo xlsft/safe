@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -45,13 +46,14 @@ type page struct {
 	Next  string
 }
 type Writer struct {
-	r       *Repo
-	ctx     context.Context
-	root    Root
-	buf     []byte
-	pending []Item
-	size    int
-	pageID  string
+	r        *Repo
+	ctx      context.Context
+	root     Root
+	buf      []byte
+	pending  []Item
+	size     int
+	pageID   string
+	hasLinks bool
 }
 
 func (r *Repo) Begin(ctx context.Context, source, kind, selection, run string) *Writer {
@@ -99,12 +101,13 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 	if e := w.ctx.Err(); e != nil {
 		return e
 	}
-	if entry.Size < 0 || w.pageID == "" || len(w.buf) == 0 {
+	if entry.Size < 0 || entry.Size > math.MaxInt64-w.root.Bytes || w.pageID == "" || len(w.buf) == 0 {
 		return errors.New("invalid entry or closed writer")
 	}
 	if e := w.add(Item{Entry: &entry}); e != nil {
 		return e
 	}
+	w.hasLinks = w.hasLinks || entry.Kind == "hardlink"
 	w.root.Count++
 	w.root.Bytes += entry.Size
 	for n := entry.Size; n > 0; {
@@ -138,6 +141,14 @@ type Snapshot struct {
 	Completed time.Time
 	Reason    string `json:",omitempty"`
 	Tag       string `json:",omitempty"`
+	// Keep per-path accounting outside the hashed v1 root. Bytes still
+	// describes the payload that readers must consume and verify.
+	LogicalBytes int64 `json:",omitempty"`
+}
+
+// LogicalSize falls back to the payload size for receipts predating LogicalBytes.
+func (s Snapshot) LogicalSize() int64 {
+	return max(s.LogicalBytes, s.Bytes)
 }
 
 func (w *Writer) Finish() (Snapshot, error) {
@@ -156,8 +167,58 @@ func (w *Writer) Finish() (Snapshot, error) {
 	if e = w.r.put(w.ctx, w.r.scope(s.Source)+"manifests/"+s.ID, b); e != nil {
 		return Snapshot{}, e
 	}
+	s.LogicalBytes = s.Bytes
+	if w.hasLinks {
+		if e = w.r.countLinks(w.ctx, &s); e != nil {
+			return Snapshot{}, e
+		}
+	}
 	return s, nil
 }
+
+// Resolve hardlink targets from the manifest so older senders work too.
+// Each skips payloads. Bound the index even for trees with millions of links.
+func (r *Repo) countLinks(ctx context.Context, s *Snapshot) error {
+	links := map[string]int64{}
+	flush := func() error {
+		if len(links) == 0 {
+			return nil
+		}
+		err := r.Each(ctx, *s, func(v Entry, _ io.Reader) error {
+			n := links[string(v.Path)]
+			if v.Kind != "file" || n == 0 {
+				return nil
+			}
+			if v.Size > (math.MaxInt64-s.LogicalBytes)/n {
+				return ErrCorrupt
+			}
+			s.LogicalBytes += n * v.Size
+			delete(links, string(v.Path))
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(links) != 0 {
+			return ErrCorrupt
+		}
+		return nil
+	}
+	err := r.Each(ctx, *s, func(v Entry, _ io.Reader) error {
+		if v.Kind == "hardlink" {
+			links[string(v.Link)]++
+			if len(links) >= 8192 {
+				return flush()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
+}
+
 func (r *Repo) ValidateRoot(ctx context.Context, s Snapshot) error {
 	if !validHash(s.ID) || !cleanKey(s.Source) || !cleanKey(s.Run) {
 		return ErrCorrupt

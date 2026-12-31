@@ -241,7 +241,7 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 			return "empty", nil
 		}
 	}
-	if s.Bytes < config.Bytes(c.Guard.MinSize) {
+	if s.LogicalSize() < config.Bytes(c.Guard.MinSize) {
 		return "min_size", nil
 	}
 	rows, e := r.History(ctx, s.Source, false)
