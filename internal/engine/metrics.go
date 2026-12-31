@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
@@ -38,7 +39,7 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	if err != nil {
 		kind = "failed"
 	}
-	if s.Reason != "" {
+	if errors.Is(err, ErrHeld) {
 		kind = "held"
 	}
 	m.record(fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind), 1, true)

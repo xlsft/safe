@@ -299,16 +299,16 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 
 func respond(w http.ResponseWriter, out Reply, e error) {
 	if e != nil {
+		snapshot := out.Snapshot
 		out = Reply{Error: "operation failed"}
 		if errors.Is(e, denied) {
 			out.Error = denied.Error()
 			w.WriteHeader(http.StatusForbidden)
-		}
-		if errors.Is(e, state.ErrBusy) {
+		} else if errors.Is(e, state.ErrBusy) {
 			out.Error = "busy"
-		}
-		if errors.Is(e, engine.ErrHeld) {
+		} else if errors.Is(e, engine.ErrHeld) {
 			out.Error = "held"
+			out.Snapshot = snapshot
 		}
 	}
 	_ = json.NewEncoder(w).Encode(out)
