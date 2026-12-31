@@ -31,3 +31,33 @@ func TestCaptureRejectsExplicitFIFO(t *testing.T) {
 		return discard(entry, r)
 	}))
 }
+
+func TestCaptureRejectsChangedEntryType(t *testing.T) {
+	for _, kind := range []string{"directory", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			src := t.TempDir()
+			ok(t, os.WriteFile(src+"/a", nil, 0600))
+			ok(t, os.WriteFile(src+"/b", nil, 0600))
+			v := config.Server{Root: src, Include: []string{"/a", "/b"}}
+			err := Capture(t.Context(), v, func(entry repo.Entry, r io.Reader) error {
+				switch string(entry.Path) {
+				case "a":
+					// WalkDir has already listed both files.
+					ok(t, os.Remove(src+"/b"))
+					if kind == "directory" {
+						ok(t, os.Mkdir(src+"/b", 0700))
+						ok(t, os.WriteFile(src+"/b/child", nil, 0600))
+					} else {
+						ok(t, os.Symlink("a", src+"/b"))
+					}
+				case "b":
+					t.Fatal("emitted a replacement entry from a stale listing")
+				}
+				return discard(entry, r)
+			})
+			if err == nil || !strings.Contains(err.Error(), "type changed") {
+				t.Fatalf("expected a change of type error, got %v", err)
+			}
+		})
+	}
+}

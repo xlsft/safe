@@ -173,6 +173,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		if e != nil {
 			return e
 		}
+		// WalkDir uses the original entry to decide whether to descend.
+		if d.Type() != info.Mode().Type() {
+			return fmt.Errorf("file type changed during capture: %q", rel)
+		}
 		st := info.Sys().(*syscall.Stat_t)
 		if hidden[[2]uint64{uint64(st.Dev), st.Ino}] {
 			if d.IsDir() {
