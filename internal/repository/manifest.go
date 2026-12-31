@@ -24,7 +24,7 @@ type Entry struct {
 	UID, GID int
 	Modified int64
 	Link     []byte            `json:",omitempty"`
-	Attrs    map[string][]byte `json:",omitempty"`
+	Attrs    Attributes        `json:",omitempty"`
 	Headers  map[string]string `json:",omitempty"`
 	Metadata map[string]string `json:",omitempty"`
 	Version  string            `json:",omitempty"`

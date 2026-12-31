@@ -75,7 +75,7 @@ Copy local filesystems under the root, including separate boot and data partitio
 | Extended attributes | As exposed by the filesystem | As exposed by the filesystem |
 | Access control lists | POSIX ACLs exposed as extended attributes | Native macOS ACLs, checked after writing |
 
-Extended attribute names must be valid UTF-8. Safe stops capture if a name cannot be represented. Attribute values and Linux filenames retain their original bytes.
+Safe preserves extended attribute names and values byte for byte. Upgrade senders, receivers and restore tools to v0.3.2 or later before capturing non-UTF-8 attribute names. Older readers reject entries containing such names. Files with ordinary attribute names keep the original encoding. An upgrade cannot recover bytes already replaced in older captures.
 
 Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata, including a native macOS ACL on Linux. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 

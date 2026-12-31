@@ -319,16 +319,26 @@ func TestInterruptedWalk(t *testing.T) {
 	bad(t, e)
 }
 
-func TestCaptureRejectsLossyAttributeNames(t *testing.T) {
+func TestCapturePreservesBinaryAttributeNames(t *testing.T) {
 	const names = "user.raw\xff\x00user.raw\ufffd\x00"
-	_, err := readAttrs("example", func(_ string, buf []byte) (int, error) {
+	attrs, err := readAttrs("example", func(_ string, buf []byte) (int, error) {
 		copy(buf, names)
 		return len(names), nil
-	}, func(string, string, []byte) (int, error) {
-		t.Fatal("unrepresentable attribute reached value lookup")
-		return 0, nil
+	}, func(_ string, name string, buf []byte) (int, error) {
+		copy(buf, name)
+		return len(name), nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "non-UTF-8 extended attribute") {
-		t.Fatalf("expected attribute name error, got %v", err)
-	}
+	ok(t, err)
+	var stream bytes.Buffer
+	stream.WriteString("SAFE1")
+	ok(t, WriteEntry(&stream, repo.Entry{Path: []byte("file"), Kind: "file", Attrs: attrs}, nil))
+	ok(t, binary.Write(&stream, binary.BigEndian, uint32(0)))
+	raw := stream.Bytes()
+	ok(t, Receive(bytes.NewReader(raw), false, func(v repo.Entry, _ io.Reader) error {
+		if len(v.Attrs) != 2 || string(v.Attrs["user.raw\xff"]) != "user.raw\xff" || string(v.Attrs["user.raw\ufffd"]) != "user.raw\ufffd" {
+			t.Fatalf("attribute names collided: %q", v.Attrs)
+		}
+		return nil
+	}))
+	bad(t, Receive(bytes.NewReader(raw[:len(raw)-5]), false, discard))
 }
