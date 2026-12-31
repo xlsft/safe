@@ -72,7 +72,7 @@ type invitation struct {
 }
 type Job struct {
 	ID, Issuer, Result string
-	Expires            time.Time
+	Expires, RunUntil  time.Time
 }
 type registry struct {
 	Network string
@@ -104,6 +104,9 @@ func openRegistry(path string) (*registryFile, error) {
 func (r *registryFile) update(fn func(*registry) error) error {
 	r.Lock()
 	defer r.Unlock()
+	return r.updateLocked(fn)
+}
+func (r *registryFile) updateLocked(fn func(*registry) error) error {
 	d := r.data
 	d.Members = maps.Clone(d.Members)
 	d.Invites = maps.Clone(d.Invites)
@@ -165,7 +168,11 @@ func (r *registryFile) start(ctx context.Context, id string) (context.Context, M
 // polls and status requests between registry mutations.
 func (d registry) job(source string) Job {
 	j := d.Jobs[source]
-	if j.ID != "" && j.Result == "" && (!time.Now().Before(j.Expires) || !d.actor(j.Issuer).can("run", source)) {
+	deadline := j.Expires
+	if !j.RunUntil.IsZero() {
+		deadline = j.RunUntil
+	}
+	if j.ID != "" && j.Result == "" && (!time.Now().Before(deadline) || !d.actor(j.Issuer).can("run", source)) {
 		j.Result = "expired"
 	}
 	return j

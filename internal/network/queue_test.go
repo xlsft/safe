@@ -122,3 +122,56 @@ func TestExpiredIssuerAllowsAdminHandoff(t *testing.T) {
 		t.Fatal("admin job not delivered")
 	}
 }
+
+func TestLongRunSurvivesQueueDeadlineAndRestart(t *testing.T) {
+	path := t.TempDir() + "/registry"
+	r, err := openRegistry(path)
+	must(t, err)
+	must(t, r.create("demo"))
+	h := hub{registryFile: r, seen: map[string]time.Time{}, runTimeout: 3 * time.Hour}
+	q := Request{Source: "web/system"}
+	job, err := h.queue("", q)
+	must(t, err)
+	node := Member{Name: "web", Role: "node"}
+	first := r.data.Jobs[q.Source]
+	first.Expires = time.Now().Add(time.Minute)
+	r.data.Jobs[q.Source] = first
+	next, err := h.poll(node, Request{})
+	must(t, err)
+	if next.ID != job.ID {
+		t.Fatal("missing delivery")
+	}
+	h.registryFile, err = openRegistry(path)
+	must(t, err)
+	issued := h.data.Jobs[q.Source]
+	if time.Until(issued.RunUntil) < 3*time.Hour {
+		t.Fatal("lost execution deadline")
+	}
+	issued.Expires = time.Now().Add(-time.Minute)
+	h.data.Jobs[q.Source] = issued
+	again, err := h.queue("", q)
+	must(t, err)
+	if again.ID != job.ID {
+		t.Fatal("duplicated running command")
+	}
+	ack := Request{Source: "system", Selector: job.ID, Result: "invalid"}
+	_, err = h.poll(node, ack)
+	reject(t, err)
+	ack.Result = "completed"
+	_, err = h.poll(node, ack)
+	must(t, err)
+	ack.Result = "failed"
+	_, err = h.poll(node, ack)
+	must(t, err)
+	if h.data.Jobs[q.Source].Result != "completed" {
+		t.Fatal("lost late completion")
+	}
+	_, err = h.queue("", q)
+	must(t, err)
+	h.path = path + "/bad"
+	next, err = h.poll(node, Request{})
+	reject(t, err)
+	if next.ID != "" {
+		t.Fatal("delivered without durable registry")
+	}
+}

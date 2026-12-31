@@ -49,11 +49,12 @@ type Reply struct {
 }
 type hub struct {
 	*registryFile
-	app    *engine.App
-	shares *share.Service
-	id     Identity
-	slots  map[string]chan struct{}
-	seen   map[string]time.Time
+	app        *engine.App
+	shares     *share.Service
+	id         Identity
+	slots      map[string]chan struct{}
+	seen       map[string]time.Time
+	runTimeout time.Duration
 }
 
 func (h *hub) profile() Profile {
@@ -109,21 +110,13 @@ func (h *hub) membership(id string, q Request) (Reply, error) {
 }
 
 func (h *hub) poll(m Member, q Request) (Reply, error) {
-	var out Reply
 	h.Lock()
+	defer h.Unlock()
 	h.seen[m.Name] = time.Now().UTC()
-	for source := range h.data.Jobs {
-		if j := h.data.job(source); strings.HasPrefix(source, m.Name+"/") && j.Result == "" {
-			out.ID = j.ID
-			out.Path = strings.TrimPrefix(source, m.Name+"/")
-			break
-		}
-	}
-	h.Unlock()
 	if q.Selector != "" {
-		return Reply{}, h.update(func(d *registry) error {
+		return Reply{}, h.updateLocked(func(d *registry) error {
 			key := m.Name + "/" + q.Source
-			if j, ok := d.Jobs[key]; ok && j.ID == q.Selector {
+			if j, ok := d.Jobs[key]; ok && j.ID == q.Selector && (j.Result == "" || j.Result == "expired" && !j.RunUntil.IsZero()) {
 				if !slices.Contains([]string{"failed", "held", "completed"}, q.Result) {
 					return denied
 				}
@@ -133,7 +126,28 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 			return nil
 		})
 	}
-	return out, nil
+	// Persist delivery before replying. A redelivery after restart renews
+	// the same occurrence. Idle polls need no registry write.
+	for source := range h.data.Jobs {
+		if !strings.HasPrefix(source, m.Name+"/") || h.data.job(source).Result != "" {
+			continue
+		}
+		var out Reply
+		err := h.updateLocked(func(d *registry) error {
+			j := d.Jobs[source]
+			if j.Result == "" {
+				j.RunUntil = time.Now().Add(h.runTimeout).Add(15 * time.Minute)
+				d.Jobs[source] = j
+				out = Reply{ID: j.ID, Path: strings.TrimPrefix(source, m.Name+"/")}
+			}
+			return nil
+		})
+		if err != nil {
+			return Reply{}, err
+		}
+		return out, nil
+	}
+	return Reply{}, nil
 }
 func (h *hub) queue(id string, q Request) (Reply, error) {
 	job := Job{ID: repo.Nonce(), Issuer: id, Expires: time.Now().Add(15 * time.Minute)}
