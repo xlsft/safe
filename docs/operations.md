@@ -81,7 +81,11 @@ Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts
 3. Persist the cursor after each successful partition. On failure keep the same partition, alert and suspend destructive cleanup for that scope. A network failure indicates incomplete verification. Confirmed corruption also blocks promotion of affected data. No repair, fallback to a different snapshot or deletion is automatic.
 4. After all partitions succeed, record complete coverage for that fixed inventory, release its pins and start a new cycle next time. Recheck live references on every run. If the cursor or inventory is lost, restart at part one. Changing `parts` resets the cycle. A successful full check of the affected live scope clears the maintenance hold after an error.
 
-With four parts every Sunday, four successful checks cover the initial inventory once. `parts: 1` reads everything each run. The proposed `safe verify archive --full` checks all current data immediately. Budget S3 retrieval costs and timeouts. Even a clean full check cannot prove an application starts. Test a clean-host restore separately.
+With four parts every Sunday, four successful checks cover the initial inventory once. `parts: 1` reads everything each run. Run `safe verify archive --full` to check all current data immediately. Budget S3 retrieval costs and timeouts. Even a clean full check cannot prove an application starts. Test a clean-host restore separately.
+
+The verification journal records which snapshot receipts completed a cycle. Large inventories use separate pages in the state directory. Run a full check after upgrading from an older journal, if a page is unreadable, or if verification fails, including when the repository cannot be opened.
+
+Before applying a prune, finish a cycle that includes all current snapshots and resolve all holds. If a new snapshot arrives mid-cycle, run a full check or complete the next cycle. Pruning reads and authenticates the retained payload before retiring snapshots and again before deleting unreferenced blocks after the grace period. Budget for these reads. With no intervening changes, repeat the same prune command after 24 hours to finish collection. Safe records completed collections alongside retirement receipts and retries interrupted deletions.
 
 ## Disk budget
 
