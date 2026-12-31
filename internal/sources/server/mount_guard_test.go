@@ -51,3 +51,18 @@ func TestMountSelectionAndRemoteCapture(t *testing.T) {
 	bad(t, read("", nil))
 	bad(t, captureTree(t.Context(), config.Server{Root: t.TempDir(), Mounts: []string{"/vol"}}, nil, func(string) (map[string]bool, error) { return nil, nil }))
 }
+
+func TestFailWhenFinalMountInventoryIsUnreadable(t *testing.T) {
+	calls := 0
+	entries := 0
+	err := captureTree(t.Context(), config.Server{Root: t.TempDir()}, func(repo.Entry, io.Reader) error { entries++; return nil }, func(string) (map[string]bool, error) {
+		calls++
+		if calls == 1 {
+			return map[string]bool{}, nil
+		}
+		return nil, os.ErrPermission
+	})
+	if err != os.ErrPermission || calls != 2 || entries != 1 {
+		t.Fatalf("calls=%d entries=%d err=%v", calls, entries, err)
+	}
+}
