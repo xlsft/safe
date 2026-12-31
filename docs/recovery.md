@@ -56,7 +56,7 @@ v0.1.0 and v0.2.0 envelopes lack the recipient record. Data and existing bundles
 
 Confirmation opens the original envelope and writes one encrypted, create-only record tied to the exact descriptor, envelope, repository ID and identity used. You can repeat the command safely. No existing object is rewritten. Legacy envelopes do not label key roles. Using the working identity by mistake cannot authorize export to that same key. Repeat with the original offline identity. The record checks compatibility for trusted operators. A compromised worker with repository keys could fabricate it.
 
-A new identity cannot confirm an old envelope. For a store created without an offline recipient, initialize a fresh prefix with recovery enabled and retain the old keys for past data. If confirmation must be deferred, explicitly removing the recovery policy allows scheduling without new bundles. Preserve the working identity and configuration independently in that case.
+A new identity cannot confirm an old envelope. For a store created without an offline recipient, use a fresh prefix **and an unused store name** with recovery enabled. Verification journals bind each name to one repository ID. Update `sources.*.to` and `recovery.to` in the new plan. Keep the original store in a separate YAML with its original name and keys for past data. On a receiver, existing peer bindings also pin the store. Plan a separate receiver migration before switching destinations. If confirmation must be deferred, explicitly removing the recovery policy allows scheduling without new bundles. Preserve the working identity and configuration independently in that case.
 
 ### On a clean machine
 
