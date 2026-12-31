@@ -81,8 +81,11 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	if e != nil {
 		return nil, e
 	}
+	if n != len(b) {
+		return nil, fmt.Errorf("attribute list changed during capture: %q", path)
+	}
 	out := map[string][]byte{}
-	for _, name := range strings.Split(string(b[:n]), "\x00") {
+	for _, name := range strings.Split(string(b), "\x00") {
 		if name == "" {
 			continue
 		}
@@ -95,7 +98,12 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 		if e != nil {
 			return nil, e
 		}
-		out[name] = val[:n]
+		// A zero-length buffer asks for the size again, so growth
+		// from an empty value need not return ERANGE.
+		if n != size {
+			return nil, fmt.Errorf("attribute %q changed during capture: %q", name, path)
+		}
+		out[name] = val
 	}
 	return out, nil
 }
