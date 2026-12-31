@@ -3,7 +3,9 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/xlsft/safe/config"
@@ -143,5 +145,67 @@ func TestVerificationCursorConsistency(t *testing.T) {
 	must(t, err)
 	if reset.ID != inline.ID || !reset.Failed || reset.Cursor != 0 || reset.Rows != nil {
 		t.Fatal("full verification trusted corrupt progress")
+	}
+}
+
+func TestVerificationPagesRespectScratchBudget(t *testing.T) {
+	c := new(config.Config)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	c.Defaults()
+	c.Limits.Disk.Max = "1MiB"
+	path := c.Runtime.State + "/verify-archive.json"
+	rows := make([]repo.Snapshot, 4096)
+	for i := range rows {
+		rows[i] = repo.Snapshot{ID: fmt.Sprintf("%064x", i), Root: repo.Root{
+			Source: "website", Kind: "server", Selection: strings.Repeat("b", 64),
+			Run: strings.Repeat("c", 32), First: strings.Repeat("d", 32),
+		}}
+	}
+	v := verification{ID: "archive", Parts: 2, Cursor: 1, Inventory: inventory(rows, nil)}
+	must(t, v.freeze(c, path, rows))
+	must(t, v.save(c, path))
+	resumed, _, err := readCursor(c, path, false)
+	must(t, err)
+	if len(resumed.Pages) < 2 || resumed.Rows != nil {
+		t.Fatal("large inventory not paged")
+	}
+	n := 0
+	must(t, resumed.eachPage(path, func(page []repo.Snapshot) error {
+		for _, row := range page {
+			if n >= len(rows) || row != rows[n] {
+				t.Fatalf("unexpected row %d", n)
+			}
+			n++
+		}
+		return nil
+	}))
+	if n != len(rows) {
+		t.Fatalf("resumed %d rows, expected %d", n, len(rows))
+	}
+}
+
+func TestVerificationSingleRowPageLimits(t *testing.T) {
+	c := new(config.Config)
+	c.Runtime.State, c.Runtime.Cache = t.TempDir(), t.TempDir()
+	c.Defaults()
+	c.Limits.Disk.Max = "1MiB"
+	path := c.Runtime.State + "/verify-archive.json"
+	v := verification{Generation: repo.Nonce()}
+	rows := []repo.Snapshot{{Root: repo.Root{Prefix: strings.Repeat("x", 600<<10)}}}
+	// A row larger than the target page size may still fit on its own.
+	reject(t, v.freeze(c, path+"/missing/cursor", rows))
+	c.Keychain.File = v.pagePath(path, 0)
+	reject(t, v.freeze(c, path, rows))
+	c.Keychain.File = ""
+	must(t, v.freeze(c, path, rows))
+	if len(v.Pages) != 1 || v.Rows != nil {
+		t.Fatal("expected one page for a large entry")
+	}
+	for _, size := range []int{1 << 20, journalLimit} {
+		rows[0].Prefix = strings.Repeat("x", size)
+		reject(t, v.freeze(c, path, rows))
+		if len(v.Pages) != 1 {
+			t.Fatal("published an oversized page")
+		}
 	}
 }

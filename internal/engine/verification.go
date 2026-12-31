@@ -251,6 +251,9 @@ func reclaimPages(c *config.Config, path, active string) error {
 // Keep small inventories inline. Large inventories live in immutable pages
 // for the duration of this cycle, with checksums in the atomic cursor file.
 func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapshot) error {
+	// Leave room for the inline cursor fields and filesystem block rounding.
+	// A larger individual row gets its own page, still subject to local.Write.
+	limit := int(min(int64(journalLimit), config.Bytes(c.Limits.Disk.Max)) / 2)
 	page := []byte{'['}
 	flush := func() error {
 		page = append(page, ']')
@@ -279,7 +282,7 @@ func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapsho
 		if len(b)+2 > journalLimit {
 			return errors.New("verification entry too large")
 		}
-		if len(page) > 1 && len(page)+len(b)+2 > journalLimit/2 {
+		if len(page) > 1 && len(page)+len(b)+2 > limit {
 			if e = flush(); e != nil {
 				return e
 			}
@@ -289,7 +292,7 @@ func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapsho
 		}
 		page = append(page, b...)
 	}
-	if len(v.Pages) > 0 || len(page) > journalLimit/2 {
+	if len(v.Pages) > 0 || len(page)+1 > limit {
 		return flush()
 	}
 	v.Rows = rows
