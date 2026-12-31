@@ -89,10 +89,25 @@ func (r *Repo) Retire(ctx context.Context, all, expired []Snapshot) error {
 	if len(held) > 0 {
 		return errors.New("repository has unresolved holds")
 	}
+	if len(expired) == 0 {
+		return nil
+	}
+	retiring := make(map[string]bool, len(expired))
+	for _, s := range expired {
+		retiring[s.ID] = true
+	}
+	var live []Snapshot
 	for _, s := range all {
-		if e = r.Check(ctx, s, 0, 0); e != nil {
-			return e
+		if !retiring[s.ID] {
+			live = append(live, s)
 		}
+	}
+	if e = r.CheckMany(ctx, expired, 0, 0); e != nil {
+		return e
+	}
+	// A successful HEAD cannot establish that the remaining copy is readable.
+	if e = r.CheckMany(ctx, live, 0, 1); e != nil {
+		return e
 	}
 	for _, s := range expired {
 		if e := r.put(ctx, r.record(s, "retired"), []byte(s.ID)); e != nil {
@@ -121,6 +136,7 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			return e
 		}
 	}
+	checked := false
 	candidates := map[string]bool{}
 	sweep := func() error {
 		if len(candidates) == 0 {
@@ -130,6 +146,14 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 			if e := r.Refs(ctx, s, func(k string) error { delete(candidates, k); return nil }); e != nil {
 				return e
 			}
+		}
+		// The grace period may have elapsed since retirement. Authenticate
+		// the live payload once, just before the first destructive batch.
+		if !checked && len(candidates) > 0 {
+			if e := r.CheckMany(ctx, live, 0, 1); e != nil {
+				return e
+			}
+			checked = true
 		}
 		for k := range candidates {
 			if e := r.Storage.Delete(ctx, k); e != nil {
