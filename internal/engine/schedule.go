@@ -86,26 +86,13 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	c := a.activeConfig()
-	if e := local.Reclaim(c); e != nil {
-		return e
-	}
-	if e := local.CheckDisk(c); e != nil {
-		return e
-	}
 	unlock, e := local.Lock(c.Runtime.State, "scheduler", true)
 	if e != nil {
 		return e
 	}
 	defer unlock()
-	if c.Metrics != nil {
-		l, e := net.Listen("tcp", c.Metrics.Listen)
-		if e != nil {
-			return e
-		}
-		srv := http.Server{Handler: a.Metrics(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
-		defer srv.Close()
-		go srv.Serve(l)
-	}
+	// Finishing a previous run must not depend on the free space needed
+	// to admit new jobs or on starting the metrics listener.
 	for name := range c.Sources {
 		if _, e := os.Stat(filepath.Join(c.Runtime.State, "cleanup-"+name+".json")); e == nil {
 			timeout, done := context.WithTimeout(ctx, 2*time.Minute)
@@ -115,6 +102,21 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 			}
 		}
+	}
+	if e := local.Reclaim(c); e != nil {
+		return e
+	}
+	if e := local.CheckDisk(c); e != nil {
+		return e
+	}
+	if c.Metrics != nil {
+		l, e := net.Listen("tcp", c.Metrics.Listen)
+		if e != nil {
+			return e
+		}
+		srv := http.Server{Handler: a.Metrics(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+		defer srv.Close()
+		go srv.Serve(l)
 	}
 	if c.Recovery != nil {
 		if _, e = a.ExportRecovery(ctx); e != nil {
