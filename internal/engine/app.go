@@ -51,7 +51,7 @@ func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {
 	if !o.AllowHooks {
 		for _, s := range c.Sources {
 			if hooks(s) {
-				return nil, errors.New("hooks disabled: opt in only for trusted configuration")
+				return nil, errHooksDisabled
 			}
 		}
 	}
@@ -89,6 +89,9 @@ func (a *App) emit(v event.Event) {
 		a.opts.OnEvent(v)
 	}
 }
+
+var errHooksDisabled = errors.New("hooks disabled: opt in only for trusted configuration")
+
 func hooks(s config.Source) bool {
 	return s.Server != nil && (len(s.Server.Hooks.Before) > 0 || len(s.Server.Hooks.After) > 0)
 }

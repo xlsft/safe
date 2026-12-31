@@ -250,6 +250,9 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 			}
 		}
 	}
+	if !a.opts.AllowHooks && hooks(s) {
+		return errHooksDisabled
+	}
 	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
 	if _, e := os.Stat(journal); !os.IsNotExist(e) {
