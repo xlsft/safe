@@ -46,9 +46,9 @@ func TestRejectInvalidRequests(t *testing.T) {
 			t.Fatalf("%s: %d", tc.body, w.Code)
 		}
 	}
-	for i, path := range []string{"/claim", "/file", "/claim"} {
+	for i, path := range []string{"/claim", "/file/test", "/claim"} {
 		r := httptest.NewRequest("POST", path, strings.NewReader("token=%"))
-		if path == "/file" {
+		if path == "/file/test" {
 			r.Method = "GET"
 		}
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -83,8 +83,8 @@ func TestRevokeDuringStream(t *testing.T) {
 	g := &grant{data: f, session: digest("valid"), info: Info{Claimed: true, Source: "gitlab", ID: "test", Expires: time.Now().Add(time.Hour), Size: 6}}
 	s.grants["test"] = g
 	fetch := func(header string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "/file", nil)
-		r.AddCookie(&http.Cookie{Name: cookie, Value: "valid"})
+		r := httptest.NewRequest("GET", "/file/test", nil)
+		r.AddCookie(&http.Cookie{Name: cookiePrefix + "test", Value: "valid"})
 		r.Header.Set("Range", header)
 		w := httptest.NewRecorder()
 		s.Public().ServeHTTP(w, r)
@@ -176,8 +176,8 @@ func TestSuffixRanges(t *testing.T) {
 		{"items=-2", "bytes */6", "", 416},
 	} {
 		for _, method := range []string{"GET", "HEAD"} {
-			r := httptest.NewRequest(method, "/file", nil)
-			r.AddCookie(&http.Cookie{Name: cookie, Value: "valid"})
+			r := httptest.NewRequest(method, "/file/test", nil)
+			r.AddCookie(&http.Cookie{Name: cookiePrefix + "test", Value: "valid"})
 			r.Header.Set("Range", tc.header)
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)

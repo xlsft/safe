@@ -25,7 +25,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const cookie = "__Host-safe"
+const cookiePrefix = "__Host-safe-"
 
 type Request struct {
 	Action, Ref, Path, TTL, ID string
@@ -231,8 +231,8 @@ func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 			v := random(32)
 			g.session = digest(v)
 			g.info.Claimed = true
-			http.SetCookie(w, &http.Cookie{Name: cookie, Value: v, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", Expires: g.info.Expires})
-			http.Redirect(w, r, "/file", http.StatusSeeOther)
+			http.SetCookie(w, &http.Cookie{Name: cookiePrefix + g.info.ID, Value: v, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", Expires: g.info.Expires})
+			http.Redirect(w, r, "/file/"+g.info.ID, http.StatusSeeOther)
 			return
 		}
 	}
@@ -265,21 +265,16 @@ func parseRange(header string, size int64) (int64, int64, error) {
 	return start, min(last, size-1) - start + 1, nil
 }
 func (s *Service) file(w http.ResponseWriter, r *http.Request) {
-	v, e := r.Cookie(cookie)
-	if e != nil {
+	id := r.PathValue("id")
+	cookies := r.CookiesNamed(cookiePrefix + id)
+	if len(cookies) != 1 {
 		deny(w)
 		return
 	}
-	h := digest(v.Value)
+	h := digest(cookies[0].Value)
 	s.mu.Lock()
-	var g *grant
-	for _, j := range s.grants {
-		if j.info.Claimed && same(j.session, h) && s.allowed(j) && j.cancel == nil {
-			g = j
-			break
-		}
-	}
-	if g == nil {
+	g := s.grants[id]
+	if g == nil || !g.info.Claimed || !same(g.session, h) || !s.allowed(g) || g.cancel != nil {
 		s.mu.Unlock()
 		deny(w)
 		return
@@ -296,7 +291,13 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request) {
 			g.data.Close()
 		}
 	}()
+	// Each grant pins a single immutable representation for its entire lifetime.
+	tag := strconv.Quote(g.info.ID)
+	w.Header().Set("ETag", tag)
 	header := r.Header.Get("Range")
+	if values := r.Header.Values("If-Range"); len(values) != 0 && (len(values) != 1 || values[0] != tag) {
+		header = ""
+	}
 	start, n, e := parseRange(header, g.info.Size)
 	if e != nil {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", g.info.Size))
@@ -320,7 +321,7 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request) {
 func (s *Service) Public() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /claim", s.claim)
-	mux.HandleFunc("GET /file", s.file)
+	mux.HandleFunc("GET /file/{id}", s.file)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		nonce := random(20)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

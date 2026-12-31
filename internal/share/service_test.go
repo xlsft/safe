@@ -51,12 +51,13 @@ func TestClaimOnce(t *testing.T) {
 	if w.Code != 303 || post("abc").Code != 403 {
 		t.Fatal("replay")
 	}
+	location := w.Header().Get("Location")
 	ck := w.Result().Cookies()[0]
 	if !ck.Secure || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
 		t.Fatal("cookie")
 	}
 	get := func() *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "/file", nil)
+		r := httptest.NewRequest("GET", location, nil)
 		r.AddCookie(ck)
 		r.Header.Set("Range", "bytes=1-3")
 		w := httptest.NewRecorder()
