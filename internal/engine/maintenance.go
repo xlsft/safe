@@ -17,11 +17,21 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
-func (a *App) Verify(ctx context.Context, name string, full bool) (err error) {
+func (a *App) Verify(ctx context.Context, name string, full bool) error {
+	return a.verify(ctx, name, full, 0)
+}
+
+func (a *App) verify(ctx context.Context, name string, full bool, timeout time.Duration) (err error) {
 	if err := a.acquireWorker(ctx); err != nil {
 		return err
 	}
 	defer func() { <-a.available }()
+	// Scheduled verification gets its full budget once a worker is available.
+	if timeout > 0 {
+		bounded, done := context.WithTimeout(ctx, timeout)
+		defer done()
+		ctx = bounded
+	}
 	c := a.Config()
 	ctx = s3client.WithRetries(ctx, *c.Limits.Retries)
 	v, ok := c.Stores[name]

@@ -344,3 +344,24 @@ func TestVerifySharesWorkerLimit(t *testing.T) {
 	}
 	<-f.available
 }
+
+func TestVerificationTimeoutStartsAfterAdmission(t *testing.T) {
+	f := newArchive(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f.available <- struct{}{}
+	unlock, err := state.Lock(f.Config().Runtime.State, "store-archive", false)
+	must(t, err)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- f.verify(ctx, "archive", false, 10*time.Millisecond) }()
+	select {
+	case err := <-done:
+		t.Fatalf("verification finished while waiting for a worker: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	<-f.available
+	if err := <-done; !errors.Is(err, state.ErrBusy) {
+		t.Fatalf("expected store admission after worker release: %v", err)
+	}
+}

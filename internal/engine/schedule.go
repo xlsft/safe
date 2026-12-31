@@ -218,9 +218,7 @@ func (a *App) Serve(parent context.Context) error {
 					_, err = a.run(ctx, name, id)
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)
-					bounded, done := context.WithTimeout(ctx, timeout)
-					defer done()
-					err = a.Verify(bounded, strings.TrimPrefix(k, "verify-"), false)
+					err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
 				}
 				select {
 				case results <- result{k, err}:
