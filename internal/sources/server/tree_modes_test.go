@@ -43,3 +43,25 @@ func TestSymlinkModeBits(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreSymlinkRejectsReplacedParent(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		dest := t.TempDir() + "/restore"
+		// A directory restored earlier can change before its child metadata is applied.
+		// Both paths stay inside the isolated restore root.
+		err := Restore(t.Context(), dest, func(add Sink) error {
+			for _, dir := range []string{".", "parent"} {
+				ok(t, add(repo.Entry{Kind: "dir", Path: []byte(dir), Mode: 0700, UID: os.Getuid(), GID: os.Getgid()}, nil))
+			}
+			ok(t, os.Rename(dest+"/parent", dest+"/moved"))
+			if alias {
+				ok(t, os.Symlink("moved", dest+"/parent"))
+			}
+			return add(repo.Entry{Kind: "symlink", Path: []byte("parent/link"), Link: []byte("target"), Mode: uint32(os.ModeSymlink | 0777), UID: os.Getuid(), GID: os.Getgid()}, nil)
+		})
+		bad(t, err)
+		if _, e := os.Lstat(dest + "/moved/link"); !os.IsNotExist(e) {
+			t.Fatalf("unexpected link in moved directory: %v", e)
+		}
+	}
+}

@@ -390,6 +390,15 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 			if mode := symlinkMode(os.FileMode(v.Mode)); runtime.GOOS == "linux" && mode != 0777 {
 				return fmt.Errorf("cannot restore symlink mode %04o for %q on Linux", mode, name)
 			}
+			// Root can resolve an in-tree alias. Require the actual parent
+			// directory before creating a link or applying its metadata.
+			parent, err := r.Lstat(filepath.Dir(name))
+			if err != nil {
+				return err
+			}
+			if !parent.IsDir() {
+				return fmt.Errorf("restore parent changed for %q", name)
+			}
 			if e := r.Symlink(string(v.Link), name); e != nil {
 				return e
 			}
