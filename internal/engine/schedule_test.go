@@ -188,3 +188,60 @@ func TestAdmissionAndLocks(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduledStoreCompatibility(t *testing.T) {
+	c := &config.Config{Sources: map[string]config.Source{
+		"web": {To: "archive"}, "files": {To: "archive"}, "db": {To: "other"},
+	}}
+	for _, tc := range []struct {
+		active, next string
+		conflict     bool
+	}{
+		{"run-web", "verify-archive", true},
+		{"verify-archive", "run-web", true},
+		{"run-web", "run-files", false},
+		{"verify-archive", "run-db", false},
+		{"run-web", "verify-other", false},
+	} {
+		running := map[string]storeUse{tc.active: scheduledStore(c, tc.active)}
+		if scheduledStore(c, tc.next).conflicts(running) != tc.conflict {
+			t.Errorf("%s active, %s next: want conflict=%v", tc.active, tc.next, tc.conflict)
+		}
+	}
+}
+
+func TestServeCoincidentBackupAndVerification(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	c.Recovery = nil
+	c.Limits.Concurrency = 2
+	f.available = make(chan struct{}, 2)
+	delete(c.Sources, "files")
+	src := c.Sources["web"]
+	log := f.dir + "/hooks"
+	src.Server.Hooks.Before = []string{"/bin/sh", "-c", `echo started >> "$1"`, "_", log}
+	src.Server.Hooks.After = []string{"/usr/bin/true"}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- f.Serve(ctx) }()
+	defer func() { cancel(); must(t, <-done) }()
+	for {
+		text := metricsText(f.App)
+		if strings.Contains(text, `result="failed"`) {
+			t.Fatal(text)
+		}
+		if strings.Contains(text, "safe_verify_last_success_timestamp_seconds") && strings.Contains(text, `result="completed"`) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(text)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	b, err := os.ReadFile(log)
+	must(t, err)
+	if string(b) != "started\n" {
+		t.Fatalf("unexpected hook count: %q", b)
+	}
+}

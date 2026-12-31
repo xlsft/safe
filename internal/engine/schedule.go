@@ -46,6 +46,29 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	a.mu.Unlock()
 	return nil
 }
+
+// Keep each job's store at admission, even if a reload moves its source.
+type storeUse struct {
+	name      string
+	exclusive bool
+}
+
+func scheduledStore(c *config.Config, key string) storeUse {
+	if source, ok := strings.CutPrefix(key, "run-"); ok {
+		return storeUse{name: c.Sources[source].To}
+	}
+	return storeUse{name: strings.TrimPrefix(key, "verify-"), exclusive: true}
+}
+
+func (want storeUse) conflicts(running map[string]storeUse) bool {
+	for _, use := range running {
+		if want.name == use.name && (want.exclusive || use.exclusive) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) Serve(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	stop := context.AfterFunc(a.life, cancel)
@@ -89,7 +112,7 @@ func (a *App) Serve(parent context.Context) error {
 			return e
 		}
 	}
-	running := map[string]bool{}
+	running := map[string]storeUse{}
 	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
 	type result struct {
@@ -128,7 +151,8 @@ func (a *App) Serve(parent context.Context) error {
 		var ready []*schedule.Tick
 		for k, s := range jobs {
 			t := ticks[k]
-			if t == nil || !running[k] && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
+			_, active := running[k]
+			if t == nil || !active && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
 				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
@@ -158,18 +182,30 @@ func (a *App) Serve(parent context.Context) error {
 					return e
 				}
 			}
-			if !running[k] {
+			if !active {
 				ready = append(ready, t)
 			}
 		}
-		sort.Slice(ready, func(i, j int) bool { return ready[i].Due.Before(ready[j].Due) })
+		sort.Slice(ready, func(i, j int) bool {
+			if ready[i].Due.Equal(ready[j].Due) {
+				return ready[i].Key < ready[j].Key
+			}
+			return ready[i].Due.Before(ready[j].Due)
+		})
+		// A queued verification must eventually drain earlier shared users.
+		waiting := map[string]bool{}
 		queued := len(ready)
 		for _, t := range ready {
 			if len(running) >= c.Limits.Concurrency {
 				break
 			}
+			use := scheduledStore(c, t.Key)
+			if waiting[use.name] || use.conflicts(running) {
+				waiting[use.name] = true
+				continue
+			}
 			k, id := t.Key, t.ID()
-			running[k] = true
+			running[k] = use
 			queued--
 			c := c
 			wg.Go(func() {
