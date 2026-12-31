@@ -169,7 +169,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	rows, e := r.History(ctx, name, false)
+	rows, held, pins, e := checkedHistory(ctx, c, r, name)
 	if e != nil {
 		return snap, e
 	}
@@ -180,10 +180,6 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 			e = ErrHeld
 		}
 		return previous, e
-	}
-	held, e := r.History(ctx, name, true)
-	if e != nil {
-		return snap, e
 	}
 	a.metrics.history(name, rows, len(held))
 	if len(held) > 0 {
@@ -238,7 +234,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	reason, e := r.Guard(ctx, snap, s)
+	reason, e := r.GuardAgainst(ctx, snap, s, rows)
 	if e != nil {
 		return snap, e
 	}
@@ -248,6 +244,10 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	snap, e = r.Commit(ctx, snap, reason)
 	if e != nil {
 		return snap, e
+	}
+	pins.observe(snap)
+	if e = pins.save(c); e != nil {
+		return snap, fmt.Errorf("snapshot %s recorded but receipt checkpoint failed: %w", snap.ID, e)
 	}
 	if reason != "" {
 		a.metrics.history(name, rows, 1)
@@ -364,7 +364,10 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	return r.ReviewGuarded(ctx, source, id, approve, func(hold repo.Snapshot) (func(), error) {
+	if _, _, _, e = checkedHistory(ctx, c, r, source); e != nil {
+		return e
+	}
+	e = r.ReviewGuarded(ctx, source, id, approve, func(hold repo.Snapshot) (func(), error) {
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
@@ -375,4 +378,9 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		}
 		return a.mu.RUnlock, nil
 	})
+	if e != nil || !approve {
+		return e
+	}
+	_, _, _, e = checkedHistory(ctx, c, r, source)
+	return e
 }

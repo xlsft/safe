@@ -122,11 +122,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if state.ID != "" && state.ID != r.ID {
 		return errors.New("invalid verification journal")
 	}
-	rows, e := r.History(ctx, "", false)
-	if e != nil {
-		return e
-	}
-	held, e := r.History(ctx, "", true)
+	rows, held, _, e := checkedHistory(ctx, c, r, "")
 	if e != nil {
 		return e
 	}
@@ -216,7 +212,12 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if apply && r.ID != st.ID {
 		return nil, errors.New("repository changed since verification")
 	}
-	rows, e := r.History(ctx, "", false)
+	var rows []repo.Snapshot
+	if apply {
+		rows, _, _, e = checkedHistory(ctx, c, r, "")
+	} else {
+		rows, e = r.History(ctx, "", false)
+	}
 	if e != nil {
 		return nil, e
 	}

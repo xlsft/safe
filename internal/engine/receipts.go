@@ -1,0 +1,155 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/secret"
+	local "github.com/xlsft/safe/internal/state"
+)
+
+// Keep one fixed-size checkpoint per source outside the rotating verification
+// cursor. Retirement and review add records but never remove a commit or hold.
+// Count both kinds before History filters them, including after collection.
+type receiptPin struct {
+	Source, Latest string
+	Through        time.Time
+	Count          uint64
+	Sum            [sha256.Size]byte
+}
+
+func (p *receiptPin) add(s repo.Snapshot) {
+	p.Source = s.Source
+	if s.Completed.After(p.Through) || s.Completed.Equal(p.Through) && s.ID > p.Latest {
+		p.Through, p.Latest = s.Completed.UTC(), s.ID
+	}
+	// Listings need not arrive in publication order. Every receipt is
+	// authenticated separately by the repository and unique by kind and run.
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q %q %s %t", s.Source, s.Run, s.ID, s.Reason != ""))
+	for i, b := range sum {
+		p.Sum[i] ^= b
+	}
+	p.Count++
+}
+
+type receiptScan struct {
+	previous receiptPin // durable before this operation
+	known    receiptPin // observed through the previous cutoff
+	current  receiptPin // all observed receipts
+}
+
+type receiptPins struct {
+	base    string
+	sources map[string]*receiptScan
+}
+
+func (p receiptPins) path(source string) string {
+	return fmt.Sprintf("%s%x", verificationBase(p.base), sha256.Sum256([]byte(source)))
+}
+
+func (p receiptPins) observe(s repo.Snapshot) {
+	scan := p.sources[s.Source]
+	if scan == nil {
+		scan = &receiptScan{}
+		p.sources[s.Source] = scan
+	}
+	scan.current.add(s)
+	// A publication may have reached the repository just before a crash.
+	// Newer rows must never compensate for a missing older receipt.
+	if scan.previous.Count != 0 && !s.Completed.After(scan.previous.Through) {
+		scan.known.add(s)
+	}
+}
+
+func (p receiptPins) save(c *config.Config) error {
+	for source, scan := range p.sources {
+		if scan.previous == scan.current {
+			continue
+		}
+		path := p.path(source)
+		if err := checkJournalPath(c, path); err != nil {
+			return err
+		}
+		b, err := json.Marshal(scan.current)
+		if err != nil {
+			return err
+		}
+		if err = local.Write(c, path, b, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p receiptPins) load(c *config.Config, source string) error {
+	if err := prepareVerification(p.base); err != nil {
+		return err
+	}
+	paths := []string{p.path(source)}
+	if source == "" {
+		// Enumerate pins independently of remote rows. A source may have
+		// disappeared entirely, even after removal from the current plan.
+		dir := filepath.Dir(verificationBase(p.base))
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		paths = nil
+		for _, f := range files {
+			if strings.HasPrefix(f.Name(), filepath.Base(p.base)) {
+				paths = append(paths, filepath.Join(dir, f.Name()))
+			}
+		}
+	}
+	for _, path := range paths {
+		if err := checkJournalPath(c, path); err != nil {
+			return err
+		}
+		data, err := secret.File(path, true)
+		if source != "" && os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var pin receiptPin
+		if json.Unmarshal(data, &pin) != nil || pin.Count == 0 || pin.Source == "" || path != p.path(pin.Source) {
+			return errors.New("invalid receipt checkpoint")
+		}
+		p.sources[pin.Source] = &receiptScan{previous: pin}
+	}
+	return nil
+}
+
+// Call under the store lock (or the source writer lock for one source).
+func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+	pins = receiptPins{
+		base:    filepath.Join(c.Runtime.State, fmt.Sprintf("receipts-%x-", sha256.Sum256([]byte(r.ID)))),
+		sources: make(map[string]*receiptScan),
+	}
+	if err = pins.load(c, source); err != nil {
+		return
+	}
+	if rows, err = r.ObserveHistory(ctx, source, false, pins.observe); err != nil {
+		return
+	}
+	if held, err = r.ObserveHistory(ctx, source, true, pins.observe); err != nil {
+		return
+	}
+	for name, scan := range pins.sources {
+		if scan.known != scan.previous {
+			return nil, nil, pins, fmt.Errorf("missing or changed snapshot receipt for %q (last recorded ID %s): %w", name, scan.previous.Latest, repo.ErrCorrupt)
+		}
+	}
+	err = pins.save(c)
+	return
+}

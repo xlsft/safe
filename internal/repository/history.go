@@ -27,6 +27,11 @@ func (r *Repo) recordExists(ctx context.Context, s Snapshot, kind string) (bool,
 	return e == nil, e
 }
 func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapshot, error) {
+	return r.ObserveHistory(ctx, source, held, nil)
+}
+
+// ObserveHistory also reports authenticated receipts hidden by later decisions.
+func (r *Repo) ObserveHistory(ctx context.Context, source string, held bool, observe func(Snapshot)) ([]Snapshot, error) {
 	var rows []Snapshot
 	kind := "commits"
 	if held {
@@ -49,6 +54,9 @@ func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapsho
 		var s Snapshot
 		if json.Unmarshal(b, &s) != nil || !validHash(s.ID) || r.record(s, kind) != k || source != "" && s.Source != source {
 			return ErrCorrupt
+		}
+		if observe != nil {
+			observe(s)
 		}
 		if held {
 			for _, state := range []string{"commits", "rejected"} {
@@ -250,6 +258,15 @@ func (v Entry) isRoot() bool {
 
 // Compare bounded batches so even millions of file names fit a small worker.
 func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, error) {
+	rows, e := r.History(ctx, s.Source, false)
+	if e != nil {
+		return "", e
+	}
+	return r.GuardAgainst(ctx, s, c, rows)
+}
+
+// GuardAgainst uses the exact baseline checked before capture.
+func (r *Repo) GuardAgainst(ctx context.Context, s Snapshot, c config.Source, rows []Snapshot) (string, error) {
 	if s.Count == 0 {
 		return "empty", nil
 	}
@@ -268,9 +285,8 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 	if s.LogicalSize() < config.Bytes(c.Guard.MinSize) {
 		return "min_size", nil
 	}
-	rows, e := r.History(ctx, s.Source, false)
-	if e != nil || len(rows) == 0 {
-		return "", e
+	if len(rows) == 0 {
+		return "", nil
 	}
 	prev := rows[0]
 	if prev.Selection != s.Selection {
@@ -296,7 +312,7 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 		clear(batch)
 		return e
 	}
-	e = r.Each(ctx, prev, func(v Entry, _ io.Reader) error {
+	e := r.Each(ctx, prev, func(v Entry, _ io.Reader) error {
 		if v.isRoot() {
 			return nil
 		}
