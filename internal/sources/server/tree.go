@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
@@ -78,6 +79,10 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	for _, name := range strings.Split(string(b[:n]), "\x00") {
 		if name == "" {
 			continue
+		}
+		// JSON object keys would silently replace invalid bytes with U+FFFD.
+		if !utf8.ValidString(name) {
+			return nil, fmt.Errorf("non-UTF-8 extended attribute name %q on %q", name, path)
 		}
 		size, e := get(path, name, nil)
 		if e != nil {
