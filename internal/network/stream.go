@@ -61,8 +61,6 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 	return check(out, e)
 }
 
-var errUnconfirmed = errors.New("receiver publication unconfirmed")
-
 // Forward waits for a slot and an explicit ready frame before executing
 // either hook. An early result (such as a replay) skips capture entirely.
 func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
@@ -93,7 +91,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		if e = dec.Decode(&reply); e != nil {
 			// The receiver may already have published this occurrence.
 			// A subsequent offer checks history before requesting capture.
-			return repo.Snapshot{}, errors.Join(errUnconfirmed, e)
+			return repo.Snapshot{}, errors.Join(engine.ErrUnconfirmed, e)
 		}
 	}
 	reply, e = check(reply, e)

@@ -101,7 +101,7 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 	if h.app.Config().Sources[reply.Path].Parent != "" {
 		_, e = h.app.RunOccurrence(ctx, reply.Path, reply.ID)
 		switch {
-		case errors.Is(e, state.ErrBusy), errors.Is(e, errUnconfirmed):
+		case errors.Is(e, state.ErrBusy), errors.Is(e, engine.ErrUnconfirmed):
 			return nil // Retry admission on the next poll with the same ID.
 		case errors.Is(e, engine.ErrParentOffline):
 			return e

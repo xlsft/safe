@@ -24,6 +24,10 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
+// ErrUnconfirmed means the sender lost the reply after sending a complete capture.
+// Only the receiver can determine whether the snapshot was published.
+var ErrUnconfirmed = errors.New("receiver publication unconfirmed")
+
 var ErrHeld = errors.New("snapshot on hold")
 var errCleanup = errors.New("cleanup")
 
@@ -108,8 +112,8 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	start := time.Now()
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
-		if errors.Is(err, local.ErrBusy) {
-			// A lock conflict precedes capture and is not a failed backup.
+		if errors.Is(err, local.ErrBusy) || errors.Is(err, ErrUnconfirmed) {
+			// Neither a lock conflict nor a lost reply establishes a terminal result.
 			return
 		}
 		if errors.Is(err, errCleanup) {

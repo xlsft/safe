@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xlsft/safe/event"
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/sources/server"
@@ -238,18 +239,31 @@ func TestLostPublicationResponseReplaysWithoutCapture(t *testing.T) {
 		must(t, err)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
 	})}}
-	a, err := engine.Open(t.Context(), cfg, engine.Options{Forward: func(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
-		return c.Forward(ctx, q, func(add server.Sink) error { captures++; return send(add) })
-	}})
+	var events []event.Event
+	a, err := engine.Open(t.Context(), cfg, engine.Options{
+		OnEvent: func(v event.Event) { events = append(events, v) },
+		Forward: func(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
+			return c.Forward(ctx, q, func(add server.Sink) error { captures++; return send(add) })
+		},
+	})
 	must(t, err)
 	defer a.Close()
 	h := hub{app: a}
 	must(t, h.step(t.Context(), c))
-	if ack != "" {
-		t.Fatal("acknowledged unknown outcome", ack)
+	metrics := func() string {
+		w := httptest.NewRecorder()
+		a.Metrics().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+		return w.Body.String()
+	}
+	if ack != "" || len(events) != 0 || strings.Contains(metrics(), "safe_backup_runs_total") {
+		t.Fatalf("reported unknown outcome: ack=%q events=%v metrics=%s", ack, events, metrics())
 	}
 	must(t, h.step(t.Context(), c))
 	if ack != "completed" || uploads != 2 || captures != 1 {
 		t.Fatal(ack, uploads, captures)
+	}
+	if len(events) != 1 || events[0].Run != id || events[0].Kind != "completed" ||
+		!strings.Contains(metrics(), `safe_backup_runs_total{source="system",result="completed"} 1`) {
+		t.Fatalf("incorrect replay outcome: events=%v metrics=%s", events, metrics())
 	}
 }
