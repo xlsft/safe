@@ -206,6 +206,15 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		if e != nil {
 			return fmt.Errorf("read ACL %q: %w", rel, e)
 		}
+		if st.Nlink > 1 && (info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
+			k := [2]uint64{uint64(st.Dev), st.Ino}
+			if first, ok := links[k]; ok {
+				ent.Kind = "hardlink"
+				ent.Link = first
+				return sink(ent, nil)
+			}
+			links[k] = ent.Path
+		}
 		switch {
 		case info.IsDir():
 			ent.Kind = "dir"
@@ -217,15 +226,6 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			ent.Link = []byte(s)
 			ent.Kind = "symlink"
 		case info.Mode().IsRegular():
-			if st.Nlink > 1 {
-				k := [2]uint64{uint64(st.Dev), st.Ino}
-				if first, ok := links[k]; ok {
-					ent.Kind = "hardlink"
-					ent.Link = first
-					return sink(ent, nil)
-				}
-				links[k] = ent.Path
-			}
 			return captureFile(root, rel, info, ent, sink)
 		default:
 			return fmt.Errorf("unsupported file type: %s", rel)
@@ -374,9 +374,11 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return repo.ErrCorrupt
 			}
 			info, e := r.Lstat(src)
-			if e != nil || !info.Mode().IsRegular() {
+			kind := os.FileMode(v.Mode).Type()
+			if e != nil || (kind != 0 && kind != os.ModeSymlink) || info.Mode().Type() != kind {
 				return repo.ErrCorrupt
 			}
+			// Root.Link uses linkat without following the final symlink.
 			return r.Link(src, name)
 		default:
 			return repo.ErrCorrupt

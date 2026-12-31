@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"strings"
 	"time"
@@ -120,7 +121,7 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 		if w.links == nil {
 			w.links = make(map[[sha256.Size]byte]int64)
 		}
-		w.links[sha256.Sum256(entry.Link)]++
+		w.links[linkKey(entry.Link, fs.FileMode(entry.Mode)&fs.ModeSymlink != 0)]++
 	}
 	w.root.Count++
 	w.root.Bytes += entry.Size
@@ -192,13 +193,22 @@ func (w *Writer) Finish() (Snapshot, error) {
 	return s, nil
 }
 
+// A hard link to a symlink must resolve to the symlink inode itself.
+// NUL cannot occur in a Unix path, so the two keys stay distinct.
+func linkKey(path []byte, symlink bool) [sha256.Size]byte {
+	if symlink {
+		path = append([]byte{0}, path...)
+	}
+	return sha256.Sum256(path)
+}
+
 // Resolve all targets in one pass over manifest metadata. Each skips payloads.
 func (w *Writer) countLinks(s *Snapshot) error {
 	err := w.r.Each(w.ctx, *s, func(v Entry, _ io.Reader) error {
-		if v.Kind != "file" {
+		if v.Kind != "file" && v.Kind != "symlink" {
 			return nil
 		}
-		key := sha256.Sum256(v.Path)
+		key := linkKey(v.Path, v.Kind == "symlink")
 		n := w.links[key]
 		if n == 0 {
 			return nil
