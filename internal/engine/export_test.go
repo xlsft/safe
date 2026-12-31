@@ -105,3 +105,36 @@ func TestExportChecksSelectedPayloads(t *testing.T) {
 	must(t, e)
 	x.Close()
 }
+
+func TestExportReportsOnlySelectedOmissions(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	tree := f.dir + "/tree"
+	must(t, os.Mkdir(tree+"/docs", 0700))
+	must(t, os.WriteFile(tree+"/docs/file", []byte("selected"), 0600))
+	must(t, os.Link(tree+"/docs/file", tree+"/docs/hard"))
+	must(t, os.Symlink("../item", tree+"/docs/link"))
+	must(t, os.Symlink("item", tree+"/outside"))
+	_, e := f.Run(ctx, "web")
+	must(t, e)
+
+	x, e := f.Export(ctx, "web@latest", "/docs")
+	must(t, e)
+	defer x.Close()
+	want := Omissions{Symlinks: 1, Hardlinks: 1}
+	reject(t, x.WriteRange(ctx, nil, 0, x.Size))
+	if x.Omitted != want {
+		t.Fatalf("omissions: got %+v, want %+v", x.Omitted, want)
+	}
+	var buf bytes.Buffer
+	must(t, x.WriteRange(ctx, &buf, 0, x.Size))
+	tr := tar.NewReader(&buf)
+	header, e := tr.Next()
+	must(t, e)
+	if header.Name != "docs/file" {
+		t.Fatal(header.Name)
+	}
+	if _, e = tr.Next(); e != io.EOF || x.Omitted != want {
+		t.Fatalf("unexpected entry or changed counts after streaming: %v, %+v", e, x.Omitted)
+	}
+}

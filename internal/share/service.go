@@ -35,6 +35,7 @@ type Info struct {
 	ID, Source, Snapshot, Path string
 	Expires                    time.Time
 	Size                       int64
+	Omitted                    engine.Omissions
 	Claimed                    bool
 }
 type Issued struct {
@@ -116,7 +117,11 @@ func (s *Service) Issue(ctx context.Context, q Request, owner string, until time
 		return Issued{}, e
 	}
 	tok, code := random(32), random(16)
-	g := &grant{owner: owner, info: Info{ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path, Size: x.Size, Expires: time.Now().UTC().Add(ttl)}, data: x, token: digest(tok), code: digest(code)}
+	info := Info{
+		ID: random(12), Source: src, Snapshot: x.Snapshot.ID, Path: q.Path,
+		Size: x.Size, Omitted: x.Omitted, Expires: time.Now().UTC().Add(ttl),
+	}
+	g := &grant{owner: owner, info: info, data: x, token: digest(tok), code: digest(code)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !until.IsZero() && until.Before(g.info.Expires) {

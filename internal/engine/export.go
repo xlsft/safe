@@ -19,12 +19,18 @@ import (
 	local "github.com/xlsft/safe/internal/state"
 )
 
+// Omissions counts non-directory entries excluded from the selected archive.
+type Omissions struct {
+	Symlinks, Hardlinks, Special int64
+}
+
 // Export pins an immutable snapshot until Close. It never stages an archive.
 type Export struct {
 	repo     *repo.Repo
 	Snapshot repo.Snapshot
 	Path     string
 	Size     int64
+	Omitted  Omissions
 	release  func()
 	once     sync.Once
 }
@@ -62,7 +68,7 @@ func (a *App) Export(ctx context.Context, ref, sub string) (*Export, error) {
 	return x, nil
 }
 func (x *Export) WriteRange(ctx context.Context, w io.Writer, start, length int64) error {
-	if start < 0 || length <= 0 || start >= x.Size || length > x.Size-start {
+	if w == nil || start < 0 || length <= 0 || start >= x.Size || length > x.Size-start {
 		return errors.New("invalid range")
 	}
 	_, e := x.stream(ctx, w, start, start+length)
@@ -131,6 +137,18 @@ func (x *Export) stream(ctx context.Context, w io.Writer, start, end int64) (int
 				return e
 			}
 			return record(stem+".bin", v.Size, rd)
+		case "dir":
+			return nil
+		}
+		if w == nil {
+			switch v.Kind {
+			case "symlink":
+				x.Omitted.Symlinks++
+			case "hardlink":
+				x.Omitted.Hardlinks++
+			default:
+				x.Omitted.Special++
+			}
 		}
 		return nil
 	})
