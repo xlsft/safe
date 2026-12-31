@@ -199,7 +199,7 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 	if e != nil {
 		return s, e
 	}
-	return s, r.put(ctx, r.record(s, kind), b)
+	return s, r.putObject(ctx, r.record(s, kind), b, true)
 }
 func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
 	return r.ReviewGuarded(ctx, source, id, approve, nil)
@@ -242,7 +242,7 @@ func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve boo
 			defer release()
 		}
 		if !approve {
-			return r.put(ctx, r.record(s, "rejected"), []byte(s.ID))
+			return r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
 		}
 		s.Completed = time.Now().UTC()
 		_, e = r.publish(ctx, s, "")

@@ -25,9 +25,8 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
-// ErrUnconfirmed means the sender lost the reply after sending a complete capture.
-// Only the receiver can determine whether the snapshot was published.
-var ErrUnconfirmed = errors.New("receiver publication unconfirmed")
+// ErrUnconfirmed means a final receipt may exist but could not be confirmed.
+var ErrUnconfirmed = repo.ErrUnconfirmed
 
 var ErrHeld = errors.New("snapshot on hold")
 var errCleanup = errors.New("cleanup")

@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -134,4 +137,65 @@ func TestApprovalPinsCurrentPlanAtPublication(t *testing.T) {
 	})
 	f.fault.Store(&check)
 	must(t, f.Review(ctx, "web", held.ID, true))
+}
+
+func TestLostReceiptAckAfterCancellation(t *testing.T) {
+	for _, kind := range []string{"commits", "holds", "unconfirmed"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newArchive(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			u, err := url.Parse(os.Getenv("SAFE_TEST_S3"))
+			must(t, err)
+			proxy := httputil.NewSingleHostReverseProxy(u)
+			path := "/commits/"
+			if kind == "holds" {
+				path = "/holds/"
+				must(t, os.WriteFile(f.dir+"/tree/item", []byte("x"), 0600))
+			}
+			var events []string
+			f.opts.OnEvent = func(ev event.Event) { events = append(events, ev.Kind) }
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.Contains(r.URL.Path, path) {
+					return
+				}
+				if r.Method == "GET" && ctx.Err() != nil && kind == "unconfirmed" {
+					w.WriteHeader(http.StatusForbidden)
+				}
+				if r.Method != "PUT" {
+					return
+				}
+				out := httptest.NewRecorder()
+				proxy.ServeHTTP(out, r)
+				if out.Code != http.StatusOK {
+					t.Errorf("receipt not stored: %d", out.Code)
+				}
+				cancel()
+				w.WriteHeader(http.StatusGatewayTimeout)
+			})
+			f.fault.Store(&h)
+			snap, err := f.Run(ctx, "web")
+			f.fault.Store(nil)
+			switch kind {
+			case "commits":
+				must(t, err)
+				if strings.Join(events, ",") != "completed" {
+					t.Fatal(events)
+				}
+			case "holds":
+				if !errors.Is(err, ErrHeld) || strings.Join(events, ",") != "held" {
+					t.Fatal(events, err)
+				}
+			case "unconfirmed":
+				if !errors.Is(err, ErrUnconfirmed) || len(events) != 0 {
+					t.Fatal(events, err)
+				}
+			}
+			rows, err := f.Snapshots(t.Context(), "archive", kind == "holds")
+			must(t, err)
+			if len(rows) != 1 || rows[0].ID != snap.ID || rows[0].Run != snap.Run {
+				t.Fatal("unexpected stored receipt", rows)
+			}
+		})
+	}
 }
