@@ -2,10 +2,13 @@ package engine
 
 import (
 	"errors"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/event"
 )
 
 func TestReplayAfterReviewOrRetirement(t *testing.T) {
@@ -46,5 +49,38 @@ func TestReplayAfterReviewOrRetirement(t *testing.T) {
 				t.Fatal("replay created a hold")
 			}
 		})
+	}
+}
+
+func TestReplayDoesNotRepeatTerminalEvent(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	var events []string
+	f.opts.OnEvent = func(ev event.Event) { events = append(events, ev.Kind) }
+	done, err := f.Run(ctx, "web")
+	must(t, err)
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("x"), 0600))
+	held, err := f.Run(ctx, "web")
+	if !errors.Is(err, ErrHeld) {
+		t.Fatal(err)
+	}
+	_, err = f.RunOccurrence(ctx, "web", done.Run)
+	must(t, err)
+	_, err = f.RunOccurrence(ctx, "web", held.Run)
+	if !errors.Is(err, ErrHeld) {
+		t.Fatal(err)
+	}
+	must(t, f.Review(ctx, "web", held.ID, false))
+	_, err = f.RunOccurrence(ctx, "web", held.Run)
+	reject(t, err)
+	if strings.Join(events, ",") != "completed,held" {
+		t.Errorf("duplicate terminal events: %v", events)
+	}
+	rr := httptest.NewRecorder()
+	f.Metrics().ServeHTTP(rr, httptest.NewRequest("GET", "/metrics", nil))
+	for _, kind := range []string{"completed", "held"} {
+		if !strings.Contains(rr.Body.String(), "safe_backup_runs_total{source=\"web\",result=\""+kind+"\"} 1\n") {
+			t.Fatalf("replay counted as new run: %s", rr.Body)
+		}
 	}
 }

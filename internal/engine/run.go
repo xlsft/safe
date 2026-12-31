@@ -120,8 +120,12 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
 	start := time.Now()
+	replayed := false
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
+		if replayed {
+			return
+		}
 		if errors.Is(err, local.ErrBusy) || errors.Is(err, ErrUnconfirmed) {
 			// Neither a lock conflict nor a lost reply establishes a terminal result.
 			return
@@ -171,6 +175,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	}
 	previous, e := r.Outcome(ctx, name, run)
 	if !errors.Is(e, repo.ErrMissing) {
+		replayed = previous.ID != ""
 		if e == nil && previous.Reason != "" {
 			e = ErrHeld
 		}
