@@ -33,6 +33,14 @@ func check(out Reply, e error) (Reply, error) {
 	switch out.Error {
 	case "":
 		return out, nil
+	case "unconfirmed":
+		return out, engine.ErrUnconfirmed
+	case "missing":
+		return out, repo.ErrMissing
+	case "rejected":
+		return out, repo.ErrRejected
+	case "retired":
+		return out, repo.ErrRetired
 	case "busy":
 		return out, state.ErrBusy
 	case "held":
@@ -67,7 +75,9 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 	in, out := io.Pipe()
 	defer out.Close()
 	action := "upload"
-	if ctx.Value(commandKey{}) != nil {
+	if q.Probe {
+		action = "probe"
+	} else if ctx.Value(commandKey{}) != nil {
 		action = "command"
 	}
 	res, e := c.request(ctx, Request{Action: action, Offer: &q}, in)
@@ -81,6 +91,9 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
 	if reply.Ready {
+		if q.Probe {
+			return repo.Snapshot{}, repo.ErrCorrupt
+		}
 		if _, e = io.WriteString(out, "SAFE1"); e == nil {
 			e = send(func(v repo.Entry, r io.Reader) error { return server.WriteEntry(out, v, r) })
 		}
@@ -151,6 +164,22 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, c
 			return add(v, r)
 		})
 	})
+	if errors.Is(e, engine.ErrUnconfirmed) {
+		return Reply{Error: "unconfirmed"}, nil
+	}
+	if q.Probe {
+		// Only a receipt lookup can establish an absent or retired run.
+		// Keep transport, policy and storage errors distinguishable.
+		switch {
+		case errors.Is(e, repo.ErrMissing):
+			return Reply{Error: "missing"}, nil
+		case errors.Is(e, repo.ErrRejected):
+			return Reply{Error: "rejected", Snapshot: &snap}, nil
+		case errors.Is(e, repo.ErrRetired):
+			return Reply{Error: "retired", Snapshot: &snap}, nil
+		}
+		return Reply{Snapshot: &snap}, e
+	}
 	// The registry and receiver share a process. Record a published result
 	// before sending it so a lost response cannot turn it into a failure.
 	// If this write fails, the sender acknowledgement or replay can repair it.

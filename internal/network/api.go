@@ -348,7 +348,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stop()
 	var out Reply
-	if (q.Action == "upload" || q.Action == "command") && m.Role == "node" && q.Offer != nil && r.ProtoMajor == 2 {
+	if (q.Action == "upload" || q.Action == "command" || q.Action == "probe") && m.Role == "node" && q.Offer != nil && r.ProtoMajor == 2 {
+		q.Offer.Probe = q.Action == "probe"
 		out, e = h.upload(ctx, id, m, *q.Offer, q.Action == "command", w, r.Body)
 	} else {
 		out, e = h.operate(ctx, id, m, q, w)
