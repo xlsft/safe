@@ -132,15 +132,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.metrics.run(name, snap, err, start)
-		kind := "completed"
-		if err != nil {
-			kind = "failed"
-		}
-		if errors.Is(err, ErrHeld) {
-			kind = "held"
-		}
-		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
+		a.terminal(name, s.To, run, snap, err, start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -255,6 +247,18 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
 	return snap, nil
 }
+func (a *App) terminal(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+	a.metrics.run(name, snap, err, start)
+	kind := "completed"
+	if err != nil {
+		kind = "failed"
+	}
+	if errors.Is(err, ErrHeld) {
+		kind = "held"
+	}
+	a.emit(event.Event{Source: name, Store: store, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
+}
+
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
 	v := *s.Server
 	// Reject a known private root before hooks. Resolve mount and link

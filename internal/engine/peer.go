@@ -23,6 +23,7 @@ import (
 // Offer carries only the selection fingerprint and retention settings.
 // Paths, login details and hook commands never leave the sender's plan.
 type Offer struct {
+	Probe                                        bool
 	Source, Target, Run, Kind, Selection, Prefix string
 	Tags                                         int
 	Keep                                         map[string]int
@@ -35,15 +36,20 @@ var ErrParentOffline = errors.New("parent unavailable")
 
 type Forward func(context.Context, Offer, Capture) (repo.Snapshot, error)
 
-func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
-	if a.opts.Forward == nil {
-		return repo.Snapshot{}, errors.New("parent route needs a connected Safe service")
-	}
+func offer(name, run string, s config.Source) Offer {
 	q := Offer{Source: name, Target: s.Parent, Run: run, Kind: "server", Selection: selection(s), Tags: s.Tags, Guard: s.Guard, Keep: s.Keep}
 	if s.S3 != nil {
 		q.Kind = "s3"
 		q.Prefix = s.S3.Prefix
 	}
+	return q
+}
+
+func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
+	if a.opts.Forward == nil {
+		return repo.Snapshot{}, errors.New("parent route needs a connected Safe service")
+	}
+	q := offer(name, run, s)
 	return a.opts.Forward(ctx, q, func(add server.Sink) error {
 		wait := a.wait(limiter(s.Limits.Bandwidth))
 		if s.S3 != nil {
@@ -112,6 +118,15 @@ func (a *App) Receive(ctx context.Context, node, owner string, q Offer, capture 
 	}
 	p := policy{owner, v.To, q.Target, q.Tags, q.Keep, q.Guard}
 	path := policyPath(c, name)
+	if q.Probe {
+		// A read must never create or replace the source's policy.
+		raw, err := secret.File(path, true)
+		var saved policy
+		if err != nil || json.Unmarshal(raw, &saved) != nil || !reflect.DeepEqual(saved, p) {
+			return repo.Snapshot{}, errors.New("receiver policy or node identity changed")
+		}
+		return a.lookupReceipt(ctx, c, name, q.Run, p.source(c))
+	}
 	b, _ := json.Marshal(p)
 	if err := state.Write(c, path, b, true); err != nil {
 		old, e := secret.File(path, true)

@@ -1,0 +1,87 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/state"
+	"github.com/xlsft/safe/internal/transport/s3client"
+)
+
+// Probe checks a journaled Run without starting a capture, even if the receiver
+// has no receipt. A failed read is not evidence that publication failed.
+func (a *App) Probe(ctx context.Context, name, run string) (repo.Snapshot, error) {
+	c := a.Config()
+	s, ok := c.Sources[name]
+	if !ok || !runID.MatchString(run) {
+		return repo.Snapshot{}, ErrUnconfirmed
+	}
+	snap, err := a.lookupReceipt(ctx, c, name, run, s)
+	switch {
+	case err == nil, errors.Is(err, ErrHeld):
+		if snap.Run != run {
+			return repo.Snapshot{}, ErrUnconfirmed
+		}
+	case errors.Is(err, repo.ErrMissing), errors.Is(err, repo.ErrRejected), errors.Is(err, repo.ErrRetired):
+	default:
+		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, err)
+	}
+	return snap, err
+}
+
+// ResolveOccurrence reports the first terminal outcome after ErrUnconfirmed.
+// Ordinary replays and review checks use Probe, which never emits events.
+func (a *App) ResolveOccurrence(ctx context.Context, name, run string) (repo.Snapshot, error) {
+	start := time.Now()
+	snap, err := a.Probe(ctx, name, run)
+	if !errors.Is(err, ErrUnconfirmed) {
+		a.terminal(name, a.Config().Sources[name].To, run, snap, err, start)
+	}
+	return snap, err
+}
+
+func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
+	if err := a.acquireWorker(ctx); err != nil {
+		return repo.Snapshot{}, err
+	}
+	defer func() { <-a.available }()
+	timeout, _ := time.ParseDuration(s.Limits.Timeout)
+	ctx, cancel := context.WithTimeout(s3client.WithRetries(ctx, *s.Limits.Retries), timeout)
+	defer cancel()
+	stop := context.AfterFunc(a.life, cancel)
+	defer stop()
+	if s.Parent != "" {
+		if a.opts.Forward == nil {
+			return repo.Snapshot{}, ErrUnconfirmed
+		}
+		q := offer(name, run, s)
+		q.Probe = true
+		return a.opts.Forward(ctx, q, nil)
+	}
+	unlock, err := state.Lock(c.Runtime.State, "store-"+s.To, false)
+	if err != nil {
+		return repo.Snapshot{}, err
+	}
+	defer unlock()
+	release, err := state.Lock(c.Runtime.State, "run-"+name, true)
+	if err != nil {
+		return repo.Snapshot{}, err
+	}
+	defer release()
+	r, err := a.repository(ctx, c, s.To, limiter(s.Limits.Bandwidth))
+	if err != nil {
+		// A missing store descriptor must not be interpreted as a missing run.
+		return repo.Snapshot{}, ErrUnconfirmed
+	}
+	snap, err := r.Outcome(ctx, name, run)
+	if err == nil && snap.Reason != "" {
+		return snap, ErrHeld
+	}
+	if err == nil || errors.Is(err, repo.ErrRejected) || errors.Is(err, repo.ErrRetired) {
+		a.refreshSource(ctx, r, name)
+	}
+	return snap, err
+}
