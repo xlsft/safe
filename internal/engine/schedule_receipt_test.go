@@ -192,3 +192,35 @@ func TestReviewOnlyClosesMatchingMiss(t *testing.T) {
 		t.Fatal(tick, events)
 	}
 }
+
+func TestLegacyJournalOnlyReconcilesLatestMiss(t *testing.T) {
+	for _, elapsed := range []time.Duration{time.Hour, 2 * time.Hour} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			c := senderSchedule(t, "1h")
+			synctest.Test(t, func(t *testing.T) {
+				rule := c.Sources["system"].Schedule
+				start := time.Now().Add(-elapsed + 10*time.Second)
+				tick, err := schedule.Load(c, "run-system", rule, start)
+				must(t, err)
+				tick.Due = start
+				id := tick.ID()
+				tick.Next, tick.Due, tick.Missed = start.Add(elapsed), time.Time{}, start
+				must(t, tick.Save(c))
+				a, err := Open(t.Context(), c, Options{Forward: func(_ context.Context, q Offer, _ Capture) (repo.Snapshot, error) {
+					if !q.Probe || q.Run != id || elapsed != time.Hour {
+						t.Error("checked stale Run", q)
+					}
+					return repo.Snapshot{Root: repo.Root{Run: id}, Completed: start.Add(5 * time.Second)}, nil
+				}})
+				must(t, err)
+				defer a.Close()
+				serveFor(t, a, 2*time.Second)
+				saved, err := schedule.Load(c, "run-system", rule, time.Now())
+				must(t, err)
+				if saved.Alert != (elapsed > time.Hour) || saved.Missed.IsZero() != (elapsed == time.Hour) {
+					t.Fatal(saved)
+				}
+			})
+		})
+	}
+}

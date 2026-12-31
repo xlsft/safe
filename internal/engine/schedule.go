@@ -199,11 +199,14 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				resuming[k] = !t.Due.IsZero()
 				delete(reviewAt, k)
 				// Older journals only recorded the first missed occurrence.
+				// Only use its receipt if no later interval was also missed.
 				if strings.HasPrefix(k, "run-") && t.LastAttempt == "" && !t.Missed.IsZero() && t.Due.IsZero() {
 					last := *t
-					last.Due = t.Missed
-					t.LastAttempt = last.ID()
-					t.ReviewRun = t.LastAttempt
+					last.Next, last.Due = t.Missed, t.Missed
+					if last.Advance(s, t.Missed.In(loc)) == nil && last.Next.Equal(t.Next) {
+						t.LastAttempt = last.ID()
+						t.ReviewRun = t.LastAttempt
+					}
 				}
 				delete(retryAt, k)
 			}
