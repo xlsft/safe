@@ -9,7 +9,7 @@ import (
 
 func TestChain(t *testing.T) {
 	d := t.TempDir()
-	c := Chain{d + "/bundle", d + "/key"}
+	c := Chain{File: d + "/bundle", Key: d + "/key"}
 	if e := c.Init(); e != nil {
 		t.Fatal(e)
 	}

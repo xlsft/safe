@@ -69,8 +69,8 @@ func (c *Config) Validate() error {
 	if Inside(r.State, r.Cache) || Inside(r.Cache, r.State) {
 		return fmt.Errorf("runtime: overlapping state and cache")
 	}
-	if c.Keychain.File == c.Keychain.Identity || Inside(c.Keychain.Identity, r.State) || Inside(c.Keychain.Identity, r.Cache) {
-		return fmt.Errorf("keychain.identity: place unlock identity outside state and cache")
+	if err := r.CheckKeychain(c.Keychain.File, c.Keychain.Identity); err != nil {
+		return err
 	}
 	if Bytes(c.Limits.Disk.Max) <= 0 || Bytes(c.Limits.Disk.Reserve) <= 0 || Bytes(c.Limits.Bandwidth) < 0 {
 		return fmt.Errorf("limits: invalid size")
