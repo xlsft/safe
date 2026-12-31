@@ -49,7 +49,7 @@ func Identity(b []byte) (*age.X25519Identity, error) {
 	}
 	return v, nil
 }
-func Public(path string) (age.Recipient, error) {
+func Public(path string) (*age.X25519Recipient, error) {
 	b, e := File(path, false)
 	if e != nil {
 		return nil, e

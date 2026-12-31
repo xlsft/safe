@@ -38,6 +38,12 @@ recovery:
 3. Export a versioned bundle on initialization and after config, keychain or repository identity changes. Include resolved configuration and includes, store descriptors, profile names, required external dependencies, trusted host fingerprints and optional secret entries. Encrypt before upload. Require an acknowledged bundle before activating changed credentials. Keep the previous generation. An outage leaves the previous plan in effect and triggers an alarm.
 4. Public-key encryption alone cannot establish who produced a bundle. Record a trusted generation ID and digest independently, for example through an operator-controlled offline export. Treat unverified newer bundles as untrusted input. Never execute restored hooks or enable sharing automatically.
 
+### Recipient compatibility
+
+Safe records the working and optional recovery recipients inside each new encrypted repository key envelope. Export checks every store before uploading. It refuses a working key, a newly added recipient, or a replacement recipient. Restore the original recipient file to undo an accidental change. Safe has no in-place rewrap command.
+
+Repositories created by v0.1.0 and v0.2.0 lack this record. Existing backups and bundles remain readable with the original identities. New exports fail closed, including automatic exports at scheduler startup and reload. Keep old keys, plans and pinned bundles. To continue scheduling without new recovery bundles, explicitly remove the recovery policy and preserve the working identity and configuration independently. To enable verified recipient checks, initialize fresh store prefixes with recovery configured and test both recovery paths before retiring any old material. Retained backups still require their original keys.
+
 ### On a clean machine
 
 1. Use the offline S3 access method. Retrieve the pinned key envelope and verify the store descriptor against the external record. Open it with the offline identity on a trusted recovery machine. The private key stays off the replacement worker.

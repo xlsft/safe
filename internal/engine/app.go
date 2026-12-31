@@ -141,13 +141,13 @@ func (a *App) Init(ctx context.Context, name string) error {
 	if e != nil {
 		return e
 	}
-	recipients := []age.Recipient{id.Recipient()}
+	recipients := []*age.X25519Recipient{id.Recipient()}
 	if c.Recovery != nil {
 		v, e := secret.Public(c.Recovery.Recipient)
 		if e != nil {
 			return e
 		}
-		if v.(*age.X25519Recipient).String() == id.Recipient().String() {
+		if v.String() == id.Recipient().String() {
 			return errors.New("use independent recovery identity")
 		}
 		recipients = append(recipients, v)
@@ -195,9 +195,19 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 		}
 	}
 	for k := range c.Stores {
-		r, e := a.repository(ctx, c, k, nil)
+		client, id, e := a.store(ctx, c, k, nil)
 		if e != nil {
 			return "", e
+		}
+		if id.Recipient().String() == target.String() {
+			return "", fmt.Errorf("store %q: use independent recovery identity", k)
+		}
+		r, e := repo.Open(ctx, client, c.Stores[k], id)
+		if e != nil {
+			return "", fmt.Errorf("store %q: %w", k, e)
+		}
+		if e = r.CheckRecovery(target); e != nil {
+			return "", fmt.Errorf("store %q (%s): %w", k, r.ID, e)
 		}
 		bundle.Stores[k] = r.ID
 	}

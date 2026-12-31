@@ -269,3 +269,45 @@ func TestNetworkRecoveryIsOffline(t *testing.T) {
 	_, e = networkInventory(c)
 	reject(t, e)
 }
+
+func TestRecoveryRecipientBinding(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	replacement, e := age.GenerateX25519Identity()
+	must(t, e)
+	var writes atomic.Int32
+	count := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/recovery/") {
+			writes.Add(1)
+		}
+	})
+	f.fault.Store(&count)
+	for _, tc := range []struct {
+		id   *age.X25519Identity
+		want string
+	}{{f.online, "independent recovery identity"}, {replacement, "recipient changed"}} {
+		must(t, os.WriteFile(c.Recovery.Recipient, []byte(tc.id.Recipient().String()), 0600))
+		key, e := f.ExportRecovery(ctx)
+		if e == nil || !strings.Contains(e.Error(), tc.want) || key != "" {
+			t.Fatalf("unexpected export %q: %v", key, e)
+		}
+	}
+	must(t, os.WriteFile(c.Recovery.Recipient, []byte(f.offline.Recipient().String()), 0600))
+	must(t, os.WriteFile(f.dir+"/key", []byte(f.offline.String()), 0600))
+	_, e = f.ExportRecovery(ctx)
+	reject(t, e)
+	must(t, os.WriteFile(f.dir+"/key", []byte(f.online.String()), 0600))
+	// An extra store with no offline recipient must block the whole export.
+	st := c.Stores["archive"]
+	st.S3.Prefix = "extra/"
+	c.Stores["extra"] = st
+	b, id, e := f.store(ctx, c, "extra", nil)
+	must(t, e)
+	must(t, repository.Init(ctx, b, st, id.Recipient()))
+	if _, e = f.ExportRecovery(ctx); e == nil || !strings.Contains(e.Error(), "without recovery") || writes.Load() != 0 {
+		t.Fatalf("unexpected export for unbound store: %v, writes=%d", e, writes.Load())
+	}
+	delete(c.Stores, "extra")
+	_, e = f.ExportRecovery(ctx)
+	must(t, e)
+}

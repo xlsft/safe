@@ -3,6 +3,7 @@ package repository
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/xlsft/safe/config"
+	"github.com/xlsft/safe/internal/secret"
 )
 
 type memory map[string][]byte
@@ -56,6 +58,8 @@ func TestRecovery(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	failed(t, r.CheckRecovery(a.Recipient()))
+	must(t, r.CheckRecovery(b.Recipient()))
 	payload := bytes.Repeat([]byte("data"), 600000)
 	capture := func(name string) Snapshot {
 		w := r.Begin(ctx, "web", "server", "selection", Nonce())
@@ -113,5 +117,37 @@ func TestRecovery(t *testing.T) {
 	}
 	if !errors.Is(r.Check(ctx, s, 0, 1), ErrCorrupt) {
 		t.Fatal("corruption accepted")
+	}
+}
+
+func TestLegacyEnvelopeAllowsRestoreButCannotConfirmRecipient(t *testing.T) {
+	ctx := t.Context()
+	a, e := age.GenerateX25519Identity()
+	must(t, e)
+	b, e := age.GenerateX25519Identity()
+	must(t, e)
+	var c config.Store
+	c.Repository.Block = "1MiB"
+	// The v0.1 and v0.2 envelope format did not identify its recipients.
+	k := struct {
+		ID                  string
+		Encryption, Content []byte
+	}{Nonce(), make([]byte, 32), make([]byte, 32)}
+	raw, e := json.Marshal(k)
+	must(t, e)
+	sealed, e := secret.Seal(raw, a.Recipient(), b.Recipient())
+	must(t, e)
+	d := descriptor{1, k.ID, c.Repository.Deduplication, hash(sealed)}
+	data, e := json.Marshal(d)
+	must(t, e)
+	m := memory{descriptorPath: data, "v1/keys/" + d.Envelope + ".age": sealed}
+	writer, e := Open(ctx, m, c, a)
+	must(t, e)
+	s := publish(t, writer, capture(t, writer, "web", "file"), "")
+	reader, e := Open(ctx, m, c, b)
+	must(t, e)
+	must(t, reader.Check(ctx, s, 0, 1))
+	if e = writer.CheckRecovery(b.Recipient()); e == nil || !strings.Contains(e.Error(), "legacy") {
+		t.Fatalf("expected unverified legacy recipient, got %v", e)
 	}
 }
