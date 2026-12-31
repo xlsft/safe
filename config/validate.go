@@ -22,6 +22,10 @@ func validURL(s string) bool {
 	}
 	return true
 }
+func validRetries(n *int) bool {
+	return n != nil && *n >= 0 && *n <= 10
+}
+
 func (c *Config) Validate() error {
 	routes := map[string]bool{}
 	if n := c.Node; n != nil {
@@ -70,6 +74,9 @@ func (c *Config) Validate() error {
 	}
 	if Bytes(c.Limits.Disk.Max) <= 0 || Bytes(c.Limits.Disk.Reserve) <= 0 || Bytes(c.Limits.Bandwidth) < 0 {
 		return fmt.Errorf("limits: invalid size")
+	}
+	if !validRetries(c.Limits.Retries) {
+		return fmt.Errorf("limits.retries: expected a count from 0 to 10")
 	}
 	if _, e := time.ParseDuration(c.Limits.Timeout); e != nil {
 		return fmt.Errorf("limits.timeout: invalid duration")
@@ -137,6 +144,9 @@ func (c *Config) Validate() error {
 		}
 		if _, e := s.Schedule.Next(now); e != nil {
 			return f("schedule", e.Error())
+		}
+		if !validRetries(s.Limits.Retries) {
+			return f("limits.retries", "expected a count from 0 to 10")
 		}
 		if _, e := time.ParseDuration(s.Limits.Timeout); e != nil || Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
 			return f("limits", "invalid duration or size")
