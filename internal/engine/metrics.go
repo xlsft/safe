@@ -50,6 +50,12 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 		}
 	}
 }
+
+// RecordClaimLimit counts throttled download claims without exposing grant or client IDs.
+func (a *App) RecordClaimLimit() {
+	a.metrics.record("safe_share_claim_rate_limited_total", 1, true)
+}
+
 func (a *App) Metrics() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/metrics" {

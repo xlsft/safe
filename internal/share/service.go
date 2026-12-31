@@ -25,7 +25,12 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const cookiePrefix = "__Host-safe-"
+const (
+	cookiePrefix = "__Host-safe-"
+	maxGrants    = 128
+	claimRate    = 3
+	claimBurst   = 12
+)
 
 type Request struct {
 	Action, Ref, Path, TTL, ID string
@@ -53,16 +58,22 @@ type grant struct {
 	data                 stream
 	cancel               context.CancelFunc
 	revoked              bool
+	attempts             *rate.Limiter
 }
 type Service struct {
-	App      *engine.App
-	mu       sync.Mutex
-	grants   map[string]*grant
-	attempts *rate.Limiter
+	App         *engine.App
+	mu          sync.Mutex
+	grants      map[string]*grant
+	overall     *rate.Limiter
+	clients     map[string]*rate.Limiter
+	nextCleanup time.Time
 }
 
 func New(a *engine.App) *Service {
-	return &Service{App: a, grants: map[string]*grant{}, attempts: rate.NewLimiter(3, 12)}
+	return &Service{
+		App: a, grants: map[string]*grant{}, clients: map[string]*rate.Limiter{},
+		overall: rate.NewLimiter(maxGrants*claimRate, maxGrants*claimBurst),
+	}
 }
 func random(n int) string {
 	b := make([]byte, n)
@@ -127,7 +138,7 @@ func (s *Service) Issue(ctx context.Context, q Request, owner string, until time
 	if !until.IsZero() && until.Before(g.info.Expires) {
 		g.info.Expires = until
 	}
-	if ctx.Err() != nil || !s.allowed(g) || len(s.grants) >= 128 {
+	if ctx.Err() != nil || !s.allowed(g) || len(s.grants) >= maxGrants {
 		x.Close()
 		return Issued{}, errors.New("grant unavailable")
 	}
@@ -212,10 +223,28 @@ func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func deny(w http.ResponseWriter) { http.Error(w, "Unavailable", http.StatusForbidden) }
+func (s *Service) limited(w http.ResponseWriter) {
+	s.App.RecordClaimLimit()
+	deny(w)
+}
+
+func claimClient(r *http.Request) string {
+	if _, ok := r.Context().Value(http.LocalAddrContextKey).(*net.UnixAddr); ok {
+		// Only the private gateway socket can supply this header.
+		return r.Header.Get("X-Forwarded-For")
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return host
+}
+
 func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 	p := s.App.Config().Share
-	if p == nil || r.Header.Get("Origin") != p.URL || !s.attempts.Allow() {
+	if p == nil || r.Header.Get("Origin") != p.URL {
 		deny(w)
+		return
+	}
+	if !s.overall.Allow() {
+		s.limited(w)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
@@ -226,8 +255,35 @@ func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 	a, b := digest(r.PostForm.Get("token")), digest(r.PostForm.Get("code"))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The aggregate limiter bounds new entries between cleanups. Charge
+	// client budgets only for failures, since proxies can share an address.
+	now := time.Now()
+	if !now.Before(s.nextCleanup) {
+		for ip, l := range s.clients {
+			if l.TokensAt(now) >= claimBurst {
+				delete(s.clients, ip)
+			}
+		}
+		s.nextCleanup = now.Add(time.Second)
+	}
+	ip := claimClient(r)
+	client := s.clients[ip]
+	if client != nil && client.TokensAt(now) < 1 {
+		s.limited(w)
+		return
+	}
 	for _, g := range s.grants {
-		if !g.info.Claimed && same(a, g.token) && same(b, g.code) && s.allowed(g) {
+		if g.info.Claimed || !same(a, g.token) {
+			continue
+		}
+		if g.attempts == nil {
+			g.attempts = rate.NewLimiter(claimRate, claimBurst)
+		}
+		if !g.attempts.Allow() {
+			s.limited(w)
+			return
+		}
+		if same(b, g.code) && s.allowed(g) {
 			v := random(32)
 			g.session = digest(v)
 			g.info.Claimed = true
@@ -236,6 +292,11 @@ func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if client == nil {
+		client = rate.NewLimiter(claimRate, claimBurst)
+		s.clients[ip] = client
+	}
+	client.Allow()
 	deny(w)
 }
 func parseRange(header string, size int64) (int64, int64, error) {

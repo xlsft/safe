@@ -12,6 +12,8 @@ func Gateway(socket string) http.Handler {
 		p.Out.URL.Scheme = "http"
 		p.Out.URL.Host = "safe"
 		p.Out.Host = "safe"
+		// Rewrite receives a clean header map without inbound forwarding headers.
+		p.SetXForwarded()
 	}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxy.ServeHTTP(&gatewayWriter{ResponseWriter: w}, r)
