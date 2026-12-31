@@ -73,13 +73,6 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if e := checkJournalPath(c, path); e != nil {
 		return e
 	}
-	if e := prepareVerification(path); e != nil {
-		return e
-	}
-	marker := verificationBase(path) + ".failed"
-	if e := checkJournalPath(c, marker); e != nil {
-		return e
-	}
 	if b, e := secret.File(path, true); e == nil {
 		if json.Unmarshal(b, &state) != nil {
 			return errors.New("invalid verification journal")
@@ -93,16 +86,20 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		state.Failed = true
 	}
-	// A crash can leave both the failed cursor and its replacement.
-	if b, err := secret.File(marker, true); err == nil {
-		var old verification
-		if json.Unmarshal(b, &old) != nil || old.ID == "" {
-			return errors.New("invalid verification fallback")
+	// The cursor lives outside the page directory. Invalidate it even
+	// when the directory itself is unavailable or its permissions changed.
+	marker := verificationBase(path) + ".failed"
+	hasMarker, err := verificationFallback(c, path, marker)
+	if err != nil {
+		if state.ID != "" && !state.Failed {
+			state.Failed = true
+			if saveErr := state.save(c, path); saveErr != nil {
+				return errors.Join(err, saveErr, os.Remove(path))
+			}
 		}
-		state.Failed = true
-	} else if !os.IsNotExist(err) {
 		return err
 	}
+	state.Failed = state.Failed || hasMarker
 	// Reclaim abandoned writes before reserving space even for the failure flag.
 	cleanupErr := reclaimPages(c, path, state.Generation)
 	failed = state.Failed
@@ -123,8 +120,8 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		return e
 	}
-	if failed {
-		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+	if hasMarker {
+		if err := os.Remove(marker); err != nil {
 			return err
 		}
 	}
@@ -209,6 +206,12 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if apply {
 		if maintenance == (config.Secret{}) || maintenance == store.S3.Credentials {
 			return nil, errors.New("separate maintenance credentials required")
+		}
+		if err := checkJournalPath(c, path); err != nil {
+			return nil, err
+		}
+		if err := prepareVerification(path); err != nil {
+			return nil, err
 		}
 		if _, err := os.Lstat(verificationBase(path) + ".failed"); !os.IsNotExist(err) {
 			return nil, errors.New("resolve verification failure before pruning")

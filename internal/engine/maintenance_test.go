@@ -232,3 +232,34 @@ func TestPartialVerificationWriteFailureRequiresFullScan(t *testing.T) {
 	_, err = f.Prune(ctx, "archive", key, true)
 	must(t, err)
 }
+
+func TestVerificationDirectoryErrorRevokesPrune(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	_, err := f.Run(ctx, "web")
+	must(t, err)
+	must(t, os.WriteFile(f.dir+"/tree/item", []byte("new"), 0600))
+	_, err = f.Run(ctx, "web")
+	must(t, err)
+	must(t, f.Verify(ctx, "archive", true))
+	dir := c.Runtime.State + "/.safe-verify"
+	prune := func() error {
+		_, err := f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
+		return err
+	}
+	must(t, os.Chmod(dir, 0755))
+	reject(t, prune())
+	reject(t, f.Verify(ctx, "archive", true))
+	must(t, os.Chmod(dir, 0700))
+	reject(t, prune())
+	must(t, f.Verify(ctx, "archive", false))
+	must(t, f.Verify(ctx, "archive", false))
+	reject(t, prune())
+	rows, err := f.Snapshots(ctx, "archive", false)
+	must(t, err)
+	if len(rows) != 2 {
+		t.Fatal("premature retirement")
+	}
+	must(t, f.Verify(ctx, "archive", true))
+	must(t, prune())
+}
