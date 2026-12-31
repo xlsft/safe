@@ -152,6 +152,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if command == "gateway" {
 		return gateway(ctx, *socket, *listen)
 	}
+	if command == "validate" && len(pos) != 0 {
+		return errors.New("validate takes no positional arguments, use -c PATH to select a YAML file")
+	}
 	load := config.Load
 	switch command {
 	case "recover", "restore", "snapshots", "verify", "keychain", "init":

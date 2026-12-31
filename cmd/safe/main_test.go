@@ -80,6 +80,11 @@ sources: {test: {server: {local: true}, to: test, schedule: {every: 1h}}}
 	if !bytes.Contains(invoke(t, "validate"), []byte("sources")) {
 		t.Fatal("missing source count")
 	}
+	must(t, os.WriteFile("broken.yaml", []byte("stores: ["), 0600))
+	rejected(t, "validate", "broken.yaml")
+	rejected(t, "validate", "-c", "safe.yaml", "extra.yaml")
+	rejected(t, "validate", "-c", "broken.yaml")
+	invoke(t, "validate", "-c", "safe.yaml")
 	rejected(t, "unknown")
 	rejected(t, "keychain", "list")
 	rejected(t, "keychain", "other")
