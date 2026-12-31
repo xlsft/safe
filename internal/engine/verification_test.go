@@ -124,7 +124,7 @@ func TestInterruptedVerificationPagePublication(t *testing.T) {
 	}
 	current.Generation = "../invalid"
 	reject(t, current.eachPage(path, func([]repo.Snapshot) error { return nil }))
-	reject(t, reclaimPages(path+"/absent", ""))
+	reject(t, reclaimPages(c, path+"/absent", ""))
 }
 
 func TestFullVerifyDropsLegacyRowsBeforeReservingScratch(t *testing.T) {
@@ -142,4 +142,56 @@ func TestFullVerifyDropsLegacyRowsBeforeReservingScratch(t *testing.T) {
 	if len(data) > 1024 {
 		t.Fatal("inline inventory retained after full verification")
 	}
+}
+
+func TestVerificationPreservesPrivateFiles(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	path := c.Runtime.State + "/verify-archive.json"
+	marker := verificationBase(path) + ".failed"
+	page := verification{Generation: strings.Repeat("a", 32)}.pagePath(path, 0)
+	old := c.Keychain.File
+	for _, name := range []string{path + ".failed", path + ".page-" + strings.Repeat("a", 32) + "-0"} {
+		okFile := []byte("unrelated")
+		must(t, os.WriteFile(name, okFile, 0600))
+		c.Keychain.File = name
+		must(t, f.Verify(ctx, "archive", true))
+		b, e := os.ReadFile(name)
+		must(t, e)
+		if string(b) != string(okFile) {
+			t.Fatal("changed unrelated file")
+		}
+	}
+	for _, name := range []string{path, marker, page} {
+		for _, alias := range []bool{false, true} {
+			c.Keychain.File = name
+			must(t, os.WriteFile(name, []byte(`{"ID":"test"}`), 0600))
+			if alias {
+				c.Keychain.File = f.dir + "/alias"
+				must(t, os.Symlink(name, c.Keychain.File))
+			}
+			reject(t, f.Verify(ctx, "archive", true))
+			b, e := os.ReadFile(name)
+			must(t, e)
+			if string(b) != `{"ID":"test"}` {
+				t.Fatal("changed private file", name)
+			}
+			if alias {
+				must(t, os.Remove(c.Keychain.File))
+			}
+			must(t, os.Remove(name))
+		}
+	}
+	c.Keychain.File = old
+	must(t, os.WriteFile(marker, []byte("unrelated"), 0600))
+	reject(t, f.Verify(ctx, "archive", true))
+	must(t, os.Remove(marker))
+	must(t, f.Verify(ctx, "archive", true))
+}
+
+func TestVerificationRejectsRedirectedPageDirectory(t *testing.T) {
+	f := newArchive(t)
+	dir := f.Config().Runtime.State + "/.safe-verify"
+	must(t, os.Symlink(t.TempDir(), dir))
+	reject(t, f.Verify(t.Context(), "archive", true))
 }

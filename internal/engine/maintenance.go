@@ -70,14 +70,21 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 			terminal = "verify_recovered"
 		}
 	}()
+	if e := checkJournalPath(c, path); e != nil {
+		return e
+	}
+	if e := prepareVerification(path); e != nil {
+		return e
+	}
+	marker := verificationBase(path) + ".failed"
+	if e := checkJournalPath(c, marker); e != nil {
+		return e
+	}
 	if b, e := secret.File(path, true); e == nil {
 		if json.Unmarshal(b, &state) != nil {
 			return errors.New("invalid verification journal")
 		}
-	} else if os.IsNotExist(e) {
-		_, e = os.Lstat(path + ".failed")
-		state.Failed = !os.IsNotExist(e)
-	} else {
+	} else if !os.IsNotExist(e) {
 		// Older versions could write a journal too large to reopen.
 		// Only a fresh full scan can replace such a private journal.
 		info, statErr := os.Lstat(path)
@@ -86,8 +93,18 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		state.Failed = true
 	}
+	// A crash can leave both the failed cursor and its replacement.
+	if b, err := secret.File(marker, true); err == nil {
+		var old verification
+		if json.Unmarshal(b, &old) != nil || old.ID == "" {
+			return errors.New("invalid verification fallback")
+		}
+		state.Failed = true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	// Reclaim abandoned writes before reserving space even for the failure flag.
-	cleanupErr := reclaimPages(path, state.Generation)
+	cleanupErr := reclaimPages(c, path, state.Generation)
 	failed = state.Failed
 	// A full check never resumes inline rows. Do not re-encode an older
 	// inventory merely to set the failure flag: it may exceed today's budget.
@@ -100,14 +117,16 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		if !failed && state.ID != "" {
 			// Rename needs no second copy of the journal. Its presence
 			// preserves the full-check requirement across restarts.
-			if moveErr := os.Rename(path, path+".failed"); moveErr != nil {
+			if moveErr := os.Rename(path, marker); moveErr != nil {
 				return errors.Join(e, moveErr, os.Remove(path))
 			}
 		}
 		return e
 	}
 	if failed {
-		_ = os.Remove(path + ".failed")
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if cleanupErr != nil {
 		return cleanupErr
@@ -136,7 +155,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		state = verification{ID: r.ID, Parts: parts, Inventory: inventory(rows, nil), Failed: true}
 		if parts > 1 {
 			if e = state.freeze(c, path, rows); e != nil {
-				return errors.Join(e, reclaimPages(path, active))
+				return errors.Join(e, reclaimPages(c, path, active))
 			}
 			if e = state.save(c, path); e != nil {
 				// The rename may have succeeded before a directory sync error.
@@ -169,7 +188,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if active != "" && active != state.Generation {
 		// The new cursor is durable. Retry cleanup on the next invocation
 		// if old pages cannot be removed now.
-		_ = reclaimPages(path, state.Generation)
+		_ = reclaimPages(c, path, state.Generation)
 	}
 	return nil
 }
@@ -190,6 +209,9 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if apply {
 		if maintenance == (config.Secret{}) || maintenance == store.S3.Credentials {
 			return nil, errors.New("separate maintenance credentials required")
+		}
+		if _, err := os.Lstat(verificationBase(path) + ".failed"); !os.IsNotExist(err) {
+			return nil, errors.New("resolve verification failure before pruning")
 		}
 		store.S3.Credentials = maintenance
 		clone := *c

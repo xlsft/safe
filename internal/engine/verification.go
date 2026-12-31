@@ -55,15 +55,59 @@ func (v verification) save(c *config.Config, path string) error {
 
 const journalLimit = 16 << 20 // secret.File read limit
 
+// Only the cursor predates the private verification directory. Never sweep
+// lookalike page or fallback names alongside user files in the state root.
+func verificationBase(path string) string {
+	return filepath.Join(filepath.Dir(path), ".safe-verify", filepath.Base(path))
+}
+
+func prepareVerification(path string) error {
+	dir := filepath.Dir(verificationBase(path))
+	if e := os.Mkdir(dir, 0700); e != nil && !os.IsExist(e) {
+		return e
+	}
+	info, e := os.Lstat(dir)
+	if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("expected private verification directory")
+	}
+	return nil
+}
+
+func checkJournalPath(c *config.Config, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return errors.New("expected regular verification file")
+	}
+	for _, name := range secret.Paths(c) {
+		if filepath.Clean(name) == path {
+			return errors.New("verification file conflicts with credentials")
+		}
+		if info != nil {
+			other, e := os.Stat(name)
+			if e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			if e == nil && os.SameFile(info, other) {
+				return errors.New("verification file aliases credentials")
+			}
+		}
+	}
+	return nil
+}
+
 func (v verification) pagePath(path string, i int) string {
-	return fmt.Sprintf("%s.page-%s-%d", path, v.Generation, i)
+	return fmt.Sprintf("%s.page-%s-%d", verificationBase(path), v.Generation, i)
 }
 
 var verificationPage = regexp.MustCompile(`^[0-9a-f]{32}-[0-9]+$`)
 
 // The exclusive store lock protects both publication and reclamation. A
 // crash can leave pages from either side of the atomic cursor replacement.
-func reclaimPages(path, active string) error {
+func reclaimPages(c *config.Config, path, active string) error {
+	path = verificationBase(path)
 	dir, prefix := filepath.Dir(path), filepath.Base(path)+".page-"
 	files, e := os.ReadDir(dir)
 	if e != nil {
@@ -74,7 +118,11 @@ func reclaimPages(path, active string) error {
 		if !ok || !file.Type().IsRegular() || !verificationPage.MatchString(id) || strings.HasPrefix(id, active+"-") {
 			continue
 		}
-		if e := os.Remove(filepath.Join(dir, file.Name())); e != nil {
+		page := filepath.Join(dir, file.Name())
+		if e := checkJournalPath(c, page); e != nil {
+			return e
+		}
+		if e := os.Remove(page); e != nil {
 			return e
 		}
 	}
@@ -90,7 +138,14 @@ func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapsho
 		if v.Generation == "" {
 			v.Generation = repo.Nonce()
 		}
-		if e := local.Write(c, v.pagePath(path, len(v.Pages)), page, true); e != nil {
+		if e := prepareVerification(path); e != nil {
+			return e
+		}
+		dest := v.pagePath(path, len(v.Pages))
+		if e := checkJournalPath(c, dest); e != nil {
+			return e
+		}
+		if e := local.Write(c, dest, page, true); e != nil {
 			return e
 		}
 		v.Pages = append(v.Pages, fmt.Sprintf("%x", sha256.Sum256(page)))

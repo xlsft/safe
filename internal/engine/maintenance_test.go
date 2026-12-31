@@ -164,7 +164,7 @@ func TestVerificationJournalWriteFailureRevokesPrune(t *testing.T) {
 	_, e = f.Prune(ctx, "archive", config.Secret{File: f.dir + "/maintenance"}, true)
 	must(t, e)
 	// Even a blocked fallback path must not leave the old success in place.
-	must(t, os.Mkdir(c.Runtime.State+"/verify-archive.json.failed", 0700))
+	must(t, os.Mkdir(verificationBase(c.Runtime.State+"/verify-archive.json")+".failed", 0700))
 	c.Limits.Disk.Max = "1B"
 	reject(t, f.Verify(ctx, "archive", true))
 	c.Limits.Disk.Max = budget
