@@ -245,3 +245,56 @@ func TestServeCoincidentBackupAndVerification(t *testing.T) {
 		t.Fatalf("unexpected hook count: %q", b)
 	}
 }
+
+func TestServeBusyLockKeepsOccurrence(t *testing.T) {
+	f := newArchive(t)
+	c := f.Config()
+	c.Recovery = nil
+	delete(c.Sources, "files")
+	unlock, err := state.Lock(c.Runtime.State, "store-archive", true)
+	must(t, err)
+	defer unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- f.Serve(ctx) }()
+	defer func() { cancel(); must(t, <-done) }()
+	waitFor := func(metric string) {
+		t.Helper()
+		for {
+			text := metricsText(f.App)
+			if strings.Contains(text, `result="failed"`) {
+				t.Fatal(text)
+			}
+			if strings.Contains(text, metric) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(metric, text)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	waitFor("safe_runs_queued 2")
+	var id string
+	for key, rule := range map[string]config.Schedule{"run-web": c.Sources["web"].Schedule, "verify-archive": c.Stores["archive"].Verify.Schedule} {
+		tick, err := schedule.Load(c, key, rule, time.Now())
+		must(t, err)
+		if tick.Due.IsZero() || !tick.Next.Equal(tick.Due) || !tick.Missed.IsZero() {
+			t.Fatal(tick)
+		}
+		if key == "run-web" {
+			id = tick.ID()
+		}
+	}
+	unlock()
+	waitFor("safe_verify_last_success_timestamp_seconds")
+	waitFor(`result="completed"`)
+	r, err := f.repository(ctx, c, "archive", nil)
+	must(t, err)
+	rows, err := r.History(ctx, "web", false)
+	must(t, err)
+	if len(rows) != 1 || rows[0].Run != id {
+		t.Fatalf("expected one receipt for %s, got %v", id, rows)
+	}
+}

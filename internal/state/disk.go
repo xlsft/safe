@@ -107,10 +107,17 @@ func Lock(dir, name string, exclusive bool) (func(), error) {
 	}
 	if e = unix.Flock(int(f.Fd()), mode|unix.LOCK_NB); e != nil {
 		f.Close()
-		return nil, fmt.Errorf("%s busy: %w", name, e)
+		if errors.Is(e, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%s %w: %w", name, ErrBusy, e)
+		}
+		return nil, fmt.Errorf("lock %s: %w", name, e)
 	}
 	return func() { f.Close() }, nil
 }
+
+// ErrBusy identifies contention on a nonblocking job lock.
+var ErrBusy = errors.New("busy")
+
 func CheckDisk(c *config.Config) error { return checkDisk(c, -1) }
 
 // A negative size probes free space without reserving a journal write.

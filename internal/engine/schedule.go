@@ -158,6 +158,7 @@ func (a *App) Serve(parent context.Context) error {
 					return e
 				}
 				ticks[k] = t
+				delete(retryAt, k)
 			}
 			if name, ok := strings.CutPrefix(k, "run-"); ok {
 				timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
@@ -173,7 +174,7 @@ func (a *App) Serve(parent context.Context) error {
 					}
 				}
 			}
-			if t.Next.After(now) || retryAt[k].After(now) {
+			if t.Next.After(now) {
 				continue
 			}
 			if t.Due.IsZero() {
@@ -198,6 +199,9 @@ func (a *App) Serve(parent context.Context) error {
 		for _, t := range ready {
 			if len(running) >= c.Limits.Concurrency {
 				break
+			}
+			if retryAt[t.Key].After(now) {
+				continue
 			}
 			use := scheduledStore(c, t.Key)
 			if waiting[use.name] || use.conflicts(running) {
@@ -239,6 +243,12 @@ func (a *App) Serve(parent context.Context) error {
 			}
 			if ctx.Err() != nil {
 				return nil
+			}
+			if errors.Is(res.err, local.ErrBusy) {
+				// Another process, stream or export holds a lock. Retry admission
+				// on a later beat with the same durable Due, before any hooks.
+				retryAt[res.k] = time.Now().Add(time.Second)
+				continue
 			}
 			if res.err != nil {
 				slog.Warn("scheduled operation failed", "job", res.k)

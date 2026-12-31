@@ -98,6 +98,10 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	defer stop()
 	start := time.Now()
 	defer func() {
+		if errors.Is(err, local.ErrBusy) {
+			// A lock conflict precedes capture and is not a failed backup.
+			return
+		}
 		a.metrics.run(name, snap, err, start)
 		kind := "completed"
 		if err != nil {
