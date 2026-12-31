@@ -53,3 +53,30 @@ func TestOutcomeChecksTerminalMarkers(t *testing.T) {
 	delete(m, r.record(s, "holds"))
 	check(ErrCorrupt)
 }
+
+func TestApprovalRequiresReadableBaseline(t *testing.T) {
+	ctx := t.Context()
+	r, m := fresh(t)
+	base := publish(t, r, capture(t, r, "web", "first"), "")
+	held := capture(t, r, "web", "second")
+	held.Baseline = base.ID
+	held = publish(t, r, held, "guard")
+	for _, key := range []string{
+		r.scope("web") + "manifests/" + base.ID,
+		r.blockPath("web", r.mac(r.scope("web"), []byte("first"))),
+	} {
+		b := m[key]
+		delete(m, key)
+		err := r.Review(ctx, "web", held.ID, true)
+		if !errors.Is(err, ErrMissing) {
+			t.Fatalf("approval with missing baseline object %s: %v", key, err)
+		}
+		m[key] = b
+		latest, err := r.Resolve(ctx, "web", "latest", 0)
+		must(t, err)
+		if latest.ID != base.ID {
+			t.Fatal("approval changed latest")
+		}
+	}
+	must(t, r.Review(ctx, "web", held.ID, true))
+}

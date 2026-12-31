@@ -164,6 +164,11 @@ func (r *Repo) Commit(ctx context.Context, s Snapshot, reason string) (Snapshot,
 	if e := r.CheckMany(ctx, []Snapshot{s}, 0, 1); e != nil {
 		return s, e
 	}
+	return r.publish(ctx, s, reason)
+}
+
+// publish writes a receipt only after the caller has verified the payload.
+func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot, error) {
 	kind := "commits"
 	if reason != "" {
 		kind = "holds"
@@ -202,15 +207,20 @@ func (r *Repo) Review(ctx context.Context, source, id string, approve bool) erro
 			if e != nil {
 				return e
 			}
+			check := []Snapshot{s}
 			var baseline string
 			if len(approved) > 0 {
 				baseline = approved[0].ID
+				check = append(check, approved[0])
 			}
 			if baseline != s.Baseline {
 				return errors.New("approval baseline changed")
 			}
+			if e = r.CheckMany(ctx, check, 0, 1); e != nil {
+				return e
+			}
 			s.Completed = time.Now().UTC()
-			_, e = r.Commit(ctx, s, "")
+			_, e = r.publish(ctx, s, "")
 			return e
 		}
 	}
