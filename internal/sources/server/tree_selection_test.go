@@ -75,3 +75,16 @@ func TestCaptureSkipsPrivateFileAliases(t *testing.T) {
 		return nil
 	}, mounts, key))
 }
+
+func TestCaptureFailsWhenMetadataPathDisappears(t *testing.T) {
+	parent := t.TempDir()
+	src := parent + "/root"
+	ok(t, os.Mkdir(src, 0700))
+	// The open root still works, but path-based metadata reads must fail.
+	err := captureTree(t.Context(), config.Server{Root: src}, discard, func(path string) (map[string]bool, error) {
+		return nil, os.Rename(path, parent+"/moved")
+	})
+	if !os.IsNotExist(err) {
+		t.Fatalf("expected missing metadata path error, got %v", err)
+	}
+}
