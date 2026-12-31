@@ -101,3 +101,39 @@ func TestRejectInvalidDarwinACL(t *testing.T) {
 	})
 	bad(t, err)
 }
+
+func TestCaptureSkipsPrivateDirectoryAfterRename(t *testing.T) {
+	root := t.TempDir()
+	ok(t, os.Mkdir(root+"/private", 0700))
+	ok(t, os.WriteFile(root+"/private/key", []byte("private"), 0600))
+	info, err := os.Stat(root + "/private")
+	ok(t, err)
+	ok(t, os.Rename(root+"/private", root+"/moved"))
+	access := Access{Server: config.Server{Local: true, Root: root}, Private: []os.FileInfo{info}}
+	var stream bytes.Buffer
+	ok(t, access.Capture(t.Context(), func(entry repo.Entry, r io.Reader) error {
+		if string(entry.Path) != "." {
+			t.Fatalf("captured private path %s", entry.Path)
+		}
+		return WriteEntry(&stream, entry, r)
+	}))
+	if stream.Len() == 0 {
+		t.Fatal("missing root")
+	}
+}
+
+func TestCaptureFailsWhenListedFileDisappears(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		ok(t, os.WriteFile(root+"/"+name, nil, 0600))
+	}
+	err := Capture(t.Context(), config.Server{Root: root}, func(entry repo.Entry, _ io.Reader) error {
+		if string(entry.Path) == "a" {
+			ok(t, os.Remove(root+"/b"))
+		}
+		return nil
+	})
+	if !os.IsNotExist(err) {
+		t.Fatalf("expected missing file error, got %v", err)
+	}
+}
