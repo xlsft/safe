@@ -217,7 +217,7 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
 		return errors.New("restore requires a fresh absolute directory")
 	}
-	if e := os.Mkdir(dest, 0700); e != nil {
+	if e := makeRestoreRoot(dest); e != nil {
 		return e
 	}
 	r, e := os.OpenRoot(dest)
