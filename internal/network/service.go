@@ -90,7 +90,10 @@ func (h *hub) local(ctx context.Context, q Request) (Reply, error) {
 	return h.membership("", q)
 }
 
+type commandKey struct{}
+
 func (h *hub) step(ctx context.Context, c *Client) error {
+	started := time.Now()
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	reply, e := c.Do(bounded, Request{Action: "poll"}, nil)
 	cancel()
@@ -99,7 +102,18 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 	}
 	result := "failed"
 	if h.app.Config().Sources[reply.Path].Parent != "" {
-		_, e = h.app.RunOccurrence(ctx, reply.Path, reply.ID)
+		// Measure from the start of the poll so transport and worker waits
+		// count against admission without requiring synchronized clocks.
+		run := context.WithValue(ctx, commandKey{}, true)
+		if reply.Lease > 0 {
+			var stop context.CancelFunc
+			run, stop = context.WithDeadline(run, started.Add(reply.Lease))
+			defer stop()
+		}
+		_, e = h.app.RunOccurrence(run, reply.Path, reply.ID)
+		if run.Err() != nil {
+			return nil
+		}
 		switch {
 		case errors.Is(e, state.ErrBusy), errors.Is(e, engine.ErrUnconfirmed):
 			return nil // Retry admission on the next poll with the same ID.

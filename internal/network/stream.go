@@ -66,7 +66,11 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
 	in, out := io.Pipe()
 	defer out.Close()
-	res, e := c.request(ctx, Request{Action: "upload", Offer: &q}, in)
+	action := "upload"
+	if ctx.Value(commandKey{}) != nil {
+		action = "command"
+	}
+	res, e := c.request(ctx, Request{Action: action, Offer: &q}, in)
 	if e != nil {
 		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
@@ -104,7 +108,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 	return *reply.Snapshot, e
 }
 
-func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w http.ResponseWriter, body io.ReadCloser) (Reply, error) {
+func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, command bool, w http.ResponseWriter, body io.ReadCloser) (Reply, error) {
 	slots := h.slots[q.Target]
 	if slots == nil {
 		return Reply{}, denied
@@ -121,6 +125,17 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w
 	stop := context.AfterFunc(ctx, func() { body.Close() })
 	defer stop()
 	snap, e := h.app.Receive(ctx, m.Name, id, q, func(add server.Sink) error {
+		// The registry may have changed while waiting for a receiver
+		// slot, engine worker or repository. Only a live delivery can
+		// authorize the sender to start its hooks.
+		if command {
+			h.Lock()
+			job := h.data.job(m.Name + "/" + q.Source)
+			h.Unlock()
+			if job.ID != q.Run || job.Result != "" || job.RunUntil.IsZero() {
+				return denied
+			}
+		}
 		respond(w, Reply{Ready: true}, nil)
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			return err

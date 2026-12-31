@@ -63,7 +63,8 @@ func fail(t *testing.T, c *Client, q Request) {
 	_, e := c.Do(t.Context(), q, nil)
 	reject(t, e)
 }
-func TestNetworkRoundTrip(t *testing.T) {
+func networkStore(t *testing.T) (string, string) {
+	t.Helper()
 	endpoint := os.Getenv("SAFE_TEST_S3")
 	if endpoint == "" {
 		t.Skip("requires loopback S3")
@@ -87,6 +88,12 @@ func TestNetworkRoundTrip(t *testing.T) {
 	key, e := age.GenerateX25519Identity()
 	must(t, e)
 	must(t, os.WriteFile(d+"/key", []byte(key.String()), 0600))
+	return b, d
+}
+
+func TestNetworkRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	b, d := networkStore(t)
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	must(t, e)
 	addr := l.Addr().String()

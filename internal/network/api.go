@@ -37,6 +37,7 @@ type Status struct {
 	Pending             string
 }
 type Reply struct {
+	Lease                  time.Duration     `json:",omitempty"`
 	Grants                 []share.Info      `json:",omitempty"`
 	Error, Token, ID, Path string            `json:",omitempty"`
 	Ready                  bool              `json:",omitempty"`
@@ -143,9 +144,10 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 			j := d.Jobs[source]
 			if j.Result == "" {
 				timeout, _ := time.ParseDuration(h.app.Config().Limits.Timeout)
-				j.RunUntil = time.Now().Add(timeout).Add(15 * time.Minute)
+				window := timeout + 15*time.Minute
+				j.RunUntil = time.Now().Add(window)
 				d.Jobs[source] = j
-				out = Reply{ID: j.ID, Path: strings.TrimPrefix(source, m.Name+"/")}
+				out = Reply{ID: j.ID, Lease: window, Path: strings.TrimPrefix(source, m.Name+"/")}
 			}
 			return nil
 		})
@@ -346,8 +348,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stop()
 	var out Reply
-	if q.Action == "upload" && m.Role == "node" && q.Offer != nil && r.ProtoMajor == 2 {
-		out, e = h.upload(ctx, id, m, *q.Offer, w, r.Body)
+	if (q.Action == "upload" || q.Action == "command") && m.Role == "node" && q.Offer != nil && r.ProtoMajor == 2 {
+		out, e = h.upload(ctx, id, m, *q.Offer, q.Action == "command", w, r.Body)
 	} else {
 		out, e = h.operate(ctx, id, m, q, w)
 	}
