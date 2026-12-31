@@ -1,46 +1,81 @@
 package state
 
 import (
-	"github.com/xlsft/safe/config"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/xlsft/safe/config"
 )
 
 func TestReclaimOnlyStaleRegularScratch(t *testing.T) {
-	c := &config.Config{}
-	c.Defaults()
 	d := t.TempDir()
+	c := &config.Config{}
 	c.Runtime.State = d
-	if e := os.Mkdir(d+"/ticks", 0700); e != nil {
+	c.Runtime.Cache = d + "/cache"
+	c.Defaults()
+	scratch := d + "/.safe-scratch"
+	if e := Write(c, d+"/ticks/test.json", nil, false); e != nil {
 		t.Fatal(e)
 	}
 	old := time.Now().Add(-48 * time.Hour)
-	for _, name := range []string{"/.safe-new", "/.safe-old", "/ticks/.safe-old", "/journal"} {
-		if e := os.WriteFile(d+name, nil, 0600); e != nil {
+	stale := []string{d + "/.safe-secrets", d + "/ticks/.safe-12345", d + "/.safe-987", scratch + "/write-other", scratch + "/write-42"}
+	for _, path := range stale {
+		if e := os.WriteFile(path, []byte("keep"), 0600); e != nil {
 			t.Fatal(e)
 		}
-		if name != "/.safe-new" {
-			if e := os.Chtimes(d+name, old, old); e != nil {
-				t.Fatal(e)
-			}
-		}
-	}
-	if e := os.Symlink(d+"/journal", d+"/.safe-link"); e != nil {
-		t.Fatal(e)
-	}
-	if e := Reclaim(c); e != nil {
-		t.Fatal(e)
-	}
-	for _, name := range []string{"/.safe-old", "/ticks/.safe-old"} {
-		if _, e := os.Stat(d + name); !os.IsNotExist(e) {
-			t.Fatal(name, e)
-		}
-	}
-	for _, name := range []string{"/.safe-new", "/.safe-link", "/journal"} {
-		if _, e := os.Lstat(d + name); e != nil {
+		if e := os.Chtimes(path, old, old); e != nil {
 			t.Fatal(e)
 		}
+	}
+	if e := os.WriteFile(scratch+"/write-1", nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Symlink(stale[0], scratch+"/write-2"); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Symlink(stale[4], d+"/alias"); e != nil {
+		t.Fatal(e)
+	}
+	for _, key := range []string{stale[4], d + "/alias", d + "/.safe-secrets"} {
+		c.Keychain.File = key
+		if e := Reclaim(c); e != nil {
+			t.Fatal(e)
+		}
+		if b, e := os.ReadFile(key); e != nil || string(b) != "keep" {
+			t.Fatal("lost keychain", key, e)
+		}
+	}
+	if _, e := os.Stat(stale[4]); !os.IsNotExist(e) {
+		t.Fatal("stale write survived", e)
+	}
+	for _, path := range append(stale[:4], scratch+"/write-1", scratch+"/write-2") {
+		if _, e := os.Lstat(path); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestScratchRejectsSymlinkAndInvalidDestinations(t *testing.T) {
+	d := t.TempDir()
+	c := &config.Config{}
+	c.Runtime.State = d
+	c.Runtime.Cache = d + "/cache"
+	c.Defaults()
+	if e := os.Symlink(t.TempDir(), d+"/.safe-scratch"); e != nil {
+		t.Fatal(e)
+	}
+	if Reclaim(c) == nil || Write(c, d+"/test", nil, true) == nil {
+		t.Fatal("followed scratch symlink")
+	}
+	if e := os.Remove(d + "/.safe-scratch"); e != nil {
+		t.Fatal(e)
+	}
+	if e := Write(c, d+"/file", nil, true); e != nil {
+		t.Fatal(e)
+	}
+	if Write(c, d+"/file/data", nil, false) == nil {
+		t.Fatal("wrote through a file")
 	}
 }
 

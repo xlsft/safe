@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -20,7 +21,24 @@ func Write(c *config.Config, path string, data []byte, create bool) error {
 	if !config.Inside(filepath.Clean(path), c.Runtime.State) {
 		return errors.New("state write outside state directory")
 	}
-	if err := os.MkdirAll(c.Runtime.State, 0700); err != nil {
+	return withScratch(c, func(dir string) error {
+		if e := checkDisk(c, int64(len(data))); e != nil {
+			return e
+		}
+		if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			return e
+		}
+		tmp, e := os.CreateTemp(dir, "write-")
+		if e != nil {
+			return e
+		}
+		return secret.CommitTemp(tmp, path, data, create)
+	})
+}
+
+func withScratch(c *config.Config, use func(string) error) error {
+	dir := filepath.Join(c.Runtime.State, ".safe-scratch")
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	f, e := os.OpenFile(filepath.Join(c.Runtime.State, "scratch.lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -31,28 +49,49 @@ func Write(c *config.Config, path string, data []byte, create bool) error {
 	if e = unix.Flock(int(f.Fd()), unix.LOCK_EX); e != nil {
 		return e
 	}
-	if e = checkDisk(c, int64(len(data))); e != nil {
-		return e
+	info, e := os.Lstat(dir)
+	if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("expected private scratch directory")
 	}
-	return secret.Atomic(path, data, create)
+	return use(dir)
 }
+
+var scratchName = regexp.MustCompile(`^write-[0-9]{1,10}$`)
+
 func Reclaim(c *config.Config) error {
-	// Do not recurse into user directories, follow symlinks or remove a journal.
-	for _, d := range []string{c.Runtime.State, filepath.Join(c.Runtime.State, "ticks")} {
-		paths, e := filepath.Glob(filepath.Join(d, ".safe-*"))
+	// Legacy .safe-* files alongside journals are indistinguishable from user
+	// files. Only inspect our private staging directory, under the writer lock.
+	return withScratch(c, func(dir string) error {
+		entries, e := os.ReadDir(dir)
 		if e != nil {
 			return e
 		}
-		for _, p := range paths {
-			st, e := os.Lstat(p)
-			if e == nil && st.Mode().IsRegular() && time.Since(st.ModTime()) > 24*time.Hour {
-				if e = os.Remove(p); e != nil {
-					return e
-				}
+		var failures error
+		for _, entry := range entries {
+			if !scratchName.MatchString(entry.Name()) {
+				continue
 			}
+			st, e := entry.Info()
+			if e != nil || !st.Mode().IsRegular() || time.Since(st.ModTime()) <= 24*time.Hour {
+				continue
+			}
+			if protected(c, st) {
+				continue
+			}
+			failures = errors.Join(failures, os.Remove(filepath.Join(dir, entry.Name())))
+		}
+		return failures
+	})
+}
+
+func protected(c *config.Config, st os.FileInfo) bool {
+	for _, path := range []string{c.Keychain.File, c.Keychain.Identity} {
+		info, err := os.Stat(path)
+		if err == nil && os.SameFile(st, info) || err != nil && !os.IsNotExist(err) {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 func Lock(dir, name string, exclusive bool) (func(), error) {
 	if e := os.MkdirAll(dir, 0700); e != nil {
