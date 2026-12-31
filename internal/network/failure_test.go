@@ -22,6 +22,10 @@ import (
 
 func TestLocalBoundaries(t *testing.T) {
 	c := plan(t, "node: {name: test, listen: '127.0.0.1:7543'}")
+	occupied, e := net.Listen("tcp", "127.0.0.1:0")
+	must(t, e)
+	defer occupied.Close()
+	c.Node.Listen = occupied.Addr().String()
 	a, e := engine.Open(t.Context(), c, engine.Options{})
 	must(t, e)
 	defer a.Close()
@@ -54,10 +58,6 @@ func TestLocalBoundaries(t *testing.T) {
 	must(t, e)
 	l.SetUnlinkOnClose(false)
 	l.Close()
-	occupied, e := net.Listen("tcp", "127.0.0.1:0")
-	must(t, e)
-	defer occupied.Close()
-	c.Node.Listen = occupied.Addr().String()
 	reject(t, h.serve(t.Context()))
 	must(t, os.WriteFile(d+"/parent", []byte(encode(Profile{})), 0600))
 	must(t, os.Remove(identity))
@@ -78,9 +78,13 @@ func TestLocalBoundaries(t *testing.T) {
 	h.slots["full"] = make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, e = h.upload(ctx, "test", Member{}, engine.Offer{Target: "full"}, w, http.NoBody)
+	_, e = h.upload(ctx, "test", Member{}, engine.Offer{Target: "full"}, false, w, http.NoBody)
 	reject(t, e)
-	c.Runtime.State = strings.Repeat("x", 256)
+	c.Runtime.State = t.TempDir() + "/" + strings.Repeat("x", 180)
+	longPath, e := engine.Open(t.Context(), c, engine.Options{})
+	must(t, e)
+	defer longPath.Close()
+	h.app = longPath
 	reject(t, h.serve(ctx))
 }
 

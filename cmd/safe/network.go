@@ -160,8 +160,15 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 	if cmd == "network" && (first == "ls" || first == "use") {
 		return profiles(first, arg(1), out)
 	}
-	source, selector, _ := strings.Cut(first, "@")
-	q := network.Request{Action: cmd, Source: source, Selector: selector, All: all, Apply: apply, Path: sub}
+	q := network.Request{Action: cmd, Source: first, All: all, Apply: apply, Path: sub}
+	switch cmd {
+	case "restore", "share", "download":
+		q.Source, q.Selector, _ = strings.Cut(first, "@")
+	case "prune", "run", "status", "snapshots", "holds", "approve", "reject":
+		if strings.Contains(first, "@") {
+			return fmt.Errorf("%s does not accept a snapshot selector", cmd)
+		}
+	}
 	var c *network.Client
 	var e error
 	if ttl != "" {
@@ -216,6 +223,12 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 			if e != nil {
 				return e
 			}
+			if q.Role == "node" && f.device == "" {
+				return errors.New("node invitation requires --id")
+			}
+			if q.Role == "user" && (f.on == "" || f.allow == "") {
+				return errors.New("user invitation requires --on and --allow")
+			}
 		case "revoke":
 			q.Device = arg(1)
 		default:
@@ -223,10 +236,6 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 		}
 	case "approve", "reject":
 		q.Selector = arg(1)
-	case "restore":
-		if into != "" {
-			return errors.New("network restore uses the receiver's configured restore root")
-		}
 	case "revoke":
 		q.Action = "unshare"
 		q.Device = first
@@ -240,9 +249,6 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 		}
 	}
 	if q.Action == "read" {
-		if into == "" {
-			return errors.New("download requires --into FILE")
-		}
 		file, e := os.OpenFile(into, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if e != nil {
 			return e

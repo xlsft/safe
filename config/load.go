@@ -211,7 +211,22 @@ func (l *loader) read(file string, root bool) error {
 		var ve *js.ValidationError
 		if errors.As(err, &ve) {
 			for len(ve.Causes) > 0 {
-				ve = ve.Causes[0]
+				child := ve.Causes[0]
+				// propertyNames validates the key separately. Its instance path
+				// can be reused by the validator for a later sibling, so use
+				// the enclosing reference or the direct root property.
+				if name, ok := child.ErrorKind.(*kind.PropertyNames); ok {
+					parent := strings.Join(ve.InstanceLocation, ".")
+					if parent == "" {
+						_, path, _ := strings.Cut(child.SchemaURL, "#/properties/")
+						parent, _, _ = strings.Cut(path, "/")
+					}
+					field := parent + "." + name.Property
+					if key := keyNodes[field]; key != nil {
+						return fmt.Errorf("%s:%d:%d: %s: invalid key", file, key.Line, key.Column, field)
+					}
+				}
+				ve = child
 			}
 			k := strings.Join(ve.InstanceLocation, ".")
 			if extra, ok := ve.ErrorKind.(*kind.AdditionalProperties); ok {

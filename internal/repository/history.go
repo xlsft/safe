@@ -27,6 +27,11 @@ func (r *Repo) recordExists(ctx context.Context, s Snapshot, kind string) (bool,
 	return e == nil, e
 }
 func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapshot, error) {
+	return r.ObserveHistory(ctx, source, held, nil)
+}
+
+// ObserveHistory also reports authenticated receipts hidden by later decisions.
+func (r *Repo) ObserveHistory(ctx context.Context, source string, held bool, observe func(Snapshot)) ([]Snapshot, error) {
 	var rows []Snapshot
 	kind := "commits"
 	if held {
@@ -49,6 +54,9 @@ func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapsho
 		var s Snapshot
 		if json.Unmarshal(b, &s) != nil || !validHash(s.ID) || r.record(s, kind) != k || source != "" && s.Source != source {
 			return ErrCorrupt
+		}
+		if observe != nil {
+			observe(s)
 		}
 		if held {
 			for _, state := range []string{"commits", "rejected"} {
@@ -160,9 +168,15 @@ func (r *Repo) check(ctx context.Context, s Snapshot, part, total int, seen map[
 	return nil
 }
 func (r *Repo) Commit(ctx context.Context, s Snapshot, reason string) (Snapshot, error) {
-	if e := r.Check(ctx, s, 0, 0); e != nil {
+	// A successful HEAD does not prove that a new or reused block is readable.
+	if e := r.CheckMany(ctx, []Snapshot{s}, 0, 1); e != nil {
 		return s, e
 	}
+	return r.publish(ctx, s, reason)
+}
+
+// publish writes a receipt only after the caller has verified the payload.
+func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot, error) {
 	kind := "commits"
 	if reason != "" {
 		kind = "holds"
@@ -185,36 +199,54 @@ func (r *Repo) Commit(ctx context.Context, s Snapshot, reason string) (Snapshot,
 	if e != nil {
 		return s, e
 	}
-	return s, r.put(ctx, r.record(s, kind), b)
+	return s, r.putObject(ctx, r.record(s, kind), b, true)
 }
 func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
+	return r.ReviewGuarded(ctx, source, id, approve, nil)
+}
+
+// ReviewGuarded verifies under the caller's exclusive store lock. The optional
+// guard pins the active plan only for the final decision, after payload reads.
+func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve bool, guard func(Snapshot) (func(), error)) error {
 	rows, e := r.History(ctx, source, true)
 	if e != nil {
 		return e
 	}
 	for _, s := range rows {
-		if s.ID == id {
-			if !approve {
-				return r.put(ctx, r.record(s, "rejected"), []byte(s.ID))
-			}
+		if s.ID != id {
+			continue
+		}
+		if approve {
 			approved, e := r.History(ctx, source, false)
 			if e != nil {
 				return e
 			}
+			check := []Snapshot{s}
 			var baseline string
 			if len(approved) > 0 {
 				baseline = approved[0].ID
+				check = append(check, approved[0])
 			}
 			if baseline != s.Baseline {
 				return errors.New("approval baseline changed")
 			}
-			if e = r.Check(ctx, s, 0, 1); e != nil {
+			if e = r.CheckMany(ctx, check, 0, 1); e != nil {
 				return e
 			}
-			s.Completed = time.Now().UTC()
-			_, e = r.Commit(ctx, s, "")
-			return e
 		}
+		if guard != nil {
+			release, err := guard(s)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
+		if !approve {
+			return r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
+		}
+		s.Completed = time.Now().UTC()
+		_, e = r.publish(ctx, s, "")
+		return e
 	}
 	return ErrMissing
 }
@@ -226,6 +258,15 @@ func (v Entry) isRoot() bool {
 
 // Compare bounded batches so even millions of file names fit a small worker.
 func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, error) {
+	rows, e := r.History(ctx, s.Source, false)
+	if e != nil {
+		return "", e
+	}
+	return r.GuardAgainst(ctx, s, c, rows)
+}
+
+// GuardAgainst uses the exact baseline checked before capture.
+func (r *Repo) GuardAgainst(ctx context.Context, s Snapshot, c config.Source, rows []Snapshot) (string, error) {
 	if s.Count == 0 {
 		return "empty", nil
 	}
@@ -244,13 +285,17 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 	if s.LogicalSize() < config.Bytes(c.Guard.MinSize) {
 		return "min_size", nil
 	}
-	rows, e := r.History(ctx, s.Source, false)
-	if e != nil || len(rows) == 0 {
-		return "", e
+	if len(rows) == 0 {
+		return "", nil
 	}
 	prev := rows[0]
 	if prev.Selection != s.Selection {
 		return "selection_changed", nil
+	}
+	if s.Kind == "server" && prev.Kind == "server" {
+		if err := r.requirePreviousMounts(ctx, prev, s); err != nil {
+			return "", err
+		}
 	}
 	if c.Guard.MaxDeletion == "" || prev.Count == 0 {
 		return "", nil
@@ -267,7 +312,7 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 		clear(batch)
 		return e
 	}
-	e = r.Each(ctx, prev, func(v Entry, _ io.Reader) error {
+	e := r.Each(ctx, prev, func(v Entry, _ io.Reader) error {
 		if v.isRoot() {
 			return nil
 		}

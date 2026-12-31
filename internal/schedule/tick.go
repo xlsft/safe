@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -19,6 +20,9 @@ type Tick struct {
 	Key, Revision     string
 	Next, Due, Missed time.Time
 	Alert             bool
+	Unconfirmed       bool   `json:",omitempty"`
+	LastAttempt       string `json:",omitempty"`
+	ReviewRun         string `json:",omitempty"`
 }
 
 func (t Tick) ID() string {
@@ -54,21 +58,37 @@ func (t *Tick) Advance(s config.Schedule, now time.Time) error {
 	t.Next = next
 	return e
 }
+func revision(s config.Schedule, zone string) string {
+	if s.Every != "" {
+		return "|" + s.Every + "|"
+	}
+	return s.Cron + "||" + zone
+}
+
+// Matches also accepts interval journals from versions that included a
+// timezone. Preserve their exact revision because it is part of the Run ID.
+func (t Tick) Matches(s config.Schedule, zone string) bool {
+	want := revision(s, zone)
+	if s.Every != "" {
+		return strings.HasPrefix(t.Revision, want)
+	}
+	return t.Revision == want
+}
+
 func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, error) {
-	revision := s.Cron + "|" + s.Every + "|" + c.Runtime.Timezone
 	var t Tick
 	b, e := secret.File(filepath.Join(c.Runtime.State, "ticks", k+".json"), true)
 	if e == nil {
 		if json.Unmarshal(b, &t) != nil || t.Key != k {
 			return nil, errors.New("bad scheduler journal")
 		}
-		if t.Revision == revision {
+		if t.Matches(s, c.Runtime.Timezone) {
 			return &t, nil
 		}
 	} else if !os.IsNotExist(e) {
 		return nil, e
 	}
-	t = Tick{Key: k, Revision: revision, Next: now}
+	t = Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now}
 	if s.Cron != "" {
 		if e = t.Advance(s, now); e != nil {
 			return nil, e

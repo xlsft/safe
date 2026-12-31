@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/xlsft/safe/config"
 	"io"
+	"slices"
 	"strings"
 	"time"
 )
@@ -81,45 +82,59 @@ func (r *Repo) Refs(ctx context.Context, s Snapshot, fn func(string) error) erro
 		}
 	}
 }
-func (r *Repo) Retire(ctx context.Context, all, expired []Snapshot) error {
+
+// Retire returns the survivors in the verified History order, including
+// when this pass only needs to retry earlier retirements.
+func (r *Repo) Retire(ctx context.Context, all, expired []Snapshot) ([]Snapshot, error) {
 	held, e := r.History(ctx, "", true)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	if len(held) > 0 {
-		return errors.New("repository has unresolved holds")
+		return nil, errors.New("repository has unresolved holds")
 	}
 	if len(expired) == 0 {
-		return nil
+		return all, nil
 	}
 	retiring := make(map[string]bool, len(expired))
 	for _, s := range expired {
 		retiring[s.ID] = true
 	}
 	var live []Snapshot
+	survives := make(map[string]bool)
 	for _, s := range all {
 		if !retiring[s.ID] {
 			live = append(live, s)
+			survives[s.Source] = true
+		}
+	}
+	// Reject the entire plan before writing any marker, even if the
+	// retention policy supplied by the caller was invalid.
+	for _, s := range expired {
+		if !survives[s.Source] {
+			return nil, fmt.Errorf("cannot retire the last snapshot of %q", s.Source)
 		}
 	}
 	if e = r.CheckMany(ctx, expired, 0, 0); e != nil {
-		return e
+		return nil, e
 	}
 	// A successful HEAD cannot establish that the remaining copy is readable.
 	if e = r.CheckMany(ctx, live, 0, 1); e != nil {
-		return e
+		return nil, e
 	}
 	for _, s := range expired {
 		if e := r.put(ctx, r.record(s, "retired"), []byte(s.ID)); e != nil {
-			return e
+			return nil, e
 		}
 	}
-	return nil
+	return live, nil
 }
+
+var ErrInventoryChanged = errors.New("snapshot inventory changed during pruning, verify again")
 
 // Collect retries outstanding retirements only after a grace period. Preserve
 // retired manifests as the audit trail needed to retry interrupted deletes.
-func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
+func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration) error {
 	held, e := r.History(ctx, "", true)
 	if e != nil {
 		return e
@@ -127,9 +142,14 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 	if len(held) > 0 {
 		return errors.New("unresolved holds")
 	}
-	live, e := r.History(ctx, "", false)
+	listed, e := r.History(ctx, "", false)
 	if e != nil {
 		return e
+	}
+	// A truncated second listing must never shrink the set of protected
+	// blocks. An unexpected addition may also reference a deletion candidate.
+	if !slices.Equal(listed, live) {
+		return ErrInventoryChanged
 	}
 	for _, s := range live {
 		if e = r.Check(ctx, s, 0, 0); e != nil {
@@ -138,12 +158,15 @@ func (r *Repo) Collect(ctx context.Context, grace time.Duration) error {
 	}
 	// Discover every retirement before sweeping. An old snapshot may share
 	// a block with a younger retirement listed later, even in another source.
-	protected := live
+	protected := live[:len(live):len(live)]
 	var pending []Snapshot
 	cutoff := time.Now().Add(-grace)
 	e = r.Storage.Walk(ctx, "v1/", func(k string, t time.Time) error {
 		if !strings.Contains(k, "/retired/") {
 			return nil
+		}
+		if t.IsZero() {
+			return errors.New("retirement timestamp missing from storage listing")
 		}
 		id, e := r.get(ctx, k, 256)
 		if e != nil {

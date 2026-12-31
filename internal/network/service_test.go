@@ -63,7 +63,8 @@ func fail(t *testing.T, c *Client, q Request) {
 	_, e := c.Do(t.Context(), q, nil)
 	reject(t, e)
 }
-func TestNetworkRoundTrip(t *testing.T) {
+func networkStore(t *testing.T) (string, string) {
+	t.Helper()
 	endpoint := os.Getenv("SAFE_TEST_S3")
 	if endpoint == "" {
 		t.Skip("requires loopback S3")
@@ -87,6 +88,12 @@ func TestNetworkRoundTrip(t *testing.T) {
 	key, e := age.GenerateX25519Identity()
 	must(t, e)
 	must(t, os.WriteFile(d+"/key", []byte(key.String()), 0600))
+	return b, d
+}
+
+func TestNetworkRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	b, d := networkStore(t)
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	must(t, e)
 	addr := l.Addr().String()
@@ -231,13 +238,20 @@ sources:
 		time.Sleep(100 * time.Millisecond)
 	}
 	must(t, os.WriteFile(d+"/input/data", []byte("x"), 0600))
-	_, e = sender.Run(ctx, "system")
+	held, e := sender.Run(ctx, "system")
 	if !errors.Is(e, engine.ErrHeld) {
 		t.Fatal(e)
 	}
 	holds := call(t, user, Request{Action: "holds", Source: source})
 	if len(holds.Snapshots) != 1 {
 		t.Fatal("expected hold")
+	}
+	if held != holds.Snapshots[0] || held.ID == "" || held.LogicalSize() != 1 || held.Reason != "min_size" {
+		t.Fatalf("sender and receiver disagree on hold: %+v vs %+v", held, holds.Snapshots[0])
+	}
+	replay, e = sender.RunOccurrence(ctx, "system", held.Run)
+	if !errors.Is(e, engine.ErrHeld) || replay != held {
+		t.Fatalf("held replay: %+v err=%v", replay, e)
 	}
 	call(t, admin, Request{Action: "reject", Source: source, Selector: holds.Snapshots[0].ID})
 	remote, e := parent(child)

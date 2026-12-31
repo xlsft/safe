@@ -25,7 +25,12 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const cookie = "__Host-safe"
+const (
+	cookiePrefix = "__Host-safe-"
+	maxGrants    = 128
+	claimRate    = 3
+	claimBurst   = 12
+)
 
 type Request struct {
 	Action, Ref, Path, TTL, ID string
@@ -53,16 +58,22 @@ type grant struct {
 	data                 stream
 	cancel               context.CancelFunc
 	revoked              bool
+	attempts             *rate.Limiter
 }
 type Service struct {
-	App      *engine.App
-	mu       sync.Mutex
-	grants   map[string]*grant
-	attempts *rate.Limiter
+	App         *engine.App
+	mu          sync.Mutex
+	grants      map[string]*grant
+	overall     *rate.Limiter
+	clients     map[string]*rate.Limiter
+	nextCleanup time.Time
 }
 
 func New(a *engine.App) *Service {
-	return &Service{App: a, grants: map[string]*grant{}, attempts: rate.NewLimiter(3, 12)}
+	return &Service{
+		App: a, grants: map[string]*grant{}, clients: map[string]*rate.Limiter{},
+		overall: rate.NewLimiter(maxGrants*claimRate, maxGrants*claimBurst),
+	}
 }
 func random(n int) string {
 	b := make([]byte, n)
@@ -127,7 +138,7 @@ func (s *Service) Issue(ctx context.Context, q Request, owner string, until time
 	if !until.IsZero() && until.Before(g.info.Expires) {
 		g.info.Expires = until
 	}
-	if ctx.Err() != nil || !s.allowed(g) || len(s.grants) >= 128 {
+	if ctx.Err() != nil || !s.allowed(g) || len(s.grants) >= maxGrants {
 		x.Close()
 		return Issued{}, errors.New("grant unavailable")
 	}
@@ -212,10 +223,28 @@ func (s *Service) admin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func deny(w http.ResponseWriter) { http.Error(w, "Unavailable", http.StatusForbidden) }
+func (s *Service) limited(w http.ResponseWriter) {
+	s.App.RecordClaimLimit()
+	deny(w)
+}
+
+func claimClient(r *http.Request) string {
+	if _, ok := r.Context().Value(http.LocalAddrContextKey).(*net.UnixAddr); ok {
+		// Only the private gateway socket can supply this header.
+		return r.Header.Get("X-Forwarded-For")
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return host
+}
+
 func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 	p := s.App.Config().Share
-	if p == nil || r.Header.Get("Origin") != p.URL || !s.attempts.Allow() {
+	if p == nil || r.Header.Get("Origin") != p.URL {
 		deny(w)
+		return
+	}
+	if !s.overall.Allow() {
+		s.limited(w)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
@@ -226,16 +255,48 @@ func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 	a, b := digest(r.PostForm.Get("token")), digest(r.PostForm.Get("code"))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The aggregate limiter bounds new entries between cleanups. Charge
+	// client budgets only for failures, since proxies can share an address.
+	now := time.Now()
+	if !now.Before(s.nextCleanup) {
+		for ip, l := range s.clients {
+			if l.TokensAt(now) >= claimBurst {
+				delete(s.clients, ip)
+			}
+		}
+		s.nextCleanup = now.Add(time.Second)
+	}
+	ip := claimClient(r)
+	client := s.clients[ip]
+	if client != nil && client.TokensAt(now) < 1 {
+		s.limited(w)
+		return
+	}
 	for _, g := range s.grants {
-		if !g.info.Claimed && same(a, g.token) && same(b, g.code) && s.allowed(g) {
+		if g.info.Claimed || !same(a, g.token) {
+			continue
+		}
+		if g.attempts == nil {
+			g.attempts = rate.NewLimiter(claimRate, claimBurst)
+		}
+		if !g.attempts.Allow() {
+			s.limited(w)
+			return
+		}
+		if same(b, g.code) && s.allowed(g) {
 			v := random(32)
 			g.session = digest(v)
 			g.info.Claimed = true
-			http.SetCookie(w, &http.Cookie{Name: cookie, Value: v, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", Expires: g.info.Expires})
-			http.Redirect(w, r, "/file", http.StatusSeeOther)
+			http.SetCookie(w, &http.Cookie{Name: cookiePrefix + g.info.ID, Value: v, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", Expires: g.info.Expires})
+			http.Redirect(w, r, "/file/"+g.info.ID, http.StatusSeeOther)
 			return
 		}
 	}
+	if client == nil {
+		client = rate.NewLimiter(claimRate, claimBurst)
+		s.clients[ip] = client
+	}
+	client.Allow()
 	deny(w)
 }
 func parseRange(header string, size int64) (int64, int64, error) {
@@ -265,21 +326,16 @@ func parseRange(header string, size int64) (int64, int64, error) {
 	return start, min(last, size-1) - start + 1, nil
 }
 func (s *Service) file(w http.ResponseWriter, r *http.Request) {
-	v, e := r.Cookie(cookie)
-	if e != nil {
+	id := r.PathValue("id")
+	cookies := r.CookiesNamed(cookiePrefix + id)
+	if len(cookies) != 1 {
 		deny(w)
 		return
 	}
-	h := digest(v.Value)
+	h := digest(cookies[0].Value)
 	s.mu.Lock()
-	var g *grant
-	for _, j := range s.grants {
-		if j.info.Claimed && same(j.session, h) && s.allowed(j) && j.cancel == nil {
-			g = j
-			break
-		}
-	}
-	if g == nil {
+	g := s.grants[id]
+	if g == nil || !g.info.Claimed || !same(g.session, h) || !s.allowed(g) || g.cancel != nil {
 		s.mu.Unlock()
 		deny(w)
 		return
@@ -294,15 +350,39 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request) {
 		g.cancel = nil
 		if g.revoked {
 			g.data.Close()
+		} else if !s.allowed(g) {
+			s.drop(g)
 		}
 	}()
+	// Each grant pins a single immutable representation for its entire lifetime.
+	tag := strconv.Quote(g.info.ID)
+	w.Header().Set("ETag", tag)
 	header := r.Header.Get("Range")
+	if values := r.Header.Values("If-Range"); len(values) != 0 && (len(values) != 1 || values[0] != tag) {
+		header = ""
+	}
 	start, n, e := parseRange(header, g.info.Size)
 	if e != nil {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", g.info.Size))
 		w.WriteHeader(416)
 		return
 	}
+	// A canceled context alone cannot interrupt a blocked socket write.
+	// Wait for any running callback before net/http can reuse the connection.
+	controller := http.NewResponseController(w)
+	if controller.SetWriteDeadline(g.info.Expires) == nil {
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			controller.SetWriteDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
+	w.Header().Set(expiryHeader, g.info.Expires.Format(time.RFC3339Nano))
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("Content-Disposition", "attachment; filename=snapshot.tar")
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -320,7 +400,7 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request) {
 func (s *Service) Public() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /claim", s.claim)
-	mux.HandleFunc("GET /file", s.file)
+	mux.HandleFunc("GET /file/{id}", s.file)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		nonce := random(20)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

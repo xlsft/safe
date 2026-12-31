@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -27,16 +28,25 @@ func (a *App) enqueue(v event.Event) {
 		if !slices.Contains(adapter.Events, v.Kind) {
 			continue
 		}
-		dir := filepath.Join(c.Runtime.State, "outbox", name)
-		b, _ := json.Marshal(v)
-		path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID))
-		files, _ := os.ReadDir(dir)
-		if len(files) >= 256 || local.CheckDisk(c) != nil || local.Write(c, path, b, true) != nil {
+		var err error
+		if v.Kind == "expired" || v.Kind == "recovered" {
+			err = a.enqueueIncident(c, name, v)
+		} else {
+			err = queueEvent(c, name, v)
+		}
+		if err != nil {
 			a.metrics.add("safe_integration_dropped_total", name, 1)
 			slog.Warn("delivery queue full or unavailable", "integration", name)
 		}
 	}
 }
+
+func queueEvent(c *config.Config, name string, v event.Event) error {
+	file := fmt.Sprintf("%020d-%s.json", v.At.UnixNano(), v.ID)
+	b, _ := json.Marshal(v)
+	return local.Enqueue(c, filepath.Join(c.Runtime.State, "outbox", name, file), b, 256)
+}
+
 func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, ev event.Event) error {
 	resolve := a.resolver(c)
 	switch {
@@ -65,8 +75,8 @@ func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, 
 	}
 }
 
-// Existing outbox files contain a bare event. Keep the provider deadline
-// alongside it locally and pass only the event to the integration.
+// Older queue entries may carry their own deadline. Preserve it even if a
+// subscription change means we will discard this event.
 type queuedEvent struct {
 	event.Event
 	RetryAt time.Time `json:"retry_at,omitzero"`
@@ -92,6 +102,50 @@ func moveQueued(src, dst string) error {
 	return dir.Sync()
 }
 
+func retryPath(c *config.Config, name string) string {
+	return filepath.Join(c.Runtime.State, "retry", name)
+}
+
+// Persist the minimum delay independently of the rejected event. The named
+// adapter can restart with a different event filter or no queue (heartbeat).
+func saveRetry(c *config.Config, name string, err error) time.Time {
+	rejection, ok := errors.AsType[*webhook.Rejection](err)
+	if !ok || rejection.RetryAfter <= 0 {
+		return time.Time{}
+	}
+	deadline := time.Now().UTC().Add(rejection.RetryAfter)
+	if local.Write(c, retryPath(c, name), []byte(deadline.Format(time.RFC3339Nano)), false) != nil {
+		slog.Warn("could not persist integration cooldown", "integration", name)
+	}
+	return deadline
+}
+
+func waitUntil(ctx context.Context, at time.Time) error {
+	if remaining := time.Until(at); remaining > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(remaining):
+		}
+	}
+	return nil
+}
+
+func waitRetry(ctx context.Context, c *config.Config, name string) error {
+	b, err := secret.File(retryPath(c, name), true)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	at, err := time.Parse(time.RFC3339Nano, string(b))
+	if err != nil {
+		return err
+	}
+	return waitUntil(ctx, at)
+}
+
 func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integration, name, file string, ev queuedEvent) (string, error) {
 	base, stamp, marked := strings.Cut(strings.TrimSuffix(filepath.Base(file), ".json"), ".retry-")
 	if marked {
@@ -103,12 +157,11 @@ func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integra
 			ev.RetryAt = at
 		}
 	}
-	if remaining := time.Until(ev.RetryAt); remaining > 0 {
-		select {
-		case <-ctx.Done():
-			return file, ctx.Err()
-		case <-time.After(remaining):
-		}
+	if err := waitUntil(ctx, ev.RetryAt); err != nil {
+		return file, err
+	}
+	if !slices.Contains(v.Events, ev.Kind) {
+		return file, nil
 	}
 	base = filepath.Join(filepath.Dir(file), base)
 	marker := func(at time.Time) string { return base + ".retry-" + at.UTC().Format(time.RFC3339Nano) + ".json" }
@@ -124,15 +177,8 @@ func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integra
 		return pending, nil
 	}
 	next := base + ".json"
-	if rejection, ok := errors.AsType[*webhook.Rejection](e); ok && rejection.RetryAfter > 0 {
-		ev.RetryAt = time.Now().UTC().Add(rejection.RetryAfter)
-		data, err := json.Marshal(ev)
-		if err == nil {
-			err = local.Write(c, pending, data, false)
-		}
-		if err != nil {
-			next = marker(ev.RetryAt)
-		}
+	if deadline := saveRetry(c, name, e); !deadline.IsZero() {
+		next = marker(deadline)
 	}
 	if err := moveQueued(pending, next); err != nil {
 		slog.Warn("could not finalize delivery cooldown", "integration", name)
@@ -158,23 +204,48 @@ func nextQueued(dir string) (string, error) {
 	return "", nil
 }
 
+// A failed recovery export ends startup before the normal workers run. Give
+// alert subscribers one bounded chance to drain, without signaling liveness.
+func (a *App) flushStartup(ctx context.Context, c *config.Config) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var workers sync.WaitGroup
+	for name, v := range c.Integrations {
+		if slices.Contains(v.Events, "recovery_failed") || slices.Contains(v.Events, "cleanup_failed") {
+			workers.Go(func() { a.deliveryLoop(ctx, name, true) })
+		}
+	}
+	workers.Wait()
+}
+
 func (a *App) deliver(ctx context.Context, name string) {
+	a.deliveryLoop(ctx, name, false)
+}
+
+func (a *App) deliveryLoop(ctx context.Context, name string, drain bool) {
 	delay := time.Second
 	for ctx.Err() == nil {
 		c := a.Config()
 		v, ok := c.Integrations[name]
-		if !ok {
+		if !ok || drain && v.Heartbeat != nil {
 			return
 		}
-		var e error
+		e := waitRetry(ctx, c, name)
 		wait := time.Second
-		if v.Heartbeat != nil {
+		if e == nil && v.Heartbeat != nil {
 			e = a.send(ctx, c, v, event.Event{})
+			saveRetry(c, name, e)
 			wait, _ = time.ParseDuration(v.Heartbeat.Every)
-		} else {
+		} else if e == nil {
+			if err := a.promoteIncident(c, name); err != nil {
+				slog.Warn("could not restore pending incident", "integration", name)
+			}
 			dir := filepath.Join(c.Runtime.State, "outbox", name)
 			var file string
 			file, e = nextQueued(dir)
+			if drain && file == "" && e == nil {
+				return
+			}
 			if file != "" {
 				var ev queuedEvent
 				var b []byte
@@ -182,11 +253,8 @@ func (a *App) deliver(ctx context.Context, name string) {
 				if e == nil {
 					e = json.Unmarshal(b, &ev)
 				}
-				if e == nil && slices.Contains(v.Events, ev.Kind) {
+				if e == nil {
 					file, e = a.sendQueued(ctx, c, v, name, file, ev)
-					if e != nil && e == ctx.Err() {
-						return // interrupted during a persisted cooldown
-					}
 				}
 				if e == nil {
 					e = os.Remove(file)
@@ -195,8 +263,14 @@ func (a *App) deliver(ctx context.Context, name string) {
 			}
 		}
 		if e != nil {
+			if errors.Is(e, ctx.Err()) {
+				return
+			}
 			a.metrics.add("safe_integration_errors_total", name, 1)
 			slog.Warn("delivery failed", "integration", name)
+			if drain {
+				return
+			}
 			wait = delay
 			if rejection, ok := errors.AsType[*webhook.Rejection](e); ok {
 				wait = max(wait, rejection.RetryAfter)

@@ -272,7 +272,7 @@ func TestCLIDownload(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	get := func(status int) []byte {
-		q, e := http.NewRequest("GET", base+"/file", nil)
+		q, e := http.NewRequest("GET", base+res.Header.Get("Location"), nil)
 		must(t, e)
 		q.AddCookie(res.Cookies()[0])
 		r, e := client.Do(q)

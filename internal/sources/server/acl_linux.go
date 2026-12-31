@@ -17,7 +17,7 @@ func makeRestoreRoot(path string) error {
 // Directories receive their archived attributes after their children. Clear
 // the new root first so no ACL from the destination propagates into the tree.
 func clearInheritedACL(path string) error {
-	for _, name := range []string{"system.posix_acl_default", accessACL} {
+	for _, name := range []string{defaultACL, accessACL} {
 		if err := unix.Lremovexattr(path, name); err != nil && err != unix.ENODATA && err != unix.ENOTSUP {
 			return fmt.Errorf("remove inherited %s: %w", name, err)
 		}

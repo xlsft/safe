@@ -7,14 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/sys/unix"
 
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
@@ -119,7 +123,13 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 		if e = keyring.Add(agent.AddedKey{PrivateKey: private}); e != nil {
 			return e
 		}
-		dir, e := os.MkdirTemp(a.Dir, "agent-")
+		// Reserve space for MkdirTemp's random suffix and the socket name.
+		// Keep the socket in a private 0700 directory even for long state paths.
+		base := a.Dir
+		if len(filepath.Join(base, "agent-4294967295", "s")) >= len(unix.RawSockaddrUnix{}.Path) {
+			base = "/tmp"
+		}
+		dir, e := os.MkdirTemp(base, "agent-")
 		if e != nil {
 			return e
 		}
@@ -146,7 +156,9 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 				}()
 			}
 		}()
-		args = append(args, "-oIdentityFile=none", "-oIdentityAgent="+sock, "-oIdentitiesOnly=no")
+		// Keep paths out of OpenSSH's option parser and bypass any configured agent.
+		proc.Env = append(proc.Environ(), "SSH_AUTH_SOCK="+sock)
+		args = append(args, "-oIdentityFile=none", "-oIdentityAgent=SSH_AUTH_SOCK", "-oIdentitiesOnly=no")
 	}
 	proc.Args = append(append(proc.Args, args...), "--", v.Host, cmd)
 	proc.Stdin = stdin
@@ -176,7 +188,9 @@ func (a Access) Capture(ctx context.Context, sink Sink) error {
 	if e != nil {
 		return e
 	}
-	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error { return receive(r, sink) })
+	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error {
+		return receiveTree(r, v.Mounts, sink)
+	})
 }
 func (a Access) Hook(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -188,13 +202,55 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	if a.Server.Local {
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
-		return cmd.Run()
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		err := cmd.Wait()
+		// A shell may exit before its children, including during cancellation.
+		// Give the group a bounded time to drain even if ctx has expired.
+		end := time.Now().Add(time.Second)
+		for HookGroupActive(cmd.Process.Pid) {
+			if time.Now().After(end) {
+				return errors.Join(err, &PendingHook{Group: cmd.Process.Pid})
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return err
 	}
 	var quoted []string
 	for _, s := range args {
 		quoted = append(quoted, "'"+strings.ReplaceAll(s, "'", "'\\''")+"'")
 	}
 	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
+}
+
+// PendingHook prevents cleanup from racing a local hook's remaining children.
+type PendingHook struct{ Group int }
+
+func (e *PendingHook) Error() string {
+	return fmt.Sprintf("local hook process group %d may still be running", e.Group)
+}
+
+// HookGroupActive probes the group without signaling processes on a later
+// retry, when its numeric ID could have been reused.
+func HookGroupActive(group int) bool {
+	return groupActive(group, os.Getpid() == 1)
+}
+
+func groupActive(group int, reap bool) bool {
+	for !errors.Is(unix.Kill(-group, 0), unix.ESRCH) {
+		// As container init we inherit orphaned descendants. Reap only
+		// children from this group and only after the leader has exited.
+		if !reap {
+			return true
+		}
+		if pid, _ := unix.Wait4(-group, nil, unix.WNOHANG, nil); pid <= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error { return WriteEntry(out, v, r) }

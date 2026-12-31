@@ -77,9 +77,10 @@ func TestQueueIsolationAndMetrics(t *testing.T) {
 	if strings.Contains(rr.Body.String(), "private") || !strings.Contains(rr.Body.String(), "safe_backup_last_success_timestamp_seconds") {
 		t.Fatal(rr.Body)
 	}
+	active := a.activeConfig()
 	next := *c
 	next.Runtime.State = "/other"
-	if a.Reload(context.Background(), &next) == nil || a.Config() != c {
+	if a.Reload(context.Background(), &next) == nil || a.activeConfig() != active {
 		t.Fatal("reload mutated live config")
 	}
 }
@@ -92,8 +93,9 @@ func TestReloadKeepsGatewayLifecycleConsistent(t *testing.T) {
 	for _, pair := range [][2]*config.Config{{c, &without}, {&without, c}} {
 		a, e := Open(t.Context(), pair[0], Options{AllowHooks: true})
 		must(t, e)
+		active := a.activeConfig()
 		reject(t, a.Reload(t.Context(), pair[1]))
-		if a.Config() != pair[0] {
+		if a.activeConfig() != active {
 			t.Fatal("activated a plan with an unavailable listener")
 		}
 		a.Close()

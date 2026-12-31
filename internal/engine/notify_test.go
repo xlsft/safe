@@ -107,6 +107,7 @@ func TestDeliveryOutbox(t *testing.T) {
 		t.Fatal("retry not acknowledged")
 	}
 	a.deliver(t.Context(), "removed")
+	c = a.activeConfig()
 	c.Runtime.Cache = filepath.Join(c.Runtime.State, "occupied")
 	must(t, os.WriteFile(c.Runtime.Cache, nil, 0600))
 	a.emit(event.Event{Kind: "completed"})
@@ -356,7 +357,7 @@ func TestWebhookRequiresDurableReservation(t *testing.T) {
 	})
 	dir := t.TempDir()
 	for _, file := range []string{"gone.json", "bad.retry-invalid.json"} {
-		_, err = a.sendQueued(t.Context(), c, v, "audit", filepath.Join(dir, file), queuedEvent{})
+		_, err = a.sendQueued(t.Context(), c, v, "audit", filepath.Join(dir, file), queuedEvent{Event: event.Event{Kind: "completed"}})
 		reject(t, err)
 	}
 	src, dst := dir+"/source", dir+"/occupied"

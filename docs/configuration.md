@@ -45,12 +45,15 @@ Choose exactly one access method. Use `server: {local: true}` to read files on t
 | `port` | Optional integer 1–65535, defaults to SSH configuration |
 | `root` | Absolute directory to copy, default `/` |
 | `hooks` | Optional commands around capture. Omit to run neither. See [capture hooks](#capture-hooks). |
+| `mounts` | Optional list of required Linux mount points relative to the selected root, e.g. `[/data, /srv]`. Use `[/]` when the root itself must be mounted. |
 | `include` | Optional nonempty list of distinct paths anchored at the selected root. Omit to take the entire tree. |
 | `exclude` | Optional nonempty list of distinct paths to omit from the selection. Defaults to no additional exclusions. |
 
 Match a file or a directory and its descendants at path boundaries. With `root: /host`, `include: [/srv]` and `exclude: [/srv/logs]`, Safe reads `/host/srv/data`, skips `/host/srv/logs` and still includes `/host/srv/logstash`. Walk necessary ancestors without including their siblings. Do not follow symlink components to resolve filters. Missing explicit includes fail the run. An absent exclusion is harmless.
 
 Exclusions win regardless of order. Reject relative paths, traversal, globs and a selection entirely masked by exclusions. Apply mandatory mount and self-exclusion rules even when explicitly included. The top-level `include` loads YAML files and is independent of these filters.
+
+On Linux, Safe records selected mount boundaries in the root entry. A change during the walk fails capture. A boundary missing since the previous successful capture of the same selection fails publication, even if the underlying directory exists. For a planned removal, change the selection explicitly and review the held snapshot. The first capture and upgrades from older snapshots have no baseline. Specify `mounts` to require volumes from the first run. Upgrade SSH readers and network peers together. The check observes mount paths in the reader's namespace and cannot identify a replacement disk mounted in the same place.
 
 Local reads use the process identity and mount namespace. In a container, mount the intended host tree read-only and use an explicit root such as `server: {local: true, root: /host}`. An exclusion of `/var/tmp` then skips `/host/var/tmp`. Check the mount before scanning. The container's own root is a different tree.
 
@@ -70,14 +73,17 @@ Copy local filesystems under the root, including separate boot and data partitio
 | --- | --- | --- |
 | File and directory names | Raw bytes, including non-UTF-8 names | Names accepted by the destination filesystem |
 | Numeric owner and group, file and directory mode | Preserved | Preserved |
-| Hard links and symbolic link targets | Preserved | Preserved |
+| Hard links, including links to symlinks | Preserved | Preserved |
+| Symlink targets and permissions | Requires mode 0777 | Preserved |
 | Modification time | Includes dangling symlinks | Includes dangling symlinks |
 | Extended attributes | As exposed by the filesystem | As exposed by the filesystem |
 | Access control lists | POSIX ACLs exposed as extended attributes | Native macOS ACLs, checked after writing |
 
+Use v0.4.0 or later for capture and restore when multiple names share a symlink inode. Older snapshots recorded each name as a separate symlink.
+
 Safe preserves extended attribute names and values byte for byte. Upgrade senders, receivers and restore tools to v0.3.2 or later before capturing non-UTF-8 attribute names. Older readers reject entries containing such names. Files with ordinary attribute names keep the original encoding. An upgrade cannot recover bytes already replaced in older captures.
 
-Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata, including a native macOS ACL on Linux. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
+Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata. Restore entries with Linux POSIX ACLs on Linux and entries with native macOS ACLs on macOS. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 
 ### Capture hooks
 
@@ -93,6 +99,8 @@ server:
 ```
 
 The operator installs these example programs. The proposed runner requires `--allow-hooks` or the embedded equivalent to enable them. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
+
+Keep local hooks in the foreground and in the process group Safe creates for them. On cancellation Safe terminates the group and waits for it to exit before starting `after`. If a process remains, Safe keeps the cleanup journal. Check the service and the reported process group before retrying `safe cleanup`. A detached process or a remote command can outlive cancellation.
 
 1. Preflight credentials, capacity, executable access and the destination. Record the pending cleanup durably before attempting `before`.
 2. Run `before`, validate the resulting root and capture files to the encrypted store in bounded chunks. A nonzero exit, timeout or lost SSH session fails capture.

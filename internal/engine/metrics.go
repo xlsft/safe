@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
@@ -38,7 +39,7 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	if err != nil {
 		kind = "failed"
 	}
-	if s.Reason != "" {
+	if errors.Is(err, ErrHeld) {
 		kind = "held"
 	}
 	m.record(fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind), 1, true)
@@ -50,6 +51,12 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 		}
 	}
 }
+
+// RecordClaimLimit counts throttled download claims without exposing grant or client IDs.
+func (a *App) RecordClaimLimit() {
+	a.metrics.record("safe_share_claim_rate_limited_total", 1, true)
+}
+
 func (a *App) Metrics() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/metrics" {
@@ -85,13 +92,17 @@ func (a *App) refresh(ctx context.Context, c *config.Config) {
 		if e != nil {
 			continue
 		}
-		rows, e := r.History(ctx, name, false)
-		if e != nil {
-			continue
-		}
-		held, e := r.History(ctx, name, true)
-		if e == nil {
-			a.metrics.history(name, rows, len(held))
-		}
+		a.refreshSource(ctx, r, name)
+	}
+}
+
+func (a *App) refreshSource(ctx context.Context, r *repo.Repo, name string) {
+	rows, e := r.History(ctx, name, false)
+	if e != nil {
+		return
+	}
+	held, e := r.History(ctx, name, true)
+	if e == nil {
+		a.metrics.history(name, rows, len(held))
 	}
 }

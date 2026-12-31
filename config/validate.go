@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,10 @@ func validURL(s string) bool {
 	}
 	return true
 }
+func validRetries(n *int) bool {
+	return n != nil && *n >= 0 && *n <= 10
+}
+
 func (c *Config) Validate() error {
 	routes := map[string]bool{}
 	if n := c.Node; n != nil {
@@ -38,6 +43,9 @@ func (c *Config) Validate() error {
 	for name, v := range c.Receive {
 		if c.Node == nil || c.Node.Listen == "" {
 			return fmt.Errorf("receive: node.listen required")
+		}
+		if v.Concurrency < 1 || v.Concurrency > 128 {
+			return fmt.Errorf("receive.%s.concurrency: expected a count from 1 to 128", name)
 		}
 		if _, ok := c.Stores[v.To]; !ok {
 			return fmt.Errorf("receive.%s: unknown store", name)
@@ -64,11 +72,17 @@ func (c *Config) Validate() error {
 	if Inside(r.State, r.Cache) || Inside(r.Cache, r.State) {
 		return fmt.Errorf("runtime: overlapping state and cache")
 	}
-	if c.Keychain.File == c.Keychain.Identity || Inside(c.Keychain.Identity, r.State) || Inside(c.Keychain.Identity, r.Cache) {
-		return fmt.Errorf("keychain.identity: place unlock identity outside state and cache")
+	if err := r.CheckKeychain(c.Keychain.File, c.Keychain.Identity); err != nil {
+		return err
 	}
 	if Bytes(c.Limits.Disk.Max) <= 0 || Bytes(c.Limits.Disk.Reserve) <= 0 || Bytes(c.Limits.Bandwidth) < 0 {
 		return fmt.Errorf("limits: invalid size")
+	}
+	if c.Limits.Concurrency < 1 {
+		return fmt.Errorf("limits.concurrency: must be positive")
+	}
+	if !validRetries(c.Limits.Retries) {
+		return fmt.Errorf("limits.retries: expected a count from 0 to 10")
 	}
 	if _, e := time.ParseDuration(c.Limits.Timeout); e != nil {
 		return fmt.Errorf("limits.timeout: invalid duration")
@@ -78,7 +92,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("share.url: invalid origin")
 		}
 		for i, k := range c.Share.Sources {
-			if _, ok := c.Sources[k]; !ok && !routes[k] {
+			source, ok := c.Sources[k]
+			if source.Parent != "" {
+				return fmt.Errorf("share.sources.%d: configure sharing for %q on the receiver", i, k)
+			}
+			if !ok && !routes[k] {
 				return fmt.Errorf("share.sources.%d: unknown source %q", i, k)
 			}
 		}
@@ -113,6 +131,20 @@ func (c *Config) Validate() error {
 	}
 	for k, s := range c.Sources {
 		f := func(key, msg string) error { return fmt.Errorf("sources.%s.%s: %s", k, key, msg) }
+		if s.Tags < 0 {
+			return f("tags", "must not be negative")
+		}
+		if s.Keep != nil && len(s.Keep) == 0 {
+			return f("keep", "specify at least one retention rule")
+		}
+		for kind, count := range s.Keep {
+			if !slices.Contains([]string{"last", "daily", "weekly", "monthly", "yearly"}, kind) {
+				return f("keep."+kind, "unknown retention rule")
+			}
+			if count < 1 {
+				return f("keep."+kind, "count must be positive")
+			}
+		}
 		if s.Parent != "" {
 			if c.Node == nil || c.Node.Parent == "" || s.To != "" {
 				return f("to", "requires node.network and node.parent without a local destination")
@@ -123,6 +155,9 @@ func (c *Config) Validate() error {
 		if _, e := s.Schedule.Next(now); e != nil {
 			return f("schedule", e.Error())
 		}
+		if !validRetries(s.Limits.Retries) {
+			return f("limits.retries", "expected a count from 0 to 10")
+		}
 		if _, e := time.ParseDuration(s.Limits.Timeout); e != nil || Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
 			return f("limits", "invalid duration or size")
 		}
@@ -131,6 +166,11 @@ func (c *Config) Validate() error {
 			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
 				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {
 					return f("server", "invalid path "+p)
+				}
+			}
+			for _, p := range v.Mounts {
+				if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") || !Selected(p, v.Include, v.Exclude, true) {
+					return f("server.mounts", "expected a selected absolute path")
 				}
 			}
 			for _, p := range v.Include {

@@ -89,7 +89,7 @@ func (x *Export) stream(ctx context.Context, w io.Writer, start, end int64) (int
 		}
 		skip := max(int64(0), start-base)
 		if skip > 0 {
-			if _, e := io.CopyN(io.Discard, r, skip); e != nil {
+			if e := repo.Skip(r, skip); e != nil {
 				return e
 			}
 		}

@@ -36,7 +36,7 @@ func bad(t *testing.T, e error) {
 func TestMountSelection(t *testing.T) {
 	d := t.TempDir()
 	file := d + "/mounts"
-	_, e := loadMounts("/", file)
+	_, e := mountInventory("/", file, false)
 	ok(t, e)
 	_, e = loadMounts("/", d)
 	bad(t, e)
@@ -51,7 +51,7 @@ func TestMountSelection(t *testing.T) {
 `), 0600))
 	skip, e := loadMounts("/data", file)
 	ok(t, e)
-	if !skip["/data/temp files"] || !skip["/data/bind"] || len(skip) != 2 {
+	if !skip["/data/temp files"] || !skip["/data/bind"] || len(skip) != 4 || skip["/data"] || skip["/data/boot"] {
 		t.Fatal(skip)
 	}
 }

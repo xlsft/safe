@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"strings"
 	"time"
@@ -28,6 +29,9 @@ type Entry struct {
 	Headers  map[string]string `json:",omitempty"`
 	Metadata map[string]string `json:",omitempty"`
 	Version  string            `json:",omitempty"`
+
+	// Only the root entry carries selected Linux mount boundaries.
+	Mounts [][]byte `json:",omitempty"`
 
 	// Darwin stores native ACLs separately from extended attributes.
 	DarwinACL []byte `json:",omitempty"`
@@ -117,7 +121,7 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 		if w.links == nil {
 			w.links = make(map[[sha256.Size]byte]int64)
 		}
-		w.links[sha256.Sum256(entry.Link)]++
+		w.links[linkKey(entry.Link, fs.FileMode(entry.Mode)&fs.ModeSymlink != 0)]++
 	}
 	w.root.Count++
 	w.root.Bytes += entry.Size
@@ -189,13 +193,22 @@ func (w *Writer) Finish() (Snapshot, error) {
 	return s, nil
 }
 
+// A hard link to a symlink must resolve to the symlink inode itself.
+// NUL cannot occur in a Unix path, so the two keys stay distinct.
+func linkKey(path []byte, symlink bool) [sha256.Size]byte {
+	if symlink {
+		path = append([]byte{0}, path...)
+	}
+	return sha256.Sum256(path)
+}
+
 // Resolve all targets in one pass over manifest metadata. Each skips payloads.
 func (w *Writer) countLinks(s *Snapshot) error {
 	err := w.r.Each(w.ctx, *s, func(v Entry, _ io.Reader) error {
-		if v.Kind != "file" {
+		if v.Kind != "file" && v.Kind != "symlink" {
 			return nil
 		}
-		key := sha256.Sum256(v.Path)
+		key := linkKey(v.Path, v.Kind == "symlink")
 		n := w.links[key]
 		if n == 0 {
 			return nil
@@ -224,6 +237,10 @@ func (r *Repo) ValidateRoot(ctx context.Context, s Snapshot) error {
 	if e != nil {
 		return e
 	}
+	return validateRootBytes(s, b)
+}
+
+func validateRootBytes(s Snapshot, b []byte) error {
 	expected, e := json.Marshal(s.Root)
 	if e != nil || s.Version != 1 || hash(b) != s.ID || !bytes.Equal(b, expected) || s.First == "" || s.BlockSize <= 0 || s.BlockSize > maxBlock {
 		return ErrCorrupt
@@ -289,27 +306,63 @@ func (it *Iterator) Next() (Item, error) {
 type reader struct {
 	it   *Iterator
 	left int64
-	buf  *bytes.Reader
+	buf  []byte
+}
+
+// next skips a whole block by its validated length, or loads and verifies
+// the payload when the caller needs any bytes from it.
+func (r *reader) next(skip int64) error {
+	i, err := r.it.Next()
+	if err != nil || i.Block == nil || int64(i.Block.Length) > r.left {
+		return ErrCorrupt
+	}
+	if n := int64(i.Block.Length); n <= skip {
+		r.left -= n
+		return nil
+	}
+	r.buf, err = r.it.r.ReadBlock(r.it.ctx, r.it.snap.Source, *i.Block)
+	return err
 }
 
 func (r *reader) Read(p []byte) (int, error) {
 	if r.left == 0 {
 		return 0, io.EOF
 	}
-	if r.buf == nil || r.buf.Len() == 0 {
-		i, e := r.it.Next()
-		if e != nil || i.Block == nil || int64(i.Block.Length) > r.left {
-			return 0, ErrCorrupt
+	if len(r.buf) == 0 {
+		if err := r.next(0); err != nil {
+			return 0, err
 		}
-		b, e := r.it.r.ReadBlock(r.it.ctx, r.it.snap.Source, *i.Block)
-		if e != nil {
-			return 0, e
-		}
-		r.buf = bytes.NewReader(b)
 	}
-	n, e := r.buf.Read(p)
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
 	r.left -= int64(n)
-	return n, e
+	return n, nil
+}
+
+// Skip advances an entry reader without fetching complete skipped blocks.
+// Synthetic archive records use ordinary readers and are discarded in memory.
+func Skip(rd io.Reader, n int64) error {
+	r, ok := rd.(*reader)
+	if !ok {
+		_, err := io.CopyN(io.Discard, rd, n)
+		return err
+	}
+	if n < 0 || n > r.left {
+		return ErrCorrupt
+	}
+	end := r.left - n
+	for r.left > end {
+		if len(r.buf) == 0 {
+			if err := r.next(r.left - end); err != nil {
+				return err
+			}
+			continue
+		}
+		discard := min(int64(len(r.buf)), r.left-end)
+		r.buf = r.buf[discard:]
+		r.left -= discard
+	}
+	return nil
 }
 
 // Each permits metadata-only passes. Unread blocks are skipped without fetching payloads.
@@ -337,18 +390,8 @@ func (r *Repo) Each(ctx context.Context, s Snapshot, visit func(Entry, io.Reader
 		if e = visit(*v, rd); e != nil {
 			return e
 		}
-		if rd.buf != nil {
-			rd.left -= int64(rd.buf.Len())
-		}
-		for rd.left > 0 {
-			i, e := it.Next()
-			if e != nil || i.Block == nil {
-				return ErrCorrupt
-			}
-			rd.left -= int64(i.Block.Length)
-		}
-		if rd.left != 0 {
-			return ErrCorrupt
+		if e = Skip(rd, rd.left); e != nil {
+			return e
 		}
 	}
 	if count != s.Count || size != s.Bytes {

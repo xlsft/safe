@@ -67,31 +67,38 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 			terminal = "verify_recovered"
 		}
 	}()
+	// Revoke approval before touching the cursor. A transient read error
+	// can leave the old success intact, and it may be unsafe to chmod it.
+	marker := verificationBase(path) + ".failed"
+	hasMarker, markerErr := verificationFallback(c, path, marker)
+	if markerErr == nil && !hasMarker {
+		markerErr = local.Write(c, marker, []byte(`{"ID":"pending"}`), true)
+	}
 	state, previous, e := readCursor(c, path, parts == 1)
 	if e != nil {
-		return e
+		return errors.Join(e, markerErr)
 	}
-	// The cursor lives outside the page directory. Invalidate it even
-	// when the directory itself is unavailable or its permissions changed.
-	marker := verificationBase(path) + ".failed"
-	hasMarker, err := verificationFallback(c, path, marker)
-	if err != nil {
+	// Reclaim abandoned pages even if space for the marker ran out.
+	var cleanupErr error
+	if markerErr == nil || prepareVerification(path) == nil {
+		cleanupErr = reclaimPages(c, path, state.Generation)
+	}
+	if markerErr != nil {
 		if state.ID != "" && !state.Failed {
 			state.Failed = true
 			if saveErr := state.save(c, path); saveErr != nil {
-				return errors.Join(err, saveErr, holdCursor(path, previous))
+				return errors.Join(markerErr, saveErr, holdCursor(path, previous))
 			}
 		}
-		return err
+		return markerErr
 	}
 	state.Failed = state.Failed || hasMarker
-	// Reclaim abandoned writes before reserving space even for the failure flag.
-	cleanupErr := reclaimPages(c, path, state.Generation)
 	failed = state.Failed
 	// A full check never resumes inline rows. Do not re-encode an older
 	// inventory merely to set the failure flag: it may exceed today's budget.
-	if parts == 1 {
+	if parts == 1 && state.Rows != nil {
 		state.Rows = nil
+		state.Cursor = 0
 	}
 	// Invalidate the previous success before the first repository request.
 	state.Failed = true
@@ -102,10 +109,8 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		return e
 	}
-	if hasMarker {
-		if err := os.Remove(marker); err != nil {
-			return err
-		}
+	if err := os.Remove(marker); err != nil {
+		return err
 	}
 	if cleanupErr != nil {
 		return cleanupErr
@@ -117,11 +122,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if state.ID != "" && state.ID != r.ID {
 		return errors.New("invalid verification journal")
 	}
-	rows, e := r.History(ctx, "", false)
-	if e != nil {
-		return e
-	}
-	held, e := r.History(ctx, "", true)
+	rows, held, _, e := checkedHistory(ctx, c, r, "")
 	if e != nil {
 		return e
 	}
@@ -211,7 +212,12 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if apply && r.ID != st.ID {
 		return nil, errors.New("repository changed since verification")
 	}
-	rows, e := r.History(ctx, "", false)
+	var rows []repo.Snapshot
+	if apply {
+		rows, _, _, e = checkedHistory(ctx, c, r, "")
+	} else {
+		rows, e = r.History(ctx, "", false)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -239,16 +245,27 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if st.Inventory != inventory(rows, nil) {
 		return nil, errors.New("inventory changed or unresolved holds remain, verify again before pruning")
 	}
-	if e = r.Retire(ctx, rows, expired); e != nil {
+	live, e := r.Retire(ctx, rows, expired)
+	if e != nil {
 		return nil, fmt.Errorf("retirement: %w", e)
 	}
 	if len(expired) != 0 {
 		// Carry coverage forward only for the known survivors. Never bless
 		// newly discovered receipts when retrying delayed collection.
-		st.Inventory = inventory(rows, expired)
+		st.Inventory = inventory(live, nil)
 		if e = st.save(c, path); e != nil {
 			return expired, e
 		}
 	}
-	return expired, r.Collect(ctx, 24*time.Hour)
+	e = r.Collect(ctx, live, 24*time.Hour)
+	if errors.Is(e, repo.ErrInventoryChanged) {
+		// Even if the next listing agrees again, require a fresh verification.
+		// The cursor may have been replaced above when carrying coverage forward.
+		_, current, err := readCursor(c, path, false)
+		if err == nil && current != nil {
+			err = holdCursor(path, current)
+		}
+		return expired, errors.Join(e, err)
+	}
+	return expired, e
 }

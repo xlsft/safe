@@ -21,6 +21,7 @@ import (
 	"github.com/xlsft/safe/internal/secret"
 )
 
+var ErrUnconfirmed = errors.New("publication unconfirmed")
 var ErrMissing = errors.New("object missing")
 var ErrExists = errors.New("object exists")
 var ErrCorrupt = errors.New("repository integrity check failed")
@@ -230,15 +231,29 @@ func (r *Repo) scope(source string) string {
 	return "v1/shared/"
 }
 func (r *Repo) put(ctx context.Context, key string, b []byte) error {
+	return r.putObject(ctx, key, b, false)
+}
+
+func (r *Repo) putObject(ctx context.Context, key string, b []byte, receipt bool) error {
 	sealed, e := r.cipher.Encrypt(b, []byte(r.ID+"/"+key))
 	if e != nil {
 		return e
 	}
 	e = r.Storage.Create(ctx, key, sealed)
 	if e != nil {
+		// S3 can accept the final PUT before cancellation reaches the
+		// client. Allow one bounded readback, never another write.
+		if receipt {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+		}
 		previous, readErr := r.get(ctx, key, int64(len(b)))
 		if readErr == nil && bytes.Equal(previous, b) {
 			return nil
+		}
+		if receipt && readErr != nil && !errors.Is(readErr, ErrMissing) {
+			return errors.Join(ErrUnconfirmed, e, readErr)
 		}
 	}
 	return e

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,9 +25,8 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 )
 
-// ErrUnconfirmed means the sender lost the reply after sending a complete capture.
-// Only the receiver can determine whether the snapshot was published.
-var ErrUnconfirmed = errors.New("receiver publication unconfirmed")
+// ErrUnconfirmed means a final receipt may exist but could not be confirmed.
+var ErrUnconfirmed = repo.ErrUnconfirmed
 
 var ErrHeld = errors.New("snapshot on hold")
 var errCleanup = errors.New("cleanup")
@@ -42,6 +42,15 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 	s, ok := c.Sources[name]
 	if !ok {
 		return Plan{}, errors.New("unknown source")
+	}
+	if s.S3 != nil {
+		src, err := s3client.New(ctx, *s.S3, a.resolver(c))
+		if err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+		if err = bucket.Probe(ctx, src); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
 	}
 	if s.Parent != "" {
 		return Plan{Source: name, Store: "parent:" + s.Parent, Hooks: hooks(s)}, nil
@@ -110,24 +119,17 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
 	start := time.Now()
+	replayed := false
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
-		if errors.Is(err, local.ErrBusy) || errors.Is(err, ErrUnconfirmed) {
-			// Neither a lock conflict nor a lost reply establishes a terminal result.
+		if replayed || errors.Is(err, local.ErrBusy) || errors.Is(err, ErrParentOffline) || errors.Is(err, ErrUnconfirmed) {
+			// Only report the first terminal result.
 			return
 		}
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.metrics.run(name, snap, err, start)
-		kind := "completed"
-		if err != nil {
-			kind = "failed"
-		}
-		if errors.Is(err, ErrHeld) {
-			kind = "held"
-		}
-		a.emit(event.Event{Source: name, Store: s.To, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
+		a.terminal(name, s.To, run, snap, err, start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -138,7 +140,8 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 			return snap, e
 		}
 		defer release()
-		return a.forward(ctx, c, name, run, s)
+		snap, replayed, err = a.forward(ctx, c, name, run, s)
+		return snap, err
 	}
 	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
 	if e != nil {
@@ -155,18 +158,17 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	rows, e := r.History(ctx, name, false)
+	rows, held, pins, e := checkedHistory(ctx, c, r, name)
 	if e != nil {
 		return snap, e
 	}
-	for _, row := range rows {
-		if row.Run == run {
-			return row, nil
+	previous, e := r.Outcome(ctx, name, run)
+	if !errors.Is(e, repo.ErrMissing) {
+		replayed = previous.ID != ""
+		if e == nil && previous.Reason != "" {
+			e = ErrHeld
 		}
-	}
-	held, e := r.History(ctx, name, true)
-	if e != nil {
-		return snap, e
+		return previous, e
 	}
 	a.metrics.history(name, rows, len(held))
 	if len(held) > 0 {
@@ -221,7 +223,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	reason, e := r.Guard(ctx, snap, s)
+	reason, e := r.GuardAgainst(ctx, snap, s, rows)
 	if e != nil {
 		return snap, e
 	}
@@ -232,6 +234,10 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
+	pins.observe(snap)
+	if e = pins.save(c); e != nil {
+		return snap, fmt.Errorf("snapshot %s recorded but receipt checkpoint failed: %w", snap.ID, e)
+	}
 	if reason != "" {
 		a.metrics.history(name, rows, 1)
 		return snap, ErrHeld
@@ -239,6 +245,34 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
 	return snap, nil
 }
+func (a *App) terminal(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+	a.metrics.run(name, snap, err, start)
+	kind := "completed"
+	if err != nil {
+		kind = "failed"
+	}
+	if errors.Is(err, ErrHeld) {
+		kind = "held"
+	}
+	a.emit(event.Event{Source: name, Store: store, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
+}
+
+// Older journals contain only the embedded Server fields. A local process
+// group is recorded only when we could not confirm that a hook stopped.
+type cleanupJournal struct {
+	config.Server
+	Group int `json:",omitempty"`
+}
+
+func retainHookGroup(c *config.Config, path string, v config.Server, err error) error {
+	pending, ok := errors.AsType[*server.PendingHook](err)
+	if !ok {
+		return err
+	}
+	raw, _ := json.Marshal(cleanupJournal{v, pending.Group})
+	return errors.Join(err, local.Write(c, path, raw, false))
+}
+
 func (a *App) capture(ctx context.Context, c *config.Config, name string, s config.Source, add server.Sink) (err error) {
 	v := *s.Server
 	// Reject a known private root before hooks. Resolve mount and link
@@ -250,10 +284,28 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 			}
 		}
 	}
+	if !a.opts.AllowHooks && hooks(s) {
+		return errHooksDisabled
+	}
 	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
 	if _, e := os.Stat(journal); !os.IsNotExist(e) {
 		return errors.New("outstanding cleanup: run safe cleanup before capture")
+	}
+	if v.Local {
+		// Check both commands before allowing preparation to change the host.
+		// The journal still covers replacement or removal after this check.
+		for _, args := range [][]string{v.Hooks.Before, v.Hooks.After} {
+			if len(args) == 0 {
+				continue
+			}
+			if !filepath.IsAbs(args[0]) {
+				return errors.New("hook requires absolute path")
+			}
+			if _, e := exec.LookPath(args[0]); e != nil {
+				return fmt.Errorf("local hook preflight: %w", e)
+			}
+		}
 	}
 	if len(v.Hooks.After) > 0 {
 		raw, _ := json.Marshal(v)
@@ -261,9 +313,13 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 			return e
 		}
 		defer func() {
+			if _, pending := errors.AsType[*server.PendingHook](err); pending {
+				err = fmt.Errorf("%w: %w", errCleanup, retainHookGroup(c, journal, v, err))
+				return
+			}
 			stop, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			e := access.Hook(stop, v.Hooks.After)
+			e := retainHookGroup(c, journal, v, access.Hook(stop, v.Hooks.After))
 			if e == nil {
 				e = os.Remove(journal)
 			}
@@ -302,18 +358,23 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 	if e != nil {
 		return e
 	}
-	var old config.Server
+	var old cleanupJournal
 	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || !slices.Equal(old.Hooks.After, s.Server.Hooks.After) {
 		return errors.New("cleanup configuration changed: manual review required")
 	}
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
+	if old.Group != 0 && (old.Group < 2 || server.HookGroupActive(old.Group)) {
+		return &server.PendingHook{Group: old.Group}
+	}
 	if e = access.Hook(ctx, s.Server.Hooks.After); e != nil {
-		return e
+		return retainHookGroup(c, path, *s.Server, e)
 	}
 	return os.Remove(path)
 }
 func (a *App) Review(ctx context.Context, source, id string, approve bool) error {
-	c := a.Config()
+	a.mu.RLock()
+	c := a.cfg
+	a.mu.RUnlock()
 	s, ok := lookupSource(c, source)
 	if !ok {
 		return errors.New("unknown source")
@@ -327,16 +388,26 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	if approve {
-		holds, e := r.History(ctx, source, true)
-		if e != nil {
-			return e
-		}
-		for _, hold := range holds {
-			if hold.ID == id && !strings.Contains(source, ".") && hold.Selection != selection(s) {
-				return errors.New("source configuration changed since hold")
-			}
-		}
+	if _, _, _, e = checkedHistory(ctx, c, r, source); e != nil {
+		return e
 	}
-	return r.Review(ctx, source, id, approve)
+	e = r.ReviewGuarded(ctx, source, id, approve, func(hold repo.Snapshot) (func(), error) {
+		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
+			return nil, errors.New("source configuration changed since hold")
+		}
+		a.mu.RLock()
+		if a.cfg != c {
+			a.mu.RUnlock()
+			return nil, errors.New("configuration reloaded during review")
+		}
+		return a.mu.RUnlock, nil
+	})
+	if e != nil {
+		return e
+	}
+	rows, held, _, e := checkedHistory(ctx, c, r, source)
+	if e == nil {
+		a.metrics.history(source, rows, len(held))
+	}
+	return e
 }

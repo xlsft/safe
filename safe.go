@@ -17,8 +17,8 @@ type Plan = engine.Plan
 var ErrHeld = engine.ErrHeld
 
 func Open(ctx context.Context, c *config.Config, opts Options) (*App, error) {
-	if c.Node != nil && c.Node.Parent != "" && opts.Forward == nil {
-		opts.Forward = network.Sender(c)
+	if c != nil && c.Node != nil && c.Node.Parent != "" && opts.Forward == nil {
+		opts.Forward = network.Sender(c.Clone())
 	}
 	return engine.Open(ctx, c, opts)
 }

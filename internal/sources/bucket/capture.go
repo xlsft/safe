@@ -23,6 +23,12 @@ func Capture(ctx context.Context, c *s3client.Client, add func(repo.Entry, io.Re
 		if e != nil {
 			return e
 		}
+		if aws.ToInt64(v.ContentLength) > s3client.MaxObjectSize {
+			return errors.New("source object exceeds S3 multipart restore limit")
+		}
+		if aws.ToInt32(v.MissingMeta) != 0 {
+			return errors.New("incomplete S3 metadata in HeadObject")
+		}
 		req := &s3.GetObjectInput{Bucket: &c.Config.Bucket, Key: &k}
 		if v.VersionId != nil && *v.VersionId != "null" {
 			req.VersionId = v.VersionId
@@ -36,6 +42,9 @@ func Capture(ctx context.Context, c *s3client.Client, add func(repo.Entry, io.Re
 			return e
 		}
 		defer o.Body.Close()
+		if aws.ToInt32(o.MissingMeta) != 0 {
+			return errors.New("incomplete S3 metadata in GetObject")
+		}
 		if o.ContentLength == nil || *o.ContentLength != aws.ToInt64(v.ContentLength) {
 			return errors.New("source changed during capture")
 		}

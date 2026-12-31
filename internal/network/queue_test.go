@@ -121,7 +121,7 @@ func TestDeliveryUsesReloadedReceiverTimeout(t *testing.T) {
 		reply, err := h.poll(node, Request{})
 		must(t, err)
 		deadline := h.data.Jobs[q.Source].RunUntil
-		if reply.ID != job.ID || deadline.Before(earliest) || deadline.After(time.Now().Add(window)) {
+		if reply.ID != job.ID || reply.Lease != window || deadline.Before(earliest) || deadline.After(time.Now().Add(window)) {
 			t.Fatalf("delivery %s got deadline %v, want %s window for %s", reply.ID, deadline, window, job.ID)
 		}
 	}
@@ -232,7 +232,7 @@ func TestLostPublicationResponseReplaysWithoutCapture(t *testing.T) {
 				go func() { io.Copy(io.Discard, r.Body); r.Body.Close() }()
 			} else {
 				r.Body.Close()
-				reply = Reply{Snapshot: &repo.Snapshot{ID: "published"}}
+				reply = Reply{Snapshot: &repo.Snapshot{ID: "published", Root: repo.Root{Run: id}}}
 			}
 		}
 		raw, err := json.Marshal(reply)

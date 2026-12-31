@@ -4,23 +4,60 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/transport/s3client"
 	"io"
 	"strings"
 	"time"
 )
 
-func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader, sourcePrefix string) error {
-	tail, ok := strings.CutPrefix(string(entry.Path), sourcePrefix)
-	if !ok || entry.Kind != "object" {
-		return repo.ErrCorrupt
+// RestoreSnapshot visits manifest metadata first, so even a late invalid
+// mapping or a duplicate in a legacy snapshot fails before the first PUT.
+func (c *Store) RestoreSnapshot(ctx context.Context, sourcePrefix string, each func(func(repo.Entry, io.Reader) error) error) error {
+	keys := make(s3client.KeySet)
+	if err := each(func(v repo.Entry, _ io.Reader) error {
+		key, err := c.restoreKey(v, sourcePrefix)
+		if err != nil {
+			return err
+		}
+		return keys.Add(*key)
+	}); err != nil {
+		return err
 	}
-	k := c.Key(tail)
+	return each(func(v repo.Entry, rd io.Reader) error {
+		return c.Restore(ctx, v, rd, sourcePrefix)
+	})
+}
+
+func (c *Store) restoreKey(entry repo.Entry, sourcePrefix string) (*string, error) {
+	tail, ok := strings.CutPrefix(string(entry.Path), sourcePrefix)
+	if !ok || entry.Kind != "object" || len(entry.Path) == 0 {
+		return nil, repo.ErrCorrupt
+	}
+	if entry.Size > s3client.MaxObjectSize {
+		return nil, errors.New("object exceeds S3 multipart restore limit")
+	}
+	key := c.Key(tail)
+	if *key == "" {
+		return nil, errors.New("an S3 key equals the source prefix and would map to an empty key, choose a non-empty destination prefix")
+	}
+	if len(*key) > 1024 {
+		return nil, errors.New("restored S3 key exceeds 1024 bytes, choose a shorter destination prefix")
+	}
+	return key, nil
+}
+
+func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader, sourcePrefix string) (err error) {
+	k, err := c.restoreKey(entry, sourcePrefix)
+	if err != nil {
+		return err
+	}
 	h := func(s string) *string {
 		v, ok := entry.Headers[s]
 		if !ok {
@@ -40,18 +77,15 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 	if expires := h("expires"); expires != nil {
 		opts = append(opts, s3.WithAPIOptions(smithyhttp.SetHeaderValue("Expires", *expires)))
 	}
-	const part = 8 << 20
-	if entry.Size <= part {
-		b, e := secret.Read(reader, part)
+	const unit int64 = 8 << 20
+	if entry.Size <= unit {
+		b, e := secret.Read(reader, unit)
 		if e != nil {
 			return e
 		}
 		in.Body = bytes.NewReader(b)
 		_, e = c.API.PutObject(ctx, in, opts...)
 		return e
-	}
-	if entry.Size > 10000*int64(part) {
-		return errors.New("object exceeds multipart restore limit")
 	}
 	m, e := c.API.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: in.Bucket, Key: k, Metadata: in.Metadata,
@@ -67,23 +101,47 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		if !done {
 			stop, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			_, _ = c.API.AbortMultipartUpload(stop, &s3.AbortMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId})
+			_, abortErr := c.API.AbortMultipartUpload(stop, &s3.AbortMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId})
+			if abortErr != nil {
+				err = errors.Join(err, fmt.Errorf("failed to abort S3 multipart upload %q: %w", aws.ToString(m.UploadId), abortErr))
+			}
 		}
 	}()
 	var parts []types.CompletedPart
-	buf := make([]byte, part)
+	// Round up to an 8 MiB multiple to align with common block sizes.
+	// Buffer ordinary parts. Large parts replay the manifest on SDK retries.
+	part := ((entry.Size-1)/(s3client.MaxParts*unit) + 1) * unit
+	var buf []byte
+	if part == unit {
+		buf = make([]byte, unit)
+	}
 	for left := entry.Size; left > 0; {
-		b := buf[:min(left, part)]
-		if _, e = io.ReadFull(reader, b); e != nil {
-			return e
+		n := min(left, part)
+		var body io.ReadSeeker
+		if buf != nil {
+			if _, e = io.ReadFull(reader, buf[:n]); e != nil {
+				return e
+			}
+			body = bytes.NewReader(buf[:n])
+		} else if stream, ok := reader.(interface {
+			NextPart(int64) (io.ReadSeeker, error)
+		}); ok {
+			body, e = stream.NextPart(n)
+			if e != nil {
+				return e
+			}
+		} else if source, ok := reader.(io.ReaderAt); ok {
+			body = io.NewSectionReader(source, entry.Size-left, n)
+		} else {
+			return errors.New("large S3 restore requires a replayable reader")
 		}
 		pn := int32(len(parts) + 1)
-		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: bytes.NewReader(b)})
+		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: body})
 		if e != nil {
 			return e
 		}
 		parts = append(parts, types.CompletedPart{ETag: p.ETag, PartNumber: &pn})
-		left -= int64(len(b))
+		left -= n
 	}
 	_, e = c.API.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}, IfNoneMatch: in.IfNoneMatch})
 	done = e == nil

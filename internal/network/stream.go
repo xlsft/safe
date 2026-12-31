@@ -33,6 +33,14 @@ func check(out Reply, e error) (Reply, error) {
 	switch out.Error {
 	case "":
 		return out, nil
+	case "unconfirmed":
+		return out, engine.ErrUnconfirmed
+	case "missing":
+		return out, repo.ErrMissing
+	case "rejected":
+		return out, repo.ErrRejected
+	case "retired":
+		return out, repo.ErrRetired
 	case "busy":
 		return out, state.ErrBusy
 	case "held":
@@ -66,7 +74,14 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
 	in, out := io.Pipe()
 	defer out.Close()
-	res, e := c.request(ctx, Request{Action: "upload", Offer: &q}, in)
+	save, _ := ctx.Value(commandKey{}).(func() error)
+	action := "upload"
+	if q.Probe {
+		action = "probe"
+	} else if save != nil {
+		action = "command"
+	}
+	res, e := c.request(ctx, Request{Action: action, Offer: &q}, in)
 	if e != nil {
 		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
@@ -77,6 +92,14 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
 	if reply.Ready {
+		if q.Probe {
+			return repo.Snapshot{}, repo.ErrCorrupt
+		}
+		if save != nil {
+			if e = save(); e != nil {
+				return repo.Snapshot{}, e
+			}
+		}
 		if _, e = io.WriteString(out, "SAFE1"); e == nil {
 			e = send(func(v repo.Entry, r io.Reader) error { return server.WriteEntry(out, v, r) })
 		}
@@ -90,7 +113,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		reply = Reply{}
 		if e = dec.Decode(&reply); e != nil {
 			// The receiver may already have published this occurrence.
-			// A subsequent offer checks history before requesting capture.
+			// Reconcile from the receipt without requesting capture again.
 			return repo.Snapshot{}, errors.Join(engine.ErrUnconfirmed, e)
 		}
 	}
@@ -104,7 +127,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 	return *reply.Snapshot, e
 }
 
-func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w http.ResponseWriter, body io.ReadCloser) (Reply, error) {
+func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, command bool, w http.ResponseWriter, body io.ReadCloser) (Reply, error) {
 	slots := h.slots[q.Target]
 	if slots == nil {
 		return Reply{}, denied
@@ -121,6 +144,17 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w
 	stop := context.AfterFunc(ctx, func() { body.Close() })
 	defer stop()
 	snap, e := h.app.Receive(ctx, m.Name, id, q, func(add server.Sink) error {
+		// The registry may have changed while waiting for a receiver
+		// slot, engine worker or repository. Only a live delivery can
+		// authorize the sender to start its hooks.
+		if command {
+			h.Lock()
+			job := h.data.job(m.Name + "/" + q.Source)
+			h.Unlock()
+			if job.ID != q.Run || job.Result != "" || job.RunUntil.IsZero() {
+				return denied
+			}
+		}
 		respond(w, Reply{Ready: true}, nil)
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			return err
@@ -136,6 +170,22 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, w
 			return add(v, r)
 		})
 	})
+	if errors.Is(e, engine.ErrUnconfirmed) {
+		return Reply{Error: "unconfirmed"}, nil
+	}
+	if q.Probe {
+		// Only a receipt lookup can establish an absent or retired run.
+		// Keep transport, policy and storage errors distinguishable.
+		switch {
+		case errors.Is(e, repo.ErrMissing):
+			return Reply{Error: "missing"}, nil
+		case errors.Is(e, repo.ErrRejected):
+			return Reply{Error: "rejected", Snapshot: &snap}, nil
+		case errors.Is(e, repo.ErrRetired):
+			return Reply{Error: "retired", Snapshot: &snap}, nil
+		}
+		return Reply{Snapshot: &snap}, e
+	}
 	// The registry and receiver share a process. Record a published result
 	// before sending it so a lost response cannot turn it into a failure.
 	// If this write fails, the sender acknowledgement or replay can repair it.

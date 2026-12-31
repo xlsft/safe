@@ -140,10 +140,18 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
-type Chain struct{ File, Key string }
+type Chain struct {
+	File, Key string
+	runtime   config.Runtime
+}
 
-func From(c *config.Config) Chain { return Chain{c.Keychain.File, c.Keychain.Identity} }
+func From(c *config.Config) Chain {
+	return Chain{File: c.Keychain.File, Key: c.Keychain.Identity, runtime: c.Runtime}
+}
 func (c Chain) Init() error {
+	if err := c.runtime.CheckKeychain(c.File, c.Key); err != nil {
+		return err
+	}
 	if _, e := os.Lstat(c.File); !errors.Is(e, os.ErrNotExist) {
 		return errors.New("keychain already exists or inaccessible")
 	}
@@ -161,6 +169,9 @@ func (c Chain) Init() error {
 	return Atomic(c.File, b, true)
 }
 func (c Chain) read() (map[string][]byte, *age.X25519Identity, error) {
+	if err := c.runtime.CheckKeychain(c.File, c.Key); err != nil {
+		return nil, nil, err
+	}
 	b, e := File(c.Key, true)
 	if e != nil {
 		return nil, nil, e

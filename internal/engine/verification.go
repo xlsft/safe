@@ -25,6 +25,7 @@ type verification struct {
 	Generation    string   `json:",omitempty"`
 	Pages         []string `json:",omitempty"`
 	Failed        bool
+	Checksum      string `json:",omitempty"`
 }
 
 // History is ordered by completion time and manifest ID. An ID covers the
@@ -43,7 +44,23 @@ func inventory(rows, expired []repo.Snapshot) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// Cover the partition number as well as the page list. Even an in-range
+// bit flip could otherwise skip part of the frozen inventory.
+func (v verification) checksum() (string, error) {
+	v.Checksum = ""
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b)), nil
+}
+
 func (v verification) save(c *config.Config, path string) error {
+	sum, err := v.checksum()
+	if err != nil {
+		return err
+	}
+	v.Checksum = sum
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
@@ -99,6 +116,44 @@ func checkJournalPath(c *config.Config, path string) error {
 	return nil
 }
 
+var verificationHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (v verification) valid() bool {
+	// Older journals have no checksum. Validate their shape as well, and
+	// upgrade them on the next successful write.
+	if v.Checksum != "" {
+		if sum, err := v.checksum(); err != nil || sum != v.Checksum {
+			return false
+		}
+	}
+	frozen := v.Rows != nil || len(v.Pages) != 0
+	if v.ID == "" {
+		// Failure before the very first repository open.
+		return v.Failed && v.Parts == 0 && v.Cursor == 0 && !frozen && v.Inventory == "" && v.Generation == ""
+	}
+	if v.Parts < 1 || v.Parts > 256 || v.Cursor < 0 || v.Cursor >= v.Parts || !verificationHash.MatchString(v.Inventory) {
+		return false
+	}
+	if len(v.Pages) != 0 {
+		if v.Rows != nil || !verificationPage.MatchString(v.Generation+"-0") {
+			return false
+		}
+		for _, sum := range v.Pages {
+			if !verificationHash.MatchString(sum) {
+				return false
+			}
+		}
+	} else if v.Generation != "" || v.Rows != nil && v.Inventory != inventory(v.Rows, nil) {
+		return false
+	}
+	// At partition zero the only frozen cursor is the failure record
+	// published immediately before checking the first partition.
+	if frozen {
+		return v.Parts > 1 && (v.Cursor != 0 || v.Failed)
+	}
+	return v.Cursor == 0
+}
+
 // A read-only cursor is a durable failure hold when neither the page
 // directory nor scratch space can accept an ordinary failure record.
 // A successful journal replacement restores mode 0600, carrying the hold
@@ -128,6 +183,14 @@ func readCursor(c *config.Config, path string, full bool) (verification, os.File
 	}
 	if json.Unmarshal(b, &v) != nil {
 		return verification{}, nil, errors.New("invalid verification journal")
+	}
+	if !v.valid() {
+		if !full || v.ID == "" {
+			return verification{}, nil, errors.New("invalid verification cursor, run a full verification")
+		}
+		// A full scan can discard corrupt progress, but must still check
+		// that we are about to verify the same repository.
+		v = verification{ID: v.ID, Failed: true}
 	}
 	v.Failed = v.Failed || info.Mode().Perm() == 0400
 	return v, info, nil
@@ -188,6 +251,9 @@ func reclaimPages(c *config.Config, path, active string) error {
 // Keep small inventories inline. Large inventories live in immutable pages
 // for the duration of this cycle, with checksums in the atomic cursor file.
 func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapshot) error {
+	// Leave room for the inline cursor fields and filesystem block rounding.
+	// A larger individual row gets its own page, still subject to local.Write.
+	limit := int(min(int64(journalLimit), config.Bytes(c.Limits.Disk.Max)) / 2)
 	page := []byte{'['}
 	flush := func() error {
 		page = append(page, ']')
@@ -216,7 +282,7 @@ func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapsho
 		if len(b)+2 > journalLimit {
 			return errors.New("verification entry too large")
 		}
-		if len(page) > 1 && len(page)+len(b)+2 > journalLimit/2 {
+		if len(page) > 1 && len(page)+len(b)+2 > limit {
 			if e = flush(); e != nil {
 				return e
 			}
@@ -226,7 +292,7 @@ func (v *verification) freeze(c *config.Config, path string, rows []repo.Snapsho
 		}
 		page = append(page, b...)
 	}
-	if len(v.Pages) > 0 || len(page) > journalLimit/2 {
+	if len(v.Pages) > 0 || len(page)+1 > limit {
 		return flush()
 	}
 	v.Rows = rows

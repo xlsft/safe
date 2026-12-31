@@ -38,24 +38,40 @@ type App struct {
 	global    *rate.Limiter
 	stop      context.CancelFunc
 	life      context.Context
+
+	incidentMu sync.Mutex
 }
 
 func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {
+	if c == nil {
+		return nil, errors.New("missing configuration")
+	}
+	c = c.Clone()
 	if e := c.Validate(); e != nil {
 		return nil, e
 	}
 	if !o.AllowHooks {
 		for _, s := range c.Sources {
 			if hooks(s) {
-				return nil, errors.New("hooks disabled: opt in only for trusted configuration")
+				return nil, errHooksDisabled
 			}
 		}
 	}
 	life, stop := context.WithCancel(ctx)
 	return &App{cfg: c, opts: o, available: make(chan struct{}, c.Limits.Concurrency), global: limiter(c.Limits.Bandwidth), life: life, stop: stop}, nil
 }
-func (a *App) Close() error           { a.stop(); return nil }
-func (a *App) Config() *config.Config { a.mu.RLock(); defer a.mu.RUnlock(); return a.cfg }
+func (a *App) Close() error { a.stop(); return nil }
+
+// Config returns an independent snapshot. Use Reload to apply changes.
+func (a *App) Config() *config.Config { return a.activeConfig().Clone() }
+
+// activeConfig is a read-only reference. Reload replaces the entire plan.
+func (a *App) activeConfig() *config.Config {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg
+}
+
 func (a *App) resolver(c *config.Config) secret.Resolver {
 	if a.opts.Resolve != nil {
 		return a.opts.Resolve
@@ -75,6 +91,9 @@ func (a *App) emit(v event.Event) {
 		a.opts.OnEvent(v)
 	}
 }
+
+var errHooksDisabled = errors.New("hooks disabled: opt in only for trusted configuration")
+
 func hooks(s config.Source) bool {
 	return s.Server != nil && (len(s.Server.Hooks.Before) > 0 || len(s.Server.Hooks.After) > 0)
 }
@@ -139,7 +158,7 @@ func (a *App) repository(ctx context.Context, c *config.Config, name string, lim
 	return repo.Open(ctx, b, c.Stores[name], id)
 }
 func (a *App) Init(ctx context.Context, name string) error {
-	c := a.Config()
+	c := a.activeConfig()
 	b, id, e := a.store(ctx, c, name, nil)
 	if e != nil {
 		return e
@@ -184,7 +203,7 @@ type Recovery struct {
 }
 
 func (a *App) ExportRecovery(ctx context.Context) (string, error) {
-	c := a.Config()
+	c := a.activeConfig()
 	v := c.Recovery
 	if v == nil {
 		return "", errors.New("recovery policy missing")
@@ -253,7 +272,8 @@ func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age
 }
 
 func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Snapshot, error) {
-	r, e := a.repository(ctx, a.Config(), store, nil)
+	c := a.activeConfig()
+	r, e := a.repository(ctx, c, store, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -264,7 +284,7 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 	counts := map[string]int{}
 	for i, v := range rows {
 		counts[v.Source]++
-		s, _ := lookupSource(a.Config(), v.Source)
+		s, _ := lookupSource(c, v.Source)
 		n := s.Tags
 		if n > 0 && counts[v.Source] > n {
 			rows[i].Tag = ""
@@ -275,48 +295,39 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.Snapshot, error) {
 	c := a.Config()
 	var s repo.Snapshot
+	var src string
+	var tags int
 	if strings.Contains(ref, "@") {
-		src, sel, e := repo.Split(ref)
+		name, sel, e := repo.Split(ref)
 		if e != nil {
 			return nil, s, e
 		}
-		source, ok := lookupSource(c, src)
-		if !ok {
+		source, ok := lookupSource(c, name)
+		if ok {
+			if store != "" && store != source.To {
+				return nil, s, errors.New("selector does not belong to this store")
+			}
+			store, tags = source.To, source.Tags
+		} else if store == "" || len(sel) != 64 || len(c.Sources) != 0 || len(c.Receive) != 0 {
+			// A store-only recovery plan can pin a source and full ID.
+			// Tags and live receiver policies still require a known source.
 			return nil, s, repo.ErrMissing
 		}
-		r, e := a.repository(ctx, c, source.To, nil)
-		if e != nil {
-			return nil, s, e
-		}
-		s, e = r.Resolve(ctx, src, sel, source.Tags)
-		return r, s, e
+		src, ref = name, sel
 	}
 	r, e := a.repository(ctx, c, store, nil)
 	if e != nil {
 		return nil, s, e
 	}
-	rows, e := r.History(ctx, "", false)
-	if e != nil {
-		return nil, s, e
+	if src == "" || len(ref) == 64 {
+		s, e = r.ResolveID(ctx, src, ref)
+	} else {
+		s, e = r.Resolve(ctx, src, ref, tags)
 	}
-	for _, row := range rows {
-		if row.ID == ref {
-			return r, row, r.ValidateRoot(ctx, row)
-		}
-	}
-	return nil, s, repo.ErrMissing
+	return r, s, e
 }
 func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
-	cfg := a.Config()
-	if strings.Contains(ref, "@") {
-		name, _, e := repo.Split(ref)
-		if e != nil {
-			return e
-		}
-		if source, ok := lookupSource(cfg, name); !ok || source.To != store {
-			return errors.New("selector does not belong to this store")
-		}
-	}
+	cfg := a.activeConfig()
 	if _, ok := cfg.Stores[store]; !ok {
 		return errors.New("unknown store")
 	}
@@ -339,7 +350,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if name == "" || prefix != "" && !strings.HasSuffix(prefix, "/") {
 		return errors.New("invalid destination")
 	}
-	c := a.Config()
+	c := a.activeConfig()
 	dst := config.S3{Profile: "default", Bucket: name, Prefix: prefix}
 	for _, st := range c.Stores {
 		if config.Overlap(dst, st.S3) {
@@ -358,7 +369,9 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if e = b.Walk(ctx, "", func(string, time.Time) error { return errors.New("destination is not empty") }); e != nil {
 		return e
 	}
-	return r.Each(ctx, s, func(v repo.Entry, rd io.Reader) error { return b.Restore(ctx, v, rd, s.Prefix) })
+	return b.RestoreSnapshot(ctx, s.Prefix, func(visit func(repo.Entry, io.Reader) error) error {
+		return r.Each(ctx, s, visit)
+	})
 }
 
 // A restore prefix can contain an included subtree even when the prefix

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,21 +25,28 @@ import (
 type Sink func(repo.Entry, io.Reader) error
 
 func mounts(root string) (map[string]bool, error) {
-	return loadMounts(root, "/proc/self/mountinfo")
+	return mountInventory(root, "/proc/self/mountinfo", runtime.GOOS == "linux")
+}
+
+func mountInventory(root, table string, required bool) (map[string]bool, error) {
+	entries, err := loadMounts(root, table)
+	if !required && os.IsNotExist(err) {
+		return map[string]bool{}, nil
+	}
+	return entries, err
 }
 func loadMounts(root, table string) (map[string]bool, error) {
 	out := map[string]bool{}
 	f, e := os.Open(table)
-	if os.IsNotExist(e) {
-		return out, nil
-	}
 	if e != nil {
 		return nil, e
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 1<<20)
+	seen := false
 	for sc.Scan() {
+		seen = true
 		a, b, ok := strings.Cut(sc.Text(), " - ")
 		fields := strings.Fields(a)
 		rest := strings.Fields(b)
@@ -46,18 +54,33 @@ func loadMounts(root, table string) (map[string]bool, error) {
 			return nil, errors.New("invalid mountinfo")
 		}
 		p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(fields[4])
-		if p == root || !config.Inside(p, root) {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return nil, errors.New("invalid mount path")
+		}
+		if p == root || p != "/" && config.Inside(root, p) {
+			// A requested root is always walked, including a mounted volume or bind root.
+			out[p] = false
+			continue
+		}
+		if !config.Inside(p, root) {
 			continue
 		}
 		switch rest[0] {
 		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "bcachefs":
 			if fields[3] == "/" || rest[0] == "btrfs" {
+				out[p] = false
 				continue
 			}
 		}
 		out[p] = true
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if !seen {
+		return nil, errors.New("empty mount table")
+	}
+	return out, nil
 }
 func attrs(path string) (map[string][]byte, error) {
 	return readAttrs(path, unix.Llistxattr, unix.Lgetxattr)
@@ -75,8 +98,11 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	if e != nil {
 		return nil, e
 	}
+	if n != len(b) {
+		return nil, fmt.Errorf("attribute list changed during capture: %q", path)
+	}
 	out := map[string][]byte{}
-	for _, name := range strings.Split(string(b[:n]), "\x00") {
+	for _, name := range strings.Split(string(b), "\x00") {
 		if name == "" {
 			continue
 		}
@@ -89,7 +115,12 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 		if e != nil {
 			return nil, e
 		}
-		out[name] = val[:n]
+		// A zero-length buffer asks for the size again, so growth
+		// from an empty value need not return ERANGE.
+		if n != size {
+			return nil, fmt.Errorf("attribute %q changed during capture: %q", name, path)
+		}
+		out[name] = val
 	}
 	return out, nil
 }
@@ -125,6 +156,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
+	boundaries := mountPaths(abs, v, skip)
+	if err := requireMounts(v.Mounts, boundaries); err != nil {
+		return err
+	}
 	hidden := make(map[[2]uint64]bool, len(private))
 	for _, info := range private {
 		st := info.Sys().(*syscall.Stat_t)
@@ -154,6 +189,10 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		if e != nil {
 			return e
 		}
+		// WalkDir uses the original entry to decide whether to descend.
+		if d.Type() != info.Mode().Type() {
+			return fmt.Errorf("file type changed during capture: %q", rel)
+		}
 		st := info.Sys().(*syscall.Stat_t)
 		if hidden[[2]uint64{uint64(st.Dev), st.Ino}] {
 			if d.IsDir() {
@@ -161,14 +200,19 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			}
 			return nil
 		}
-		for _, inc := range v.Include {
-			if name == inc {
-				found[name] = true
+		explicit := slices.Contains(v.Include, name)
+		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
+			if explicit {
+				return fmt.Errorf("unsupported file type for include %q: %s", name, info.Mode().Type())
 			}
+			return nil
+		}
+		if explicit {
+			found[name] = true
 		}
 		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
-		if info.Mode()&(os.ModeSocket|os.ModeDevice|os.ModeNamedPipe) != 0 {
-			return nil
+		if rel == "." {
+			ent.Mounts = boundaries
 		}
 		ent.Attrs, e = attrs(path)
 		if e != nil {
@@ -177,6 +221,15 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		ent.DarwinACL, e = readDarwinACL(path)
 		if e != nil {
 			return fmt.Errorf("read ACL %q: %w", rel, e)
+		}
+		if st.Nlink > 1 && (info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
+			k := [2]uint64{uint64(st.Dev), st.Ino}
+			if first, ok := links[k]; ok {
+				ent.Kind = "hardlink"
+				ent.Link = first
+				return sink(ent, nil)
+			}
+			links[k] = ent.Path
 		}
 		switch {
 		case info.IsDir():
@@ -189,15 +242,6 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			ent.Link = []byte(s)
 			ent.Kind = "symlink"
 		case info.Mode().IsRegular():
-			if st.Nlink > 1 {
-				k := [2]uint64{uint64(st.Dev), st.Ino}
-				if first, ok := links[k]; ok {
-					ent.Kind = "hardlink"
-					ent.Link = first
-					return sink(ent, nil)
-				}
-				links[k] = ent.Path
-			}
 			return captureFile(root, rel, info, ent, sink)
 		default:
 			return fmt.Errorf("unsupported file type: %s", rel)
@@ -207,6 +251,13 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
+	after, e := inventory(abs)
+	if e != nil {
+		return e
+	}
+	if !sameMounts(boundaries, mountPaths(abs, v, after)) {
+		return errors.New("mount layout changed during capture")
+	}
 	for _, p := range v.Include {
 		if !found[p] {
 			return fmt.Errorf("missing include %s", p)
@@ -215,7 +266,25 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	return nil
 }
 
-const accessACL = "system.posix_acl_access"
+const (
+	accessACL  = "system.posix_acl_access"
+	defaultACL = "system.posix_acl_default"
+)
+
+// FileMode stores the special permission bits above the Unix mode bits.
+func symlinkMode(mode os.FileMode) uint32 {
+	bits := uint32(mode.Perm())
+	if mode&os.ModeSetuid != 0 {
+		bits |= unix.S_ISUID
+	}
+	if mode&os.ModeSetgid != 0 {
+		bits |= unix.S_ISGID
+	}
+	if mode&os.ModeSticky != 0 {
+		bits |= unix.S_ISVTX
+	}
+	return bits
+}
 
 func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
@@ -260,6 +329,12 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return err
 			}
 			defer parent.Close()
+			if runtime.GOOS == "darwin" {
+				mode := symlinkMode(os.FileMode(v.Mode))
+				if err := unix.Fchmodat(int(parent.Fd()), filepath.Base(name), mode, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+					return fmt.Errorf("restore symlink mode %04o for %q: %w", mode, name, err)
+				}
+			}
 			ts := unix.NsecToTimespec(v.Modified)
 			err = unix.UtimesNanoAt(int(parent.Fd()), filepath.Base(name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
 			if err != nil {
@@ -284,6 +359,18 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 		name := string(v.Path)
 		if !validTreePath(name) || name == "." && v.Kind != "dir" {
 			return repo.ErrCorrupt
+		}
+		// POSIX group bits can encode an ACL mask rather than the owning
+		// group's rights. Reject incompatible ACLs before creating the entry.
+		if runtime.GOOS != "linux" {
+			_, access := v.Attrs[accessACL]
+			_, defaults := v.Attrs[defaultACL]
+			if access || defaults {
+				return fmt.Errorf("restore %q: POSIX ACL requires a Linux destination", name)
+			}
+		}
+		if runtime.GOOS != "darwin" && len(v.DarwinACL) != 0 {
+			return fmt.Errorf("restore %q: macOS ACL requires a macOS destination", name)
 		}
 		for len(stack) > 0 && !strings.HasPrefix(name, string(stack[len(stack)-1].Path)+"/") && string(stack[len(stack)-1].Path) != "." {
 			if e := pop(); e != nil {
@@ -315,6 +402,19 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return e
 			}
 		case "symlink":
+			// Ordinary Linux symlinks always have mode 0777.
+			if mode := symlinkMode(os.FileMode(v.Mode)); runtime.GOOS == "linux" && mode != 0777 {
+				return fmt.Errorf("cannot restore symlink mode %04o for %q on Linux", mode, name)
+			}
+			// Root can resolve an in-tree alias. Require the actual parent
+			// directory before creating a link or applying its metadata.
+			parent, err := r.Lstat(filepath.Dir(name))
+			if err != nil {
+				return err
+			}
+			if !parent.IsDir() {
+				return fmt.Errorf("restore parent changed for %q", name)
+			}
 			if e := r.Symlink(string(v.Link), name); e != nil {
 				return e
 			}
@@ -324,9 +424,11 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return repo.ErrCorrupt
 			}
 			info, e := r.Lstat(src)
-			if e != nil || !info.Mode().IsRegular() {
+			kind := os.FileMode(v.Mode).Type()
+			if e != nil || (kind != 0 && kind != os.ModeSymlink) || info.Mode().Type() != kind {
 				return repo.ErrCorrupt
 			}
+			// Root.Link uses linkat without following the final symlink.
 			return r.Link(src, name)
 		default:
 			return repo.ErrCorrupt
@@ -344,20 +446,35 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	return nil
 }
 func writeFile(f *os.File, r io.Reader, size int64) error {
+	const block = 4096
 	var buf [32768]byte
-	for left := size; left > 0; {
-		b := buf[:min(left, int64(len(buf)))]
+	var zeros [block]byte
+	for offset := int64(0); offset < size; {
+		b := buf[:min(size-offset, int64(len(buf)))]
 		if _, e := io.ReadFull(r, b); e != nil {
 			return e
 		}
-		if bytes.Count(b, []byte{0}) == len(b) {
-			if _, e := f.Seek(int64(len(b)), io.SeekCurrent); e != nil {
+		// Skip zero blocks within a buffer, but coalesce adjacent data
+		// blocks so that dense files still use one write per buffer.
+		start := 0
+		for i := 0; i < len(b); i += block {
+			end := min(i+block, len(b))
+			if !bytes.Equal(b[i:end], zeros[:end-i]) {
+				continue
+			}
+			if start < i {
+				if _, e := f.WriteAt(b[start:i], offset+int64(start)); e != nil {
+					return e
+				}
+			}
+			start = end
+		}
+		if start < len(b) {
+			if _, e := f.WriteAt(b[start:], offset+int64(start)); e != nil {
 				return e
 			}
-		} else if _, e := f.Write(b); e != nil {
-			return e
 		}
-		left -= int64(len(b))
+		offset += int64(len(b))
 	}
 	return f.Truncate(size)
 }

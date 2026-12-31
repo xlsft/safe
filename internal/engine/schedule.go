@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,12 +17,19 @@ import (
 
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/event"
+	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/schedule"
 	local "github.com/xlsft/safe/internal/state"
 )
 
 func (a *App) Reload(ctx context.Context, next *config.Config) error {
-	old := a.Config()
+	fresh, e := Open(ctx, next, a.opts)
+	if e != nil {
+		return e
+	}
+	defer fresh.Close()
+	next = fresh.activeConfig()
+	old := a.activeConfig()
 	if (old.Share == nil) != (next.Share == nil) {
 		return errors.New("starting or stopping the download listener requires restart")
 	}
@@ -33,15 +41,22 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 			return errors.New("store migration required")
 		}
 	}
-	fresh, e := Open(ctx, next, a.opts)
-	if e != nil {
-		return e
-	}
-	defer fresh.Close()
 	if next.Recovery != nil {
 		if _, e = fresh.ExportRecovery(ctx); e != nil {
 			a.emit(event.Event{Kind: "recovery_failed"})
 			return e
+		}
+	} else {
+		// Recovery export already opens every store. Without it, verify new
+		// access settings before swapping in a potentially unusable plan.
+		for name, store := range next.Stores {
+			previous, ok := old.Stores[name]
+			if ok && previous.Repository.Identity == store.Repository.Identity && previous.S3.Credentials == store.S3.Credentials {
+				continue
+			}
+			if _, e = fresh.repository(ctx, next, name, nil); e != nil {
+				return fmt.Errorf("reload store %q: %w", name, e)
+			}
 		}
 	}
 	a.mu.Lock()
@@ -84,27 +99,14 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	defer stop()
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
-	c := a.Config()
-	if e := local.Reclaim(c); e != nil {
-		return e
-	}
-	if e := local.CheckDisk(c); e != nil {
-		return e
-	}
+	c := a.activeConfig()
 	unlock, e := local.Lock(c.Runtime.State, "scheduler", true)
 	if e != nil {
 		return e
 	}
 	defer unlock()
-	if c.Metrics != nil {
-		l, e := net.Listen("tcp", c.Metrics.Listen)
-		if e != nil {
-			return e
-		}
-		srv := http.Server{Handler: a.Metrics(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
-		defer srv.Close()
-		go srv.Serve(l)
-	}
+	// Finishing a previous run must not depend on the free space needed
+	// to admit new jobs or on starting the metrics listener.
 	for name := range c.Sources {
 		if _, e := os.Stat(filepath.Join(c.Runtime.State, "cleanup-"+name+".json")); e == nil {
 			timeout, done := context.WithTimeout(ctx, 2*time.Minute)
@@ -115,9 +117,25 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 		}
 	}
+	if e := local.Reclaim(c); e != nil {
+		return e
+	}
+	if e := local.CheckDisk(c); e != nil {
+		return e
+	}
+	if c.Metrics != nil {
+		l, e := net.Listen("tcp", c.Metrics.Listen)
+		if e != nil {
+			return e
+		}
+		srv := http.Server{Handler: a.Metrics(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+		defer srv.Close()
+		go srv.Serve(l)
+	}
 	if c.Recovery != nil {
 		if _, e = a.ExportRecovery(ctx); e != nil {
 			a.emit(event.Event{Kind: "recovery_failed"})
+			a.flushStartup(ctx, c)
 			return e
 		}
 	}
@@ -127,9 +145,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	running := map[string]storeUse{}
 	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
+	resuming := map[string]bool{}
+	reviewAt := map[string]time.Time{}
 	type result struct {
-		k   string
-		err error
+		k    string
+		snap repo.Snapshot
+		err  error
 	}
 	results := make(chan result, c.Limits.Concurrency)
 	var previous *config.Config
@@ -142,7 +163,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	beat := time.NewTicker(time.Second)
 	defer beat.Stop()
 	for {
-		c = a.Config()
+		c = a.activeConfig()
 		loc, _ := time.LoadLocation(c.Runtime.Timezone)
 		now := time.Now().In(loc)
 		if previous != c {
@@ -169,29 +190,44 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		for k, s := range jobs {
 			t := ticks[k]
 			_, active := running[k]
-			if t == nil || !active && t.Revision != s.Cron+"|"+s.Every+"|"+c.Runtime.Timezone {
+			if t == nil || !active && !t.Matches(s, c.Runtime.Timezone) {
 				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
 				}
 				ticks[k] = t
-				delete(retryAt, k)
-			}
-			if name, ok := strings.CutPrefix(k, "run-"); ok {
-				timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
-				due := t.Missed
-				if due.IsZero() {
-					due = t.Next
-				}
-				if !t.Alert && now.After(due.Add(timeout)) {
-					a.emit(event.Event{Source: name, Kind: "expired"})
-					t.Alert = true
-					if e = t.Save(c); e != nil {
-						return e
+				resuming[k] = !t.Due.IsZero()
+				delete(reviewAt, k)
+				// Older journals only recorded the first missed occurrence.
+				// Only use its receipt if no later interval was also missed.
+				if strings.HasPrefix(k, "run-") && t.LastAttempt == "" && !t.Missed.IsZero() && t.Due.IsZero() {
+					last := *t
+					last.Next, last.Due = t.Missed, t.Missed
+					if last.Advance(s, t.Missed.In(loc)) == nil && last.Next.Equal(t.Next) {
+						t.LastAttempt = last.ID()
+						t.ReviewRun = t.LastAttempt
 					}
 				}
+				delete(retryAt, k)
 			}
-			if t.Next.After(now) {
+			// Recheck the specific candidate before its deadline and after
+			// external review. Never let a probe postpone the next backup.
+			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
+				if !active && !reviewAt[k].After(now) {
+					ready = append(ready, t)
+				}
+				continue
+			}
+			// A crash can leave Due behind after publication. Let the Run
+			// lookup resolve it before testing the deadline.
+			// While a backup runs its final reply may arrive after the
+			// deadline. Judge the receipt's timestamp when that happens.
+			if !active && !resuming[k] && !t.Unconfirmed && t.ReviewRun == "" && a.expire(c, t, now) {
+				if e = t.Save(c); e != nil {
+					return e
+				}
+			}
+			if t.Next.After(now) || active {
 				continue
 			}
 			if t.Due.IsZero() {
@@ -200,9 +236,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					return e
 				}
 			}
-			if !active {
-				ready = append(ready, t)
-			}
+			ready = append(ready, t)
 		}
 		sort.Slice(ready, func(i, j int) bool {
 			if ready[i].Due.Equal(ready[j].Due) {
@@ -225,20 +259,31 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				waiting[use.name] = true
 				continue
 			}
-			k, id := t.Key, t.ID()
+			k, id, unconfirmed := t.Key, t.ID(), t.Unconfirmed
+			review := t.Due.IsZero()
+			if review {
+				id = t.ReviewRun
+			}
 			running[k] = use
 			queued--
 			c := c
 			wg.Go(func() {
 				var err error
+				var snap repo.Snapshot
 				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					_, err = a.run(ctx, name, id)
+					if review {
+						snap, err = a.Probe(ctx, name, id)
+					} else if unconfirmed {
+						snap, err = a.ResolveOccurrence(ctx, name, id)
+					} else {
+						snap, err = a.run(ctx, name, id)
+					}
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)
 					err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
 				}
 				select {
-				case results <- result{k, err}:
+				case results <- result{k, snap, err}:
 				case <-ctx.Done():
 				}
 			})
@@ -259,23 +304,60 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if ctx.Err() != nil {
 				return nil
 			}
+			if t.Due.IsZero() {
+				before := *t
+				reviewAt[res.k] = a.reviewResult(c, t, res.snap, res.err)
+				if before != *t {
+					if e = t.Save(c); e != nil {
+						return e
+					}
+				}
+				continue
+			}
+			if errors.Is(res.err, ErrUnconfirmed) {
+				// Persist before the first read-only probe. A transport error
+				// during that probe must never re-enable capture for this ID.
+				if !t.Unconfirmed {
+					t.Unconfirmed = true
+					if e = t.Save(c); e != nil {
+						return e
+					}
+					delete(retryAt, res.k)
+				} else {
+					retryAt[res.k] = time.Now().Add(5 * time.Second)
+				}
+				continue
+			}
 			if errors.Is(res.err, local.ErrBusy) {
 				// Another process, stream or export holds a lock. Retry admission
 				// on a later beat with the same durable Due, before any hooks.
 				retryAt[res.k] = time.Now().Add(time.Second)
 				continue
 			}
+			anchor := time.Now().In(loc)
+			if (resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
+				// Coalesce only intervals that were already due at publication.
+				// If the next one elapsed during downtime it needs a new Run.
+				anchor = res.snap.Completed.In(loc)
+				if anchor.Before(t.Due) {
+					anchor = t.Due.In(loc)
+				}
+			}
+			t.Unconfirmed = false
+			delete(resuming, res.k)
+			delete(reviewAt, res.k)
+			t.ReviewRun = ""
 			if res.err != nil {
 				slog.Warn("scheduled operation failed", "job", res.k)
+				t.LastAttempt = t.ID()
+				if errors.Is(res.err, ErrHeld) {
+					t.ReviewRun = res.snap.Run
+				}
 				if t.Missed.IsZero() {
 					t.Missed = t.Due
 				}
 			} else {
-				if t.Alert {
-					a.emit(event.Event{Source: strings.TrimPrefix(res.k, "run-"), Kind: "recovered"})
-					t.Alert = false
-				}
-				t.Missed = time.Time{}
+				a.recoverTick(c, t, res.snap.Completed)
 			}
 			// Preserve the journaled occurrence and original schedule anchor
 			// while the receiver is unreachable. Never retry hooks in this loop.
@@ -284,7 +366,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			delete(retryAt, res.k)
-			if e = t.Advance(s, time.Now().In(loc)); e != nil {
+			if e = t.Advance(s, anchor); e != nil {
 				return e
 			}
 			t.Due = time.Time{}
@@ -293,6 +375,59 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 		}
 	}
+}
+
+func (a *App) reviewResult(c *config.Config, t *schedule.Tick, snap repo.Snapshot, err error) time.Time {
+	now := time.Now()
+	if errors.Is(err, ErrUnconfirmed) {
+		return now.Add(5 * time.Second)
+	}
+	if !errors.Is(err, ErrHeld) {
+		// An unresolved candidate can block a later scheduled capture.
+		// Its eventual approval only satisfies its own occurrence.
+		if err == nil && snap.Run == t.LastAttempt {
+			a.recoverTick(c, t, snap.Completed)
+		}
+		t.ReviewRun = ""
+		return time.Time{}
+	}
+	a.expire(c, t, now)
+	next := now.Add(30 * time.Second)
+	timeout, _ := time.ParseDuration(c.Sources[strings.TrimPrefix(t.Key, "run-")].Limits.Timeout)
+	if t.Next.After(now) && t.Next.Before(next) {
+		next = t.Next
+	}
+	if deadline := t.Missed.Add(timeout).Add(time.Nanosecond); !t.Alert && deadline.Before(next) {
+		return deadline
+	}
+	return next
+}
+
+func (a *App) recoverTick(c *config.Config, t *schedule.Tick, completed time.Time) {
+	a.expire(c, t, completed)
+	if t.Alert {
+		a.emit(event.Event{Source: strings.TrimPrefix(t.Key, "run-"), Kind: "recovered"})
+		t.Alert = false
+	}
+	t.Missed, t.LastAttempt = time.Time{}, ""
+}
+
+func (a *App) expire(c *config.Config, t *schedule.Tick, at time.Time) bool {
+	name, ok := strings.CutPrefix(t.Key, "run-")
+	if !ok || t.Alert {
+		return false
+	}
+	timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
+	due := t.Missed
+	if due.IsZero() {
+		due = t.Next
+	}
+	if !at.After(due.Add(timeout)) {
+		return false
+	}
+	a.emit(event.Event{Source: name, Kind: "expired"})
+	t.Alert = true
+	return true
 }
 
 // Drain cancelled deliveries before a replacement worker inspects the
