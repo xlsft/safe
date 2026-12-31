@@ -14,6 +14,7 @@ import (
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/sources/server"
+	"github.com/xlsft/safe/internal/state"
 )
 
 func (c *Client) request(ctx context.Context, q Request, body io.Reader) (*http.Response, error) {
@@ -31,6 +32,8 @@ func check(out Reply, e error) (Reply, error) {
 	switch out.Error {
 	case "":
 		return out, nil
+	case "busy":
+		return out, state.ErrBusy
 	case "held":
 		return out, engine.ErrHeld
 	case denied.Error():

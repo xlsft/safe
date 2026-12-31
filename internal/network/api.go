@@ -17,6 +17,7 @@ import (
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/share"
+	"github.com/xlsft/safe/internal/state"
 )
 
 type Request struct {
@@ -281,6 +282,9 @@ func respond(w http.ResponseWriter, out Reply, e error) {
 		if errors.Is(e, denied) {
 			out.Error = denied.Error()
 			w.WriteHeader(http.StatusForbidden)
+		}
+		if errors.Is(e, state.ErrBusy) {
+			out.Error = "busy"
 		}
 		if errors.Is(e, engine.ErrHeld) {
 			out.Error = "held"

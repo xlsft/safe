@@ -70,6 +70,12 @@ func (want storeUse) conflicts(running map[string]storeUse) bool {
 }
 
 func (a *App) Serve(parent context.Context) error {
+	return ServeWithReady(parent, a, nil)
+}
+
+// ServeWithReady closes ready after startup recovery, before the first
+// scheduling pass. On startup failure only the return value is signaled.
+func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error {
 	ctx, cancel := context.WithCancel(parent)
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
@@ -111,6 +117,9 @@ func (a *App) Serve(parent context.Context) error {
 			a.emit(event.Event{Kind: "recovery_failed"})
 			return e
 		}
+	}
+	if ready != nil {
+		close(ready)
 	}
 	running := map[string]storeUse{}
 	retryAt := map[string]time.Time{}
