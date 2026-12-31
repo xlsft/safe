@@ -52,6 +52,8 @@ func TestIncludeErrors(t *testing.T) {
 	for _, tc := range []struct{ root, child, reason string }{
 		{strings.Split(string(base), "sources:")[0], "", "missing stores"},
 		{"---\n{}\n---\n{}", "", "one document"},
+		{"node: {name: web}\ntypo: true", "", "root.yaml:2:1: typo: unknown key"},
+		{"include: [child.yaml]", "sources:\n  web:\n    server: {local: true}\n    to: archive\n    schedule: {every: 1h}\n    typo: true", "child.yaml:6:5: sources.web.typo: unknown key"},
 		{"include: [null]", "", "null"},
 		{"include: [missing.yaml]", "", "unmatched include"},
 		{"include: [child.yaml]\n" + string(base), string(base), "duplicate"},

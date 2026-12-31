@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/dlclark/regexp2"
 	js "github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"go.yaml.in/yaml/v3"
 	"io"
 	"io/fs"
@@ -167,6 +168,7 @@ func (l *loader) read(file string, root bool) error {
 		return fmt.Errorf("%s: expected one document", file)
 	}
 	loc := map[string]string{}
+	keyNodes := map[string]*yaml.Node{}
 	var visit func(*yaml.Node, string) error
 	visit = func(n *yaml.Node, path string) error {
 		at := fmt.Sprintf("%s:%d:%d", file, n.Line, n.Column)
@@ -183,7 +185,9 @@ func (l *loader) read(file string, root bool) error {
 					return fmt.Errorf("%s:%d:%d: %s: invalid or duplicate key %q", file, key.Line, key.Column, path, k)
 				}
 				keys[k] = true
-				if err := visit(n.Content[i+1], strings.TrimPrefix(path+"."+k, ".")); err != nil {
+				field := strings.TrimPrefix(path+"."+k, ".")
+				keyNodes[field] = key
+				if err := visit(n.Content[i+1], field); err != nil {
 					return err
 				}
 			}
@@ -210,6 +214,12 @@ func (l *loader) read(file string, root bool) error {
 				ve = ve.Causes[0]
 			}
 			k := strings.Join(ve.InstanceLocation, ".")
+			if extra, ok := ve.ErrorKind.(*kind.AdditionalProperties); ok {
+				field := strings.TrimPrefix(k+"."+slices.Min(extra.Properties), ".")
+				if key := keyNodes[field]; key != nil {
+					return fmt.Errorf("%s:%d:%d: %s: unknown key", file, key.Line, key.Column, field)
+				}
+			}
 			return fmt.Errorf("%s: %s: invalid value (%T)", loc[k], k, ve.ErrorKind)
 		}
 		return fmt.Errorf("%s: invalid schema", file)
