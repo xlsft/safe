@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +13,52 @@ import (
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
 )
+
+type mountPoint struct {
+	id   string
+	skip bool
+}
+
+// Resolve each path through its nearest visible ancestor. A mount over
+// /srv can hide /srv/data while both rows remain in mountinfo. Stacks
+// at the same path also use parent IDs, independent of row order.
+func visibleMounts(root string, stacks map[string]map[string]mountPoint, ids map[string]bool) map[string]bool {
+	visible := make(map[string]string)
+	out := make(map[string]bool)
+	for _, path := range slices.Sorted(maps.Keys(stacks)) {
+		stack := stacks[path]
+		var parent string
+		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+			parent = visible[dir]
+			if parent != "" || dir == "/" {
+				break
+			}
+		}
+		if parent == "" {
+			// A parent outside the reader's root has no mountinfo row.
+			for id, point := range stack {
+				if !ids[id] || id == point.id {
+					parent = id
+					break
+				}
+			}
+		}
+		for {
+			point, ok := stack[parent]
+			if !ok {
+				break
+			}
+			delete(stack, parent)
+			visible[path], out[path] = point.id, point.skip
+			parent = point.id
+		}
+	}
+	// Keep the namespace root for lookups only when capturing a subtree.
+	if root != "/" {
+		delete(out, "/")
+	}
+	return out
+}
 
 // A true table entry is pruned by the walker. False entries identify
 // mounted filesystems selected for capture, including the backing mount
