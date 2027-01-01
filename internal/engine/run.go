@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -67,11 +66,16 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 		}
 	}
 	if s.Server != nil && s.Server.Local {
-		access := server.Access{Server: *s.Server}
+		access := server.Access{Source: name, Server: *s.Server}
 		if err := excludePrivate(c, &access); err != nil {
 			return Plan{}, fmt.Errorf("source %q: %w", name, err)
 		}
 		if err := access.ProbeLocal(ctx); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+	} else if s.Server != nil {
+		access := server.Access{Server: *s.Server, Resolve: a.resolver(c)}
+		if err := access.ProbeIdentity(); err != nil {
 			return Plan{}, fmt.Errorf("source %q: %w", name, err)
 		}
 	}
@@ -133,6 +137,11 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	if err := a.acquireWorker(ctx); err != nil {
 		return snap, err
 	}
+	return a.executeAdmitted(ctx, c, name, run, s, in)
+}
+
+// executeAdmitted takes ownership of an acquired worker.
+func (a *App) executeAdmitted(ctx context.Context, c *config.Config, name, run string, s config.Source, in *incoming) (snap repo.Snapshot, err error) {
 	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -168,8 +177,8 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		defer release()
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
 		// The watcher supplies a durable ID even for a manual request.
-		if (manual || ctx.Value(commandResultKey{}) != nil) && err == nil && snap.Run == run && snap.Reason == "" {
-			recordManual(c, name, snap.Completed)
+		if (manual || ctx.Value(commandResultKey{}) != nil) && snap.Run == run {
+			recordParentManual(c, offer(name, run, s), snap, err)
 		}
 		return snap, err
 	}
@@ -257,6 +266,9 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		w.SetPrefix(in.Prefix)
 		e = in.capture(add)
 	} else if s.S3 != nil {
+		if e := requireCleanupDone(c, name); e != nil {
+			return snap, e
+		}
 		src, err := s3client.New(ctx, *s.S3, a.resolver(c))
 		if err != nil {
 			return snap, err
@@ -347,6 +359,33 @@ type cleanupJournal struct {
 	Group int `json:",omitempty"`
 }
 
+func cleanupPath(c *config.Config, name string) string {
+	return filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
+}
+
+// Check under the run lock, including when a bucket replaces a server.
+// Receipt lookups for earlier runs can still complete without a capture.
+func requireCleanupDone(c *config.Config, name string) error {
+	if _, e := os.Stat(cleanupPath(c, name)); !os.IsNotExist(e) {
+		return errors.New("outstanding cleanup: run safe cleanup first")
+	}
+	return nil
+}
+
+func readCleanup(path string, v *config.Server) (cleanupJournal, error) {
+	var old cleanupJournal
+	data, e := secret.File(path, true)
+	if e != nil {
+		return old, e
+	}
+	if v == nil || json.Unmarshal(data, &old) != nil || old.Host != v.Host ||
+		old.Port != v.Port || old.Local != v.Local || old.User != v.User ||
+		!slices.Equal(old.Hooks.After, v.Hooks.After) {
+		return old, errors.New("cleanup configuration changed: manual review required")
+	}
+	return old, nil
+}
+
 func retainHookGroup(c *config.Config, path string, v config.Server, err error) error {
 	pending, ok := errors.AsType[*server.PendingHook](err)
 	if !ok {
@@ -370,25 +409,13 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	if !a.opts.AllowHooks && hooks(s) {
 		return errHooksDisabled
 	}
-	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
-	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
-	if _, e := os.Stat(journal); !os.IsNotExist(e) {
-		return errors.New("outstanding cleanup: run safe cleanup before capture")
+	access := server.Access{Source: name, Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
+	if e := requireCleanupDone(c, name); e != nil {
+		return e
 	}
-	if v.Local {
-		// Check both commands before allowing preparation to change the host.
-		// The journal still covers replacement or removal after this check.
-		for _, args := range [][]string{v.Hooks.Before, v.Hooks.After} {
-			if len(args) == 0 {
-				continue
-			}
-			if !filepath.IsAbs(args[0]) {
-				return errors.New("hook requires absolute path")
-			}
-			if _, e := exec.LookPath(args[0]); e != nil {
-				return fmt.Errorf("local hook preflight: %w", e)
-			}
-		}
+	// The journal still covers replacement or removal after this check.
+	if err := access.ProbeHooks(ctx); err != nil {
+		return err
 	}
 	if v.Local && hooks(s) {
 		access.HookLock, err = local.LockFile(c.Runtime.State, "hook-"+name, true)
@@ -398,6 +425,11 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 		defer access.HookLock.Close()
 	}
 	if len(v.Hooks.After) > 0 {
+		journal := cleanupPath(c, name)
+		// The source lock excludes another owner. Mark this capture until
+		// after cleanup so reload can distinguish it from an abandoned journal.
+		a.runningCleanup.Store(name, struct{}{})
+		defer a.runningCleanup.Delete(name)
 		raw, _ := json.Marshal(v)
 		if e := local.Write(c, journal, raw, true); e != nil {
 			return e
@@ -440,17 +472,13 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 		return e
 	}
 	defer unlock()
-	path := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
-	data, e := secret.File(path, true)
+	path := cleanupPath(c, name)
+	old, e := readCleanup(path, s.Server)
 	if os.IsNotExist(e) {
 		return nil
 	}
 	if e != nil {
 		return e
-	}
-	var old cleanupJournal
-	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || !slices.Equal(old.Hooks.After, s.Server.Hooks.After) {
-		return errors.New("cleanup configuration changed: manual review required")
 	}
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	if old.Group != 0 && (old.Group < 2 || server.HookGroupActive(old.Group)) {
@@ -485,11 +513,11 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	rows, held, pins, e := checkedHistory(ctx, c, r, source)
+	review := reviewedHold{id: id}
+	rows, held, pins, e := checkedHistoryFor(ctx, c, r, source, "", &review)
 	if e != nil {
 		return e
 	}
-	var heldAt time.Time
 	candidate, e := pendingPublication(ctx, c, r, source, rows, held)
 	if e != nil {
 		return e
@@ -500,8 +528,27 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		}
 		r.Retry = candidate
 	}
+	recordApproval := func(decision repo.Snapshot) {
+		// Scheduled IDs are 64 hex digits and have their own review probe.
+		// Only local manual nonces belong to this scheduler's checkpoint.
+		if _, local := c.Sources[source]; local && len(decision.Run) == 32 {
+			recordManualReceipt(c, source, decision.Completed, review.completed)
+		}
+	}
+	if review.state != "" {
+		if (review.state == "commits") != approve {
+			return repo.ErrMissing
+		}
+		// History already includes the decision. Never rewind a more recent
+		// manual checkpoint when replaying an older approval.
+		if approve && len(rows) > 0 && rows[0].ID == id {
+			recordApproval(rows[0])
+		}
+		a.metricHistory(source, s, rows, len(held))
+		return nil
+	}
 	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
-		heldAt = hold.Completed
+		review.completed = hold.Completed
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
@@ -528,11 +575,7 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	}
 	if approve {
 		pins.observe(decision)
-		// Scheduled IDs are 64 hex digits and have their own review probe.
-		// Only local manual nonces belong to this scheduler's checkpoint.
-		if _, local := c.Sources[source]; local && len(decision.Run) == 32 {
-			recordManualReceipt(c, source, decision.Completed, heldAt)
-		}
+		recordApproval(decision)
 		rows = append([]repo.Snapshot{decision}, rows...)
 	} else {
 		pins.reject(decision)

@@ -55,6 +55,8 @@ Exclusions win regardless of order. Reject relative paths, traversal, globs and 
 
 On Linux, Safe records selected mount boundaries in the root entry. A change during the walk fails capture. A boundary missing since the previous successful capture of the same selection fails publication, even if the underlying directory exists. For a planned removal, change the selection explicitly and review the held snapshot. The first capture and upgrades from older snapshots have no baseline. Specify `mounts` to require volumes from the first run. Upgrade SSH readers and network peers together. The check observes mount paths in the reader's namespace and cannot identify a replacement disk mounted in the same place.
 
+Only visible mount points count. Local planning and capture log the number of skipped mounts and up to 16 paths relative to the selected root, each limited to 256 characters. SSH capture requires an updated reader for this diagnostic. An oversized root entry may omit the preview.
+
 Local reads use the process identity and mount namespace. In a container, mount the intended host tree read-only and use an explicit root such as `server: {local: true, root: /host}`. An exclusion of `/var/tmp` then skips `/host/var/tmp`. Check the mount before scanning. The container's own root is a different tree.
 
 For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `backup`. Set the port separately. Reject a login supplied twice, even if both values match. Never embed passwords or private keys in the destination.
@@ -62,6 +64,8 @@ For example, `server: {host: backup@dev.example.org, port: 2222}` connects as `b
 Safe treats `host: backup@dev.example.org` and `{host: dev.example.org, user: backup}` as the same source. Changing the configured login triggers a `selection_changed` hold. Safe cannot detect login changes made only in the SSH client configuration.
 
 **Upgrading from v0.2.0.** Snapshots created with a separate `user` field omitted the login from their selection fingerprint. Expect a one-time hold on the next capture for these sources. Verify the remote account and selected files before approving the snapshot. Existing `user@host` fingerprints stay unchanged.
+
+`safe plan` checks an explicit `server.identity` locally without opening an SSH connection. For SSH sources with hooks, allow the remote shell to check the configured executables with `test -f` and `test -x` before running either hook. Resolve pending cleanup with the original source and hook settings before replacing or removing a source.
 
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 

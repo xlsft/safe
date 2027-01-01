@@ -59,14 +59,15 @@ type page struct {
 	Next  string
 }
 type Writer struct {
-	r       *Repo
-	ctx     context.Context
-	root    Root
-	buf     []byte
-	pending []Item
-	size    int
-	pageID  string
-	links   map[[sha256.Size]byte]int64
+	deletions map[string]string
+	r         *Repo
+	ctx       context.Context
+	root      Root
+	buf       []byte
+	pending   []Item
+	size      int
+	pageID    string
+	links     map[[sha256.Size]byte]int64
 }
 
 func (r *Repo) Begin(ctx context.Context, source, kind, selection, run string) *Writer {
@@ -139,7 +140,12 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 		if _, e := io.ReadFull(reader, b); e != nil {
 			return fmt.Errorf("source truncated: %w", e)
 		}
-		ref, stored, e := w.r.putBlock(w.ctx, w.root.Source, b)
+		if w.deletions == nil {
+			if e := w.loadDeletions(); e != nil {
+				return e
+			}
+		}
+		ref, stored, e := w.r.writeBlock(w.ctx, w.root.Source, b, w.deletions)
 		if e != nil {
 			return e
 		}
@@ -165,6 +171,17 @@ type Snapshot struct {
 	// Keep per-path accounting outside the hashed v1 root. Bytes still
 	// describes the payload that readers must consume and verify.
 	LogicalBytes int64 `json:",omitempty"`
+	// Replays and probes pair an approval with its original hold. This
+	// timestamp is derived from history, never added to stored receipts.
+	HeldAt time.Time `json:",omitzero"`
+}
+
+// Covered returns the last occurrence covered by a run's receipt.
+func (s Snapshot) Covered() time.Time {
+	if !s.HeldAt.IsZero() && s.HeldAt.Before(s.Completed) {
+		return s.HeldAt
+	}
+	return s.Completed
 }
 
 // LogicalSize falls back to the payload size for receipts predating LogicalBytes.

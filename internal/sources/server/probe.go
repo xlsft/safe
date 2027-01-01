@@ -15,17 +15,23 @@ import (
 // ProbeLocal checks a resolved root, mount inventory and explicit selections
 // without walking subtrees, reading file contents or running hooks.
 func (a Access) ProbeLocal(ctx context.Context) error {
+	return a.probeLocal(ctx, mounts)
+}
+
+func (a Access) probeLocal(ctx context.Context, inventory func(string) (map[string]bool, error)) error {
 	v := a.Server
 	root, err := openSourceRoot(v.Root)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	skip, err := mounts(v.Root)
+	skip, err := inventory(v.Root)
 	if err != nil {
 		return err
 	}
-	if err := requireMounts(v.Mounts, mountPaths(v.Root, v, skip)); err != nil {
+	names, skipped := mountLayout(v.Root, v, skip)
+	a.reportSkipped(skipped)
+	if err := requireMounts(v.Mounts, names); err != nil {
 		return err
 	}
 	for _, name := range append([]string{"/"}, v.Include...) {

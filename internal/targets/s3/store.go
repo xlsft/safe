@@ -67,6 +67,10 @@ func (c *Store) Delete(ctx context.Context, k string) error {
 	if !strings.HasPrefix(k, "v1/") {
 		return errors.New("invalid deletion prefix")
 	}
-	_, e := c.API.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k)})
+	// One request per deletion fence. A retry could succeed while an
+	// earlier request is still pending at the provider.
+	_, e := c.API.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k)}, func(o *s3.Options) {
+		o.Retryer = aws.NopRetryer{}
+	})
 	return e
 }

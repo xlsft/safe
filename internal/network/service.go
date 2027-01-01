@@ -23,7 +23,7 @@ import (
 
 func dir(c *config.Config) string { return filepath.Join(c.Runtime.State, "network") }
 func Local(c *config.Config) *Client {
-	return &Client{Profile{URL: "http://local"}, &http.Client{Transport: share.Dial(filepath.Join(dir(c), "control.sock")), Timeout: 30 * time.Second}}
+	return &Client{Profile: Profile{URL: "http://local"}, http: &http.Client{Transport: share.Dial(filepath.Join(dir(c), "control.sock")), Timeout: 30 * time.Second}}
 }
 func Activate(ctx context.Context, ticket, url string, id Identity, node *config.Node) (Profile, error) {
 	var t Ticket
@@ -65,6 +65,11 @@ func parent(c *config.Config) (*Client, error) {
 
 func Sender(c *config.Config) engine.Forward {
 	return func(ctx context.Context, q engine.Offer, capture engine.Capture) (repo.Snapshot, error) {
+		// A join can replace the profile during a poll. Use the client
+		// that polled the command for both capture and receipt lookup.
+		if client, ok := ctx.Value(pollClientKey{}).(*Client); ok {
+			return client.Forward(ctx, q, capture)
+		}
 		client, e := parent(c)
 		if e != nil {
 			return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
@@ -93,12 +98,14 @@ func (h *hub) local(ctx context.Context, q Request) (Reply, error) {
 }
 
 type commandKey struct{}
+type pollClientKey struct{}
 
 // The watcher handles one command at a time. An empty result records
 // admission before the first hook. After a restart it permits only a
 // receipt lookup. A terminal record permits only an acknowledgement.
 type command struct {
 	Source, ID, Result string
+	Origin             string        `json:",omitempty"`
 	Offer              *engine.Offer `json:",omitempty"`
 }
 
@@ -109,16 +116,30 @@ type commandJournal struct {
 	Pending []command `json:",omitempty"`
 }
 
-func (h *hub) resume(ctx context.Context, cfg *config.Config, journal *commandJournal) ([]string, error) {
-	if journal.Result != "" {
+func (h *hub) resume(ctx context.Context, cfg *config.Config, journal *commandJournal, origin string) ([]string, error) {
+	if journal.Result != "" && (journal.Origin == "" || journal.Origin == origin) {
 		return nil, nil
 	}
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var skip []string
-	for i, job := range append([]command{journal.command}, journal.Pending...) {
+	// Rotate the first lookup so one timeout cannot exhaust every
+	// iteration's budget before another source gets a chance.
+	jobs := append([]command{journal.command}, journal.Pending...)
+	start := h.nextProbe % len(jobs)
+	h.nextProbe = (start + 1) % len(jobs)
+	for offset := range jobs {
+		i := (start + offset) % len(jobs)
+		job := jobs[i]
 		var err error
 		switch {
+		case job.Origin != "" && job.Origin != origin:
+			// Preserve other registries' records without disclosing their IDs.
+			continue
+		case job.Result != "":
+			// Only resend the saved acknowledgement.
+		case bounded.Err() != nil:
+			err = engine.ErrUnconfirmed
 		case job.Offer != nil:
 			err = engine.ResolveCommand(bounded, h.app, *job.Offer)
 		case cfg.Sources[job.Source].Parent != "":
@@ -144,6 +165,9 @@ func (h *hub) resume(ctx context.Context, cfg *config.Config, journal *commandJo
 func (h *hub) step(ctx context.Context, c *Client) error {
 	cfg := h.app.Config()
 	path := filepath.Join(dir(cfg), "command.json")
+	// Bind each command to both peers, independent of address changes.
+	origin := c.Network + ":" + c.Parent + ":" + cfg.Node.Name + ":" + c.peerIDs
+	ctx = context.WithValue(ctx, pollClientKey{}, c)
 	ctx, publish := engine.DeferCommandResult(ctx)
 	var job commandJournal
 	save := func() error {
@@ -161,14 +185,14 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 				return errors.New("invalid network command journal")
 			}
 		}
-		skip, e = h.resume(ctx, cfg, &job)
-		if len(skip) == 0 && errors.Is(e, engine.ErrUnconfirmed) {
+		skip, e = h.resume(ctx, cfg, &job, origin)
+		if errors.Is(e, engine.ErrParentOffline) {
 			return e
 		}
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	if job.ID == "" || len(skip) > 0 {
+	if job.ID == "" || errors.Is(e, engine.ErrUnconfirmed) {
 		started := time.Now()
 		bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 		reply, err := c.Do(bounded, Request{Action: "poll", Skip: skip}, nil)
@@ -179,14 +203,14 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 		if reply.ID == "" && len(skip) == 0 {
 			return nil
 		}
-		if reply.ID == "" || slices.Contains(skip, reply.ID) {
+		if reply.ID == "" || reply.ID == job.ID || slices.ContainsFunc(job.Pending, func(j command) bool { return j.ID == reply.ID }) {
 			// Older receivers may redeliver a command despite the skip list.
 			return engine.ErrUnconfirmed
 		}
-		if len(skip) > 0 {
+		if job.ID != "" {
 			job.Pending = append(job.Pending, job.command)
 		}
-		job.command = command{Source: reply.Path, ID: reply.ID}
+		job.command = command{Source: reply.Path, ID: reply.ID, Origin: origin}
 		// Count transport and worker waits against the lease without clock sync.
 		run := context.WithValue(ctx, commandKey{}, func(q engine.Offer) error {
 			job.Offer = &q

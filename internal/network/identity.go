@@ -67,7 +67,8 @@ type Ticket struct {
 }
 type Client struct {
 	Profile
-	http *http.Client
+	http    *http.Client
+	peerIDs string
 }
 
 // CheckTicket verifies an out-of-band fingerprint before contacting a host.
@@ -101,5 +102,9 @@ func Connect(p Profile, id Identity) (*Client, error) {
 	roots.AddCert(root)
 	cfg := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "safe.internal", Certificates: []tls.Certificate{id.pair()}}
 	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 45 * time.Second, TLSHandshakeTimeout: 10 * time.Second}
-	return &Client{p, &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{
+		Profile: p,
+		http:    &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		peerIDs: hash(root.RawSubjectPublicKeyInfo) + ":" + id.ID(),
+	}, nil
 }

@@ -5,8 +5,10 @@
 ## One operator command
 
 ```sh
-safe share gitlab@latest --ttl 1h
+safe share gitlab@latest --all --ttl 1h
 ```
+
+Use `--path` to select a UTF-8 path instead of `--all`. Both `share` and `download` reject invalid UTF-8 in a selector before sending a request.
 
 [The fleet example](../examples/fleet/safe.yaml) places this optional policy in the root file.
 

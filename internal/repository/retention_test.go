@@ -59,6 +59,9 @@ type interruptedDeletion struct {
 }
 
 func (m *interruptedDeletion) Delete(ctx context.Context, key string) error {
+	if !strings.Contains(key, "/blocks/") {
+		return m.memory.Delete(ctx, key)
+	}
 	m.attempts++
 	if m.attempts == 2 {
 		return outage

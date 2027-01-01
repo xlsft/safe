@@ -32,6 +32,10 @@ type request struct {
 }
 
 func Read(ctx context.Context, in io.Reader, out io.Writer) error {
+	return readTree(ctx, in, out, mounts)
+}
+
+func readTree(ctx context.Context, in io.Reader, out io.Writer, inventory func(string) (map[string]bool, error)) error {
 	var req request
 	b, e := secret.Read(in, 1<<20)
 	if e != nil {
@@ -43,9 +47,14 @@ func Read(ctx context.Context, in io.Reader, out io.Writer) error {
 	if _, e = out.Write([]byte("SAFE1")); e != nil {
 		return e
 	}
-	e = Capture(ctx, config.Server{Root: req.Root, Include: req.Include, Exclude: req.Exclude}, func(v repo.Entry, r io.Reader) error {
+	v := config.Server{Root: req.Root, Include: req.Include, Exclude: req.Exclude}
+	a := Access{Server: v, report: &mountReport{}}
+	e = a.captureTree(ctx, func(v repo.Entry, r io.Reader) error {
+		if a.report.Count > 0 && string(v.Path) == "." {
+			return writeFrame(out, v, r, a.report)
+		}
 		return writeEntry(out, v, r)
-	})
+	}, inventory)
 	if e != nil {
 		return e
 	}
@@ -56,6 +65,17 @@ func receive(in io.Reader, sink Sink) error { return Receive(in, false, sink) }
 // Receive reads a complete SAFE1 stream. Object keys are opaque, while file
 // paths must stay relative to the root of the capture.
 func Receive(in io.Reader, objects bool, sink Sink) error {
+	return receiveStream(in, objects, "", sink)
+}
+
+// Embedding Entry keeps the SAFE1 encoding readable by older workers.
+// The extra field never reaches the sink or the repository.
+type streamEntry struct {
+	repo.Entry
+	SkippedMounts *mountReport `json:",omitempty"`
+}
+
+func receiveStream(in io.Reader, objects bool, source string, sink Sink) error {
 	var magic [5]byte
 	if _, e := io.ReadFull(in, magic[:]); e != nil || string(magic[:]) != "SAFE1" {
 		return errors.New("invalid Safe stream")
@@ -79,12 +99,16 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 		if _, e := io.ReadFull(in, b); e != nil {
 			return e
 		}
-		var v repo.Entry
+		var v streamEntry
 		if json.Unmarshal(b, &v) != nil || v.Size < 0 || !objects && (!filepath.IsLocal(string(v.Path)) || filepath.Clean(string(v.Path)) != string(v.Path)) {
 			return repo.ErrCorrupt
 		}
 		rd := &io.LimitedReader{R: in, N: v.Size}
-		if e := sink(v, rd); e != nil {
+		if source != "" && v.SkippedMounts != nil && string(v.Path) == "." && v.Kind == "dir" {
+			v.SkippedMounts.log(source)
+		}
+		source = "" // Only the first frame can report skipped mounts.
+		if e := sink(v.Entry, rd); e != nil {
 			return e
 		}
 		if rd.N != 0 {
@@ -94,11 +118,35 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 }
 
 type Access struct {
+	Source   string
+	report   *mountReport // SSH reader only
 	Server   config.Server
 	Resolve  secret.Resolver
 	Dir      string
 	Private  []os.FileInfo // Local-only exclusions, including hard links.
 	HookLock *os.File
+}
+
+// ProbeIdentity validates an explicit SSH key without starting a client or opening a socket.
+func (a Access) ProbeIdentity() error {
+	_, err := a.keyring()
+	return err
+}
+
+func (a Access) keyring() (agent.Agent, error) {
+	if a.Server.Identity == (config.Secret{}) {
+		return nil, nil
+	}
+	b, err := a.Resolve(a.Server.Identity)
+	if err != nil {
+		return nil, err
+	}
+	private, err := ssh.ParseRawPrivateKey(b)
+	if err != nil {
+		return nil, errors.New("invalid SSH identity")
+	}
+	ring := agent.NewKeyring()
+	return ring, ring.Add(agent.AddedKey{PrivateKey: private})
 }
 
 func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume func(io.Reader) error) error {
@@ -111,19 +159,11 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 		args = append(args, "-l", v.User)
 	}
 	proc := exec.CommandContext(ctx, "ssh")
-	if v.Identity != (config.Secret{}) {
-		b, e := a.Resolve(v.Identity)
-		if e != nil {
-			return e
-		}
-		private, e := ssh.ParseRawPrivateKey(b)
-		if e != nil {
-			return errors.New("invalid SSH identity")
-		}
-		keyring := agent.NewKeyring()
-		if e = keyring.Add(agent.AddedKey{PrivateKey: private}); e != nil {
-			return e
-		}
+	keyring, e := a.keyring()
+	if e != nil {
+		return e
+	}
+	if keyring != nil {
 		// Reserve space for MkdirTemp's random suffix and the socket name.
 		// Keep the socket in a private 0700 directory even for long state paths.
 		base := a.Dir
@@ -183,16 +223,55 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 func (a Access) Capture(ctx context.Context, sink Sink) error {
 	v := a.Server
 	if v.Local {
-		return captureTree(ctx, v, sink, mounts, a.Private...)
+		return a.captureTree(ctx, sink, mounts)
 	}
 	b, e := json.Marshal(request{1, v.Root, v.Include, v.Exclude})
 	if e != nil {
 		return e
 	}
 	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error {
-		return receiveTree(r, v.Mounts, sink)
+		return a.receiveTree(r, sink)
 	})
 }
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func (a Access) runSSH(ctx context.Context, command string) error {
+	return a.ssh(ctx, command, nil, func(rd io.Reader) error {
+		_, err := io.Copy(io.Discard, rd)
+		return err
+	})
+}
+
+// ProbeHooks checks both executable paths before preparation can change the host.
+func (a Access) ProbeHooks(ctx context.Context) error {
+	var checks []string
+	for _, args := range [][]string{a.Server.Hooks.Before, a.Server.Hooks.After} {
+		if len(args) == 0 {
+			continue
+		}
+		if !filepath.IsAbs(args[0]) {
+			return errors.New("hook requires absolute path")
+		}
+		if a.Server.Local {
+			if _, err := exec.LookPath(args[0]); err != nil {
+				return fmt.Errorf("local hook preflight: %w", err)
+			}
+			continue
+		}
+		path := shellQuote(args[0])
+		checks = append(checks, "test -f "+path, "test -x "+path)
+	}
+	if len(checks) > 0 {
+		if err := a.runSSH(ctx, strings.Join(checks, " && ")); err != nil {
+			return fmt.Errorf("SSH hook preflight: %w", err)
+		}
+	}
+	return nil
+}
+
 func (a Access) Hook(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return nil
@@ -227,9 +306,9 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	}
 	var quoted []string
 	for _, s := range args {
-		quoted = append(quoted, "'"+strings.ReplaceAll(s, "'", "'\\''")+"'")
+		quoted = append(quoted, shellQuote(s))
 	}
-	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
+	return a.runSSH(ctx, strings.Join(quoted, " "))
 }
 
 // PendingHook prevents cleanup from racing a local hook's remaining children.
@@ -263,7 +342,15 @@ func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error { return WriteEn
 
 // WriteEntry emits a single bounded metadata frame and its payload.
 func WriteEntry(out io.Writer, v repo.Entry, r io.Reader) error {
-	b, e := json.Marshal(v)
+	return writeFrame(out, v, r, nil)
+}
+
+func writeFrame(out io.Writer, v repo.Entry, r io.Reader, report *mountReport) error {
+	b, e := json.Marshal(streamEntry{v, report})
+	if report != nil && len(b) > repo.MaxEntryMetadata {
+		// A diagnostic must never push a valid entry beyond the frame limit.
+		return WriteEntry(out, v, r)
+	}
 	if e != nil {
 		return e
 	}

@@ -36,7 +36,8 @@ func mountInventory(root, table string, required bool) (map[string]bool, error) 
 	return entries, err
 }
 func loadMounts(root, table string) (map[string]bool, error) {
-	out := map[string]bool{}
+	stacks := make(map[string]map[string]mountPoint)
+	ids := make(map[string]bool)
 	f, e := os.Open(table)
 	if e != nil {
 		return nil, e
@@ -58,22 +59,23 @@ func loadMounts(root, table string) (map[string]bool, error) {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 			return nil, errors.New("invalid mount path")
 		}
-		if p == root || p != "/" && config.Inside(root, p) {
-			// A requested root is always walked, including a mounted volume or bind root.
-			out[p] = false
+		if !config.Inside(root, p) && !config.Inside(p, root) {
 			continue
 		}
-		if !config.Inside(p, root) {
-			continue
+		id, parent := fields[0], fields[1]
+		ids[id] = true
+		if stacks[p] == nil {
+			stacks[p] = make(map[string]mountPoint)
 		}
+		// A requested root is always walked, including a mounted volume or bind root.
+		skip := !config.Inside(root, p)
 		switch fsType {
 		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "ntfs3", "jfs", "bcachefs":
 			if fields[3] == "/" || fsType == "btrfs" {
-				out[p] = false
-				continue
+				skip = false
 			}
 		}
-		out[p] = true
+		stacks[p][parent] = mountPoint{id: id, skip: skip}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -81,7 +83,7 @@ func loadMounts(root, table string) (map[string]bool, error) {
 	if !seen {
 		return nil, errors.New("empty mount table")
 	}
-	return out, nil
+	return visibleMounts(root, stacks, ids), nil
 }
 func attrs(path string) (map[string][]byte, error) {
 	return readAttrs(path, unix.Llistxattr, unix.Lgetxattr)
@@ -172,6 +174,11 @@ func Capture(ctx context.Context, v config.Server, sink Sink) error {
 	return captureTree(ctx, v, sink, mounts)
 }
 func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error), private ...os.FileInfo) error {
+	return (Access{Server: v, Private: private}).captureTree(ctx, sink, inventory)
+}
+
+func (a Access) captureTree(ctx context.Context, sink Sink, inventory func(string) (map[string]bool, error)) error {
+	v, private := a.Server, a.Private
 	abs, e := filepath.EvalSymlinks(v.Root)
 	if e != nil {
 		return e
@@ -186,6 +193,7 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		return e
 	}
 	boundaries, skipped := mountLayout(abs, v, skip)
+	a.reportSkipped(skipped)
 	if err := requireMounts(v.Mounts, boundaries); err != nil {
 		return err
 	}
@@ -485,7 +493,13 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	}
 	return nil
 }
-func writeFile(f *os.File, r io.Reader, size int64) error {
+
+type sparseFile interface {
+	io.WriterAt
+	Truncate(int64) error
+}
+
+func writeFile(f sparseFile, r io.Reader, size int64) error {
 	const block = 4096
 	var buf [32768]byte
 	var zeros [block]byte

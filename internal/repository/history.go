@@ -20,20 +20,26 @@ func (r *Repo) record(s Snapshot, kind string) string {
 	return r.scope(s.Source) + kind + "/" + r.mac("source", []byte(s.Source)) + "/" + s.Run
 }
 func (r *Repo) recordExists(ctx context.Context, s Snapshot, kind string) (bool, error) {
-	var e error
-	if kind == "rejected" {
-		var id []byte
-		id, e = r.get(ctx, r.record(s, kind), 256)
-		if e == nil && string(id) != s.ID {
-			return false, ErrCorrupt
+	key := r.record(s, kind)
+	if kind != "rejected" {
+		err := r.Storage.Head(ctx, key)
+		if errors.Is(err, ErrMissing) {
+			return false, nil
 		}
-	} else {
-		e = r.Storage.Head(ctx, r.record(s, kind))
+		if err != nil || kind != "retired" {
+			return err == nil, err
+		}
 	}
-	if errors.Is(e, ErrMissing) {
+	// Both decisions hide receipts. Authenticate the exact snapshot ID
+	// before filtering history, including before any further retirement.
+	id, err := r.get(ctx, key, 256)
+	if kind == "rejected" && errors.Is(err, ErrMissing) {
 		return false, nil
 	}
-	return e == nil, e
+	if err == nil && string(id) != s.ID {
+		return false, ErrCorrupt
+	}
+	return err == nil, err
 }
 func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapshot, error) {
 	return r.ObserveHistory(ctx, source, held, nil)

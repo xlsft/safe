@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +14,52 @@ import (
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
 )
+
+type mountPoint struct {
+	id   string
+	skip bool
+}
+
+// Resolve each path through its nearest visible ancestor. A mount over
+// /srv can hide /srv/data while both rows remain in mountinfo. Stacks
+// at the same path also use parent IDs, independent of row order.
+func visibleMounts(root string, stacks map[string]map[string]mountPoint, ids map[string]bool) map[string]bool {
+	visible := make(map[string]string)
+	out := make(map[string]bool)
+	for _, path := range slices.Sorted(maps.Keys(stacks)) {
+		stack := stacks[path]
+		var parent string
+		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+			parent = visible[dir]
+			if parent != "" || dir == "/" {
+				break
+			}
+		}
+		if parent == "" {
+			// A parent outside the reader's root has no mountinfo row.
+			for id, point := range stack {
+				if !ids[id] || id == point.id {
+					parent = id
+					break
+				}
+			}
+		}
+		for {
+			point, ok := stack[parent]
+			if !ok {
+				break
+			}
+			delete(stack, parent)
+			visible[path], out[path] = point.id, point.skip
+			parent = point.id
+		}
+	}
+	// Keep the namespace root for lookups only when capturing a subtree.
+	if root != "/" {
+		delete(out, "/")
+	}
+	return out
+}
 
 // A true table entry is pruned by the walker. False entries identify
 // mounted filesystems selected for capture, including the backing mount
@@ -66,9 +114,39 @@ func requireMounts(want []string, actual [][]byte) error {
 	return nil
 }
 
+// Only the SSH root frame may carry the optional diagnostic. Keep the
+// list bounded and quote raw Unix names before logging to the operator.
+type mountReport struct {
+	Count int
+	Paths string
+}
+
+func (a Access) reportSkipped(skipped [][]byte) {
+	if len(skipped) == 0 {
+		return
+	}
+	report := mountReport{len(skipped), fmt.Sprintf("%.256q", skipped[:min(len(skipped), 16)])}
+	if a.report != nil {
+		*a.report = report
+		return
+	}
+	report.log(a.Source)
+}
+
+func (r mountReport) log(source string) {
+	if r.Count > 0 && len(r.Paths) <= 32<<10 {
+		slog.Info("skipped mounts", "source", source, "count", r.Count, "paths", r.Paths)
+	}
+}
+
 func receiveTree(r io.Reader, want []string, sink Sink) error {
+	return (Access{Server: config.Server{Mounts: want}}).receiveTree(r, sink)
+}
+
+func (a Access) receiveTree(r io.Reader, sink Sink) error {
+	want := a.Server.Mounts
 	first := true
-	err := receive(r, func(e repo.Entry, rd io.Reader) error {
+	err := receiveStream(r, false, a.Source, func(e repo.Entry, rd io.Reader) error {
 		if first && len(want) > 0 {
 			if e.Kind != "dir" || string(e.Path) != "." {
 				return errors.New("missing mount inventory")

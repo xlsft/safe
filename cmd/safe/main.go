@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"filippo.io/age"
 
@@ -144,6 +145,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "download", "share":
 		if *all == (*subtree != "") {
 			return errors.New("choose either --all or --path")
+		}
+		// Both protocols use JSON strings, which replace invalid bytes with U+FFFD.
+		if !utf8.ValidString(*subtree) {
+			return errors.New("--path must be valid UTF-8")
 		}
 		if command == "download" && *into == "" {
 			return errors.New("download requires --into FILE")

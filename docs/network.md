@@ -10,6 +10,8 @@ web     ── file stream ──────┘
 
 Each machine owns its YAML, identity, hooks and schedules. Joining a network changes membership only. A local store still works independently. You can omit the entire network configuration for [standalone use](../README.md#quick-start).
 
+**Upgrading to v0.4.3.** Settle pending commands and held runs on their original routes before switching networks, removing a receiver or changing sender identities. Older local journals lack these bindings. Upgrade receivers first so they can report when a delayed approval was originally held. A delayed approval covers the original capture. A later missed backup remains due.
+
 ## Start two instances
 
 Use the same build on all machines. Pick a reachable private address for the listener. Keep the operator socket, state directory and secrets private. In Docker, mount a persistent state volume per instance. Bind the listener inside the container and publish its port only on the private host interface. Use TCP passthrough if you need a proxy. Safe authenticates the TLS peers itself.

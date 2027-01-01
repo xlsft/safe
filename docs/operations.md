@@ -97,6 +97,14 @@ If a failed verification cannot write a new journal, Safe marks the existing pri
 
 Before applying a prune, finish a cycle that includes all current snapshots and resolve all holds. If a new snapshot arrives mid-cycle, run a full check or complete the next cycle. Pruning reads and authenticates the retained payload before retiring snapshots and again before deleting unreferenced blocks after the grace period. Budget for these reads. With no intervening changes, repeat the same prune command after 24 hours to finish collection. Safe records completed collections alongside retirement receipts and retries interrupted deletions.
 
+### Interrupted block deletion
+
+Before a block DELETE, maintenance creates and reads back a unique marker under `v1/deleting/`. Grant maintenance permission to create, read and delete these markers. Writers list this prefix once per nonempty capture. Use a strongly consistent store and one coordinator per repository. Upgrade all writers together, since older versions ignore the markers.
+
+An interrupted request may still reach S3 after a restart. A snapshot that needs the affected block stops with `unconfirmed block deletion` and the marker path. Other blocks remain available. A prune retry cannot clear another request’s marker. More than 4096 distinct pending blocks stop all writes that need data blocks.
+
+Stop writers and maintenance. Confirm with the storage provider that the original request and any retries have finished or were definitively canceled. A HEAD response or a successful retry alone cannot establish this. Only then remove the specific marker named in the error, run `safe verify archive --full` and retry the backup. If the request state remains uncertain, leave the marker in place and use a separate repository. Never expire these markers automatically.
+
 ## Disk budget
 
 `limits.disk.max` defaults to 256MiB for total disposable work across concurrent jobs. `limits.disk.reserve` defaults to 512MiB free on each Safe volume. Both accept positive whole MiB or GiB. Keep durable state separate. Never evict keys, pending cleanup or live work. Check available bytes and inodes before hooks and during writes. Reserve capacity atomically across workers. Reclaim stale scratch first. Refuse new work or interrupt safely under pressure, run cleanup and leave the previous snapshot intact.

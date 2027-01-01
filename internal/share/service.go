@@ -319,7 +319,12 @@ func parseRange(header string, size int64) (int64, int64, error) {
 	if header == "" {
 		return 0, size, nil
 	}
-	if suffix, ok := strings.CutPrefix(header, "bytes=-"); ok {
+	unit, spec, ok := strings.Cut(header, "=")
+	// Range units are ASCII tokens. EqualFold alone also matches Unicode long s.
+	if !ok || len(unit) != len("bytes") || !strings.EqualFold(unit, "bytes") {
+		return 0, 0, errors.New("invalid range")
+	}
+	if suffix, ok := strings.CutPrefix(spec, "-"); ok {
 		n, err := strconv.ParseUint(suffix, 10, 63)
 		if err != nil || n == 0 || size <= 0 {
 			return 0, 0, errors.New("invalid range")
@@ -327,9 +332,9 @@ func parseRange(header string, size int64) (int64, int64, error) {
 		length := min(int64(n), size)
 		return size - length, length, nil
 	}
-	a, b, ok := strings.Cut(strings.TrimPrefix(header, "bytes="), "-")
+	a, b, ok := strings.Cut(spec, "-")
 	start, err := strconv.ParseInt(a, 10, 64)
-	if !ok || !strings.HasPrefix(header, "bytes=") || err != nil || start < 0 || start >= size {
+	if !ok || err != nil || start < 0 || start >= size {
 		return 0, 0, errors.New("invalid range")
 	}
 	last := size - 1

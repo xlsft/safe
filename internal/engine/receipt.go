@@ -24,7 +24,11 @@ func (a *App) probe(ctx context.Context, c *config.Config, name, run string, s c
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	snap, err := a.lookupReceipt(ctx, c, name, run, s, false)
-	return probeResult(run, snap, err)
+	snap, err = probeResult(run, snap, err)
+	if err == nil && s.Parent != "" && snap.Reason == "" && ctx.Value(commandResultKey{}) == nil {
+		a.parentMetric(name, s, snap.Completed, &snap)
+	}
+	return snap, err
 }
 
 func probeResult(run string, snap repo.Snapshot, err error) (repo.Snapshot, error) {
@@ -50,9 +54,9 @@ func (a *App) ResolveOccurrence(ctx context.Context, name, run string) (repo.Sna
 func (a *App) resolveOccurrence(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
 	start := time.Now()
 	snap, err := a.probe(ctx, c, name, run, s)
-	if err == nil && ctx.Value(commandResultKey{}) != nil {
+	if s.Parent != "" && ctx.Value(commandResultKey{}) != nil {
 		// Legacy command journals did not persist the original offer.
-		err = recordCommandProbe(c, name, s.Parent, snap)
+		err = recordCommandProbe(c, offer(name, run, s), snap, err)
 	}
 	if !errors.Is(err, ErrUnconfirmed) {
 		a.terminal(ctx, name, s, run, snap, err, start)
@@ -153,6 +157,9 @@ func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo
 		}
 		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, p.save(c))
 	}
+	if err == nil && s.Reason == "" {
+		s.HeldAt = p.heldAt
+	}
 	return s, err
 }
 
@@ -167,9 +174,7 @@ func ResolveCommand(ctx context.Context, a *App, q Offer) error {
 	snap, err := a.opts.Forward(ctx, q, nil)
 	<-a.available
 	snap, err = probeResult(q.Run, snap, err)
-	if err == nil {
-		err = recordCommandProbe(a.activeConfig(), q.Source, q.Target, snap)
-	}
+	err = recordCommandProbe(a.activeConfig(), q, snap, err)
 	if !errors.Is(err, ErrUnconfirmed) {
 		a.terminal(ctx, q.Source, config.Source{Parent: q.Target}, q.Run, snap, err, start)
 	}

@@ -133,6 +133,7 @@ The Go engine owns the format. Use the AWS SDK for Go v2, bounded I/O and mainta
 v1/store.json                         public format and repository ID
 v1/keys/<generation>.age              encrypted repository keyset
 v1/recovery/<generation>.age          optional offline recovery bundle
+v1/deleting/<digest>/<request>        pending block deletion
 v1/<scope>/blocks/<shard>/<id>        encrypted content
 v1/<scope>/manifests/<id>             encrypted pages and root
 v1/<scope>/commits/<history>/<run>    immutable completion receipt
