@@ -88,7 +88,7 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		// A missing store descriptor must not be interpreted as a missing run.
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
-	rows, held, pins, err := checkedHistory(ctx, c, r, name)
+	rows, held, pins, err := checkedRunHistory(ctx, c, r, name, run)
 	if err != nil {
 		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, err)
 	}
@@ -106,11 +106,20 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 // authenticated receipt, but wait for consistent history before confirming it.
 func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo, name, run string) (repo.Snapshot, error) {
 	s, err := r.Outcome(ctx, name, run)
-	seen := p.commits
-	if s.Reason != "" {
-		seen = p.holds
+	// A missing receipt is permission to capture only when the history
+	// scan also found nothing. Never downgrade an approval to its old hold.
+	if s.ID != "" || errors.Is(err, repo.ErrMissing) {
+		if p.commitID != "" && (p.commitID != s.ID || s.Reason != "") ||
+			p.holdID != "" && p.holdID != s.ID ||
+			p.rejected && !errors.Is(err, repo.ErrRejected) {
+			return repo.Snapshot{}, errors.Join(ErrUnconfirmed, repo.ErrCorrupt)
+		}
 	}
-	if s.ID != "" && !seen[s.ID] {
+	seen := p.commitID
+	if s.Reason != "" {
+		seen = p.holdID
+	}
+	if s.ID != "" && seen == "" {
 		p.observe(s)
 		if errors.Is(err, repo.ErrRejected) {
 			p.reject(s)

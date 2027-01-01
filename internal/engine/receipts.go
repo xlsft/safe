@@ -108,7 +108,9 @@ type receiptPins struct {
 	base    string
 	sources map[string]*receiptScan
 	commits map[string]bool
-	holds   map[string]bool
+	// Keep the requested run even if review or retirement filters it out.
+	commitID, holdID string
+	rejected         bool
 }
 
 func (p receiptPins) path(source string) string {
@@ -204,7 +206,11 @@ func (p receiptPins) load(c *config.Config, source string) error {
 
 // Call under the store lock (or the source writer lock for one source).
 func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
-	rows, held, pins, err = readCheckedHistory(ctx, c, r, source)
+	return checkedRunHistory(ctx, c, r, source, "")
+}
+
+func checkedRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source, run string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+	rows, held, pins, err = readRunHistory(ctx, c, r, source, run)
 	if err == nil {
 		err = prepareVerification(pins.base)
 	}
@@ -216,26 +222,37 @@ func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source 
 
 // Readers check existing pins without claiming a writer lock or creating state.
 func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+	return readRunHistory(ctx, c, r, source, "")
+}
+
+func readRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source, run string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
 	pins = receiptPins{
 		base:    filepath.Join(c.Runtime.State, fmt.Sprintf("receipts-%x-", sha256.Sum256([]byte(r.ID)))),
 		sources: make(map[string]*receiptScan),
 		commits: make(map[string]bool),
-		holds:   make(map[string]bool),
 	}
 	if err = pins.load(c, source); err != nil {
 		return
 	}
 	if rows, err = r.ObserveHistory(ctx, source, false, func(s repo.Snapshot) {
+		if s.Run == run {
+			pins.commitID = s.ID
+		}
 		pins.commits[s.ID] = true
 		pins.observe(s)
 	}); err != nil {
 		return
 	}
 	if held, err = r.ObserveHolds(ctx, source, func(s repo.Snapshot) {
-		pins.holds[s.ID] = true
+		if s.Run == run {
+			pins.holdID = s.ID
+		}
 		pins.observe(s)
 	}, func(s repo.Snapshot, state string) error {
 		if state == "rejected" {
+			if s.Run == run {
+				pins.rejected = true
+			}
 			pins.reject(s)
 			scan := pins.sources[s.Source]
 			if !s.Completed.After(scan.previous.Rejected) && len(scan.evidence) > 0 {

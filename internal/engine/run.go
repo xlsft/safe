@@ -186,7 +186,7 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	if e != nil {
 		return snap, e
 	}
-	rows, held, pins, e := checkedHistory(ctx, c, r, name)
+	rows, held, pins, e := checkedRunHistory(ctx, c, r, name, run)
 	if e != nil {
 		return snap, e
 	}
