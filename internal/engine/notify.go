@@ -49,6 +49,25 @@ func queueEvent(c *config.Config, name string, v event.Event) error {
 
 func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, ev event.Event) error {
 	resolve := a.resolver(c)
+	// A custom resolver predates context-aware delivery. Only wait for its
+	// result while this delivery is live. The callback may finish later, but
+	// cannot dispatch the event or hold the worker open.
+	if a.opts.Resolve != nil && ctx.Done() != nil {
+		resolve = func(key config.Secret) ([]byte, error) {
+			type result struct {
+				data []byte
+				err  error
+			}
+			ready := make(chan result, 1)
+			go func() { data, err := a.opts.Resolve(key); ready <- result{data, err} }()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case r := <-ready:
+				return r.data, r.err
+			}
+		}
+	}
 	switch {
 	case v.Heartbeat != nil:
 		b, e := resolve(v.Heartbeat.URL)
