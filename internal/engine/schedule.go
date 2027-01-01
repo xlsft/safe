@@ -196,7 +196,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					return e
 				}
 				ticks[k] = t
-				resuming[k] = !t.Due.IsZero()
+				resuming[k] = !t.Due.IsZero() && !t.BeforeCapture
 				delete(reviewAt, k)
 				// Older journals only recorded the first missed occurrence.
 				// Only use its receipt if no later interval was also missed.
@@ -301,6 +301,13 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if review {
 				id = t.ReviewRun
 			}
+			// A crash during this retry may leave a published receipt.
+			if t.BeforeCapture {
+				t.BeforeCapture = false
+				if e = t.Save(c); e != nil {
+					return e
+				}
+			}
 			running[k] = use
 			queued--
 			c := c.Clone()
@@ -372,16 +379,20 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				}
 				continue
 			}
-			if errors.Is(res.err, local.ErrBusy) {
-				// Another process, stream or export holds a lock. Retry admission
-				// on a later beat with the same durable Due, before any hooks.
-				retryAt[res.k] = time.Now().Add(time.Second)
-				continue
-			}
-			// Preserve the journaled occurrence and original schedule anchor
-			// while the receiver is unreachable. Never retry hooks in this loop.
-			if errors.Is(res.err, ErrParentOffline) {
-				retryAt[res.k] = time.Now().Add(30 * time.Second)
+			if errors.Is(res.err, local.ErrBusy) || errors.Is(res.err, ErrParentOffline) {
+				// Preserve the original deadline across restarts. A failed
+				// admission cannot rule out publication by an earlier process.
+				if !resuming[res.k] && !t.Unconfirmed && strings.HasPrefix(res.k, "run-") {
+					t.BeforeCapture = true
+					if e = t.Save(c); e != nil {
+						return e
+					}
+				}
+				delay := time.Second
+				if errors.Is(res.err, ErrParentOffline) {
+					delay = 30 * time.Second
+				}
+				retryAt[res.k] = time.Now().Add(delay)
 				continue
 			}
 			anchor := time.Now().In(loc)

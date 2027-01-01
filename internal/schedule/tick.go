@@ -37,6 +37,7 @@ type Tick struct {
 	Alert             bool
 	Route             destination `json:",omitzero"`
 	AlertFrom         time.Time   `json:",omitzero"`
+	BeforeCapture     bool        `json:",omitempty"`
 	Unconfirmed       bool        `json:",omitempty"`
 	LastAttempt       string      `json:",omitempty"`
 	ReviewRun         string      `json:",omitempty"`
