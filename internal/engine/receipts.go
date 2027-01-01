@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,7 +32,7 @@ type receiptPin struct {
 	Rejections [sha256.Size]byte `json:",omitzero"`
 }
 
-func (p *receiptPin) add(s repo.Snapshot) {
+func (p *receiptPin) add(s repo.Snapshot) [sha256.Size]byte {
 	p.Source = s.Source
 	if s.Completed.After(p.Through) || s.Completed.Equal(p.Through) && s.ID > p.Latest {
 		p.Through, p.Latest = s.Completed.UTC(), s.ID
@@ -43,6 +44,7 @@ func (p *receiptPin) add(s repo.Snapshot) {
 		p.Sum[i] ^= b
 	}
 	p.Count++
+	return sum
 }
 
 func (p *receiptPin) reject(s repo.Snapshot) {
@@ -58,6 +60,48 @@ type receiptScan struct {
 	previous receiptPin // durable before this operation
 	known    receiptPin // observed through the previous cutoff
 	current  receiptPin // all observed receipts
+	evidence []receiptEvidence
+}
+
+type receiptEvidence struct {
+	completed time.Time
+	sum       [sha256.Size]byte
+	rejected  string
+}
+
+// A first import can miss a range of old receipts. Try each chronological
+// window of the excess length, undoing its contribution to both digests.
+// Only an exact reconstruction of the durable pin permits expansion.
+func (s *receiptScan) includesPrevious() bool {
+	old, known := s.previous, s.known
+	if known.Count <= old.Count {
+		return known == old
+	}
+	slices.SortFunc(s.evidence, func(a, b receiptEvidence) int {
+		return a.completed.Compare(b.completed)
+	})
+	excess := int(known.Count - old.Count)
+	known.Count = old.Count
+	toggle := func(row receiptEvidence) {
+		for i, b := range row.sum {
+			known.Sum[i] ^= b
+		}
+		if row.rejected != "" {
+			for i, b := range sha256.Sum256([]byte(row.rejected)) {
+				known.Rejections[i] ^= b
+			}
+		}
+	}
+	for i, row := range s.evidence {
+		toggle(row)
+		if i >= excess {
+			toggle(s.evidence[i-excess])
+		}
+		if i+1 >= excess && known == old {
+			return true
+		}
+	}
+	return false
 }
 
 type receiptPins struct {
@@ -81,7 +125,8 @@ func (p receiptPins) observe(s repo.Snapshot) {
 	// A publication may have reached the repository just before a crash.
 	// Newer rows must never compensate for a missing older receipt.
 	if scan.previous.Count != 0 && !s.Completed.After(scan.previous.Through) {
-		scan.known.add(s)
+		sum := scan.known.add(s)
+		scan.evidence = append(scan.evidence, receiptEvidence{completed: s.Completed, sum: sum})
 	}
 }
 
@@ -192,6 +237,10 @@ func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, sou
 	}, func(s repo.Snapshot, state string) error {
 		if state == "rejected" {
 			pins.reject(s)
+			scan := pins.sources[s.Source]
+			if !s.Completed.After(scan.previous.Rejected) && len(scan.evidence) > 0 {
+				scan.evidence[len(scan.evidence)-1].rejected = s.ID
+			}
 		}
 		if state == "commits" && !pins.commits[s.ID] {
 			return fmt.Errorf("approval missing from inventory for %q: %w", s.Source, repo.ErrCorrupt)
@@ -201,7 +250,7 @@ func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, sou
 		return
 	}
 	for name, scan := range pins.sources {
-		if scan.known != scan.previous {
+		if !scan.includesPrevious() {
 			return nil, nil, pins, fmt.Errorf("missing or changed snapshot receipt for %q (last recorded ID %s): %w", name, scan.previous.Latest, repo.ErrCorrupt)
 		}
 	}
