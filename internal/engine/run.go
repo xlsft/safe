@@ -478,11 +478,11 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	rows, held, pins, e := checkedHistory(ctx, c, r, source)
+	review := reviewedHold{id: id}
+	rows, held, pins, e := checkedHistoryFor(ctx, c, r, source, "", &review)
 	if e != nil {
 		return e
 	}
-	var heldAt time.Time
 	candidate, e := pendingPublication(ctx, c, r, source, rows, held)
 	if e != nil {
 		return e
@@ -493,8 +493,27 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		}
 		r.Retry = candidate
 	}
+	recordApproval := func(decision repo.Snapshot) {
+		// Scheduled IDs are 64 hex digits and have their own review probe.
+		// Only local manual nonces belong to this scheduler's checkpoint.
+		if _, local := c.Sources[source]; local && len(decision.Run) == 32 {
+			recordManualReceipt(c, source, decision.Completed, review.completed)
+		}
+	}
+	if review.state != "" {
+		if (review.state == "commits") != approve {
+			return repo.ErrMissing
+		}
+		// History already includes the decision. Never rewind a more recent
+		// manual checkpoint when replaying an older approval.
+		if approve && len(rows) > 0 && rows[0].ID == id {
+			recordApproval(rows[0])
+		}
+		a.metricHistory(source, s, rows, len(held))
+		return nil
+	}
 	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
-		heldAt = hold.Completed
+		review.completed = hold.Completed
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
@@ -521,11 +540,7 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	}
 	if approve {
 		pins.observe(decision)
-		// Scheduled IDs are 64 hex digits and have their own review probe.
-		// Only local manual nonces belong to this scheduler's checkpoint.
-		if _, local := c.Sources[source]; local && len(decision.Run) == 32 {
-			recordManualReceipt(c, source, decision.Completed, heldAt)
-		}
+		recordApproval(decision)
 		rows = append([]repo.Snapshot{decision}, rows...)
 	} else {
 		pins.reject(decision)

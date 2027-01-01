@@ -242,7 +242,17 @@ func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source 
 }
 
 func checkedRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source, run string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
-	rows, held, pins, err = readRunHistory(ctx, c, r, source, run)
+	return checkedHistoryFor(ctx, c, r, source, run, nil)
+}
+
+// A retry can refer to a hold already filtered out of the active inventory.
+type reviewedHold struct {
+	id, state string
+	completed time.Time
+}
+
+func checkedHistoryFor(ctx context.Context, c *config.Config, r *repo.Repo, source, run string, review *reviewedHold) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+	rows, held, pins, err = readRunHistory(ctx, c, r, source, run, review)
 	if err == nil {
 		err = prepareVerification(pins.base)
 	}
@@ -254,10 +264,10 @@ func checkedRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, sour
 
 // Readers check existing pins without claiming a writer lock or creating state.
 func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
-	return readRunHistory(ctx, c, r, source, "")
+	return readRunHistory(ctx, c, r, source, "", nil)
 }
 
-func readRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source, run string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+func readRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source, run string, review *reviewedHold) (rows, held []repo.Snapshot, pins receiptPins, err error) {
 	pins = receiptPins{
 		base:    filepath.Join(c.Runtime.State, fmt.Sprintf("receipts-%x-", sha256.Sum256([]byte(r.ID)))),
 		sources: make(map[string]*receiptScan),
@@ -282,6 +292,9 @@ func readRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source,
 		}
 		pins.observe(s)
 	}, func(s repo.Snapshot, state string) error {
+		if review != nil && review.id == s.ID {
+			review.state, review.completed = state, s.Completed
+		}
 		if state == "rejected" {
 			if s.Run == run {
 				pins.rejected = true
