@@ -141,6 +141,32 @@ func (c *Config) RecoveryYAML() ([]byte, error) {
 	return c.YAML(), nil
 }
 
+// fs.Glob ignores I/O errors. Keep the first one so a partial match can
+// never replace the complete inventory during reload.
+type includeFS struct {
+	fs.FS
+	err error
+}
+
+func (f *includeFS) Stat(name string) (fs.FileInfo, error) {
+	return fs.Stat(f.FS, name)
+}
+
+func (f *includeFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	// Intermediate wildcards also match ordinary files. Skip those without
+	// opening them, and follow directory symlinks as usual.
+	info, err := f.Stat(name)
+	var entries []fs.DirEntry
+	if err == nil && info.IsDir() {
+		entries, err = fs.ReadDir(f.FS, name)
+	}
+	f.err = err
+	return entries, err
+}
+
 func (l *loader) read(file string, root bool) error {
 	file, err := filepath.Abs(file)
 	if err != nil {
@@ -268,7 +294,11 @@ func (l *loader) read(file string, root bool) error {
 		dir := filepath.Dir(file)
 		for _, x := range list {
 			pat := x.(string)
-			names, e := fs.Glob(os.DirFS(dir), filepath.ToSlash(filepath.Clean(pat)))
+			tree := &includeFS{FS: os.DirFS(dir)}
+			names, e := fs.Glob(tree, filepath.ToSlash(filepath.Clean(pat)))
+			if tree.err != nil {
+				return fmt.Errorf("%s: include %s: %w", file, pat, tree.err)
+			}
 			if e != nil || len(names) == 0 {
 				return fmt.Errorf("%s: unmatched include %s", file, pat)
 			}
