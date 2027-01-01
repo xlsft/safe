@@ -262,6 +262,11 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			// external review. Never let a probe postpone the next backup.
 			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
 				if !active && !reviewAt[k].After(now) {
+					// A first probe becomes eligible when the hold is known.
+					// Remember that instant even if all workers are busy.
+					if reviewAt[k].IsZero() {
+						reviewAt[k] = now
+					}
 					ready = append(ready, t)
 				}
 				continue
@@ -291,6 +296,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		sort.Slice(ready, func(i, j int) bool {
 			left, right := eligible(ready[i]), eligible(ready[j])
 			if left.Equal(right) {
+				if ready[i].Due.IsZero() != ready[j].Due.IsZero() {
+					return !ready[i].Due.IsZero()
+				}
 				return ready[i].Key < ready[j].Key
 			}
 			return left.Before(right)
