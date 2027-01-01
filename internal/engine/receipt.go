@@ -100,6 +100,9 @@ func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo
 	}
 	if s.ID != "" && !seen[s.ID] {
 		p.observe(s)
+		if errors.Is(err, repo.ErrRejected) {
+			p.reject(s)
+		}
 		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, p.save(c))
 	}
 	return s, err

@@ -20,7 +20,16 @@ func (r *Repo) record(s Snapshot, kind string) string {
 	return r.scope(s.Source) + kind + "/" + r.mac("source", []byte(s.Source)) + "/" + s.Run
 }
 func (r *Repo) recordExists(ctx context.Context, s Snapshot, kind string) (bool, error) {
-	e := r.Storage.Head(ctx, r.record(s, kind))
+	var e error
+	if kind == "rejected" {
+		var id []byte
+		id, e = r.get(ctx, r.record(s, kind), 256)
+		if e == nil && string(id) != s.ID {
+			return false, ErrCorrupt
+		}
+	} else {
+		e = r.Storage.Head(ctx, r.record(s, kind))
+	}
 	if errors.Is(e, ErrMissing) {
 		return false, nil
 	}

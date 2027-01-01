@@ -413,6 +413,8 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if approve {
 		pins.observe(decision)
 		rows = append([]repo.Snapshot{decision}, rows...)
+	} else {
+		pins.reject(decision)
 	}
 	a.metrics.history(source, rows, len(held)-1)
 	return pins.save(c)

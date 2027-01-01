@@ -25,6 +25,10 @@ type receiptPin struct {
 	Through        time.Time
 	Count          uint64
 	Sum            [sha256.Size]byte
+	// Old checkpoints did not cover rejections. Start tracking decisions
+	// only after validating the original commit and hold digest.
+	Rejected   time.Time         `json:",omitzero"`
+	Rejections [sha256.Size]byte `json:",omitzero"`
 }
 
 func (p *receiptPin) add(s repo.Snapshot) {
@@ -39,6 +43,15 @@ func (p *receiptPin) add(s repo.Snapshot) {
 		p.Sum[i] ^= b
 	}
 	p.Count++
+}
+
+func (p *receiptPin) reject(s repo.Snapshot) {
+	if s.Completed.After(p.Rejected) {
+		p.Rejected = s.Completed.UTC()
+	}
+	for i, b := range sha256.Sum256([]byte(s.ID)) {
+		p.Rejections[i] ^= b
+	}
 }
 
 type receiptScan struct {
@@ -69,6 +82,14 @@ func (p receiptPins) observe(s repo.Snapshot) {
 	// Newer rows must never compensate for a missing older receipt.
 	if scan.previous.Count != 0 && !s.Completed.After(scan.previous.Through) {
 		scan.known.add(s)
+	}
+}
+
+func (p receiptPins) reject(s repo.Snapshot) {
+	scan := p.sources[s.Source]
+	scan.current.reject(s)
+	if !s.Completed.After(scan.previous.Rejected) {
+		scan.known.reject(s)
 	}
 }
 
@@ -169,6 +190,9 @@ func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, sou
 		pins.holds[s.ID] = true
 		pins.observe(s)
 	}, func(s repo.Snapshot, state string) error {
+		if state == "rejected" {
+			pins.reject(s)
+		}
 		if state == "commits" && !pins.commits[s.ID] {
 			return fmt.Errorf("approval missing from inventory for %q: %w", s.Source, repo.ErrCorrupt)
 		}
