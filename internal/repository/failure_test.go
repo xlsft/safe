@@ -408,3 +408,7 @@ func TestInitRejectsDamagedRecoveryReadback(t *testing.T) {
 		t.Fatalf("expected an unpublished repository after recovery readback mismatch: %v", err)
 	}
 }
+
+func (r *Repo) putBlock(ctx context.Context, src string, b []byte) (Block, int, error) {
+	return r.writeBlock(ctx, src, b, nil)
+}

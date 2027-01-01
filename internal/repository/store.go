@@ -284,9 +284,14 @@ type Block struct {
 	Length int
 }
 
-func (r *Repo) putBlock(ctx context.Context, src string, b []byte) (Block, int, error) {
+func (r *Repo) writeBlock(ctx context.Context, src string, b []byte, deletions map[string]string) (Block, int, error) {
 	ref := Block{r.mac(r.scope(src), b), len(b)}
 	name := r.blockPath(src, ref.ID)
+	if len(deletions) > 0 {
+		if marker, ok := deletions[hash([]byte(name))]; ok {
+			return ref, 0, fmt.Errorf("unconfirmed block deletion %s", marker)
+		}
+	}
 	e := r.Storage.Head(ctx, name)
 	if e == nil {
 		// Never trust a bare HEAD response as proof of content.

@@ -59,14 +59,15 @@ type page struct {
 	Next  string
 }
 type Writer struct {
-	r       *Repo
-	ctx     context.Context
-	root    Root
-	buf     []byte
-	pending []Item
-	size    int
-	pageID  string
-	links   map[[sha256.Size]byte]int64
+	deletions map[string]string
+	r         *Repo
+	ctx       context.Context
+	root      Root
+	buf       []byte
+	pending   []Item
+	size      int
+	pageID    string
+	links     map[[sha256.Size]byte]int64
 }
 
 func (r *Repo) Begin(ctx context.Context, source, kind, selection, run string) *Writer {
@@ -139,7 +140,12 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 		if _, e := io.ReadFull(reader, b); e != nil {
 			return fmt.Errorf("source truncated: %w", e)
 		}
-		ref, stored, e := w.r.putBlock(w.ctx, w.root.Source, b)
+		if w.deletions == nil {
+			if e := w.loadDeletions(); e != nil {
+				return e
+			}
+		}
+		ref, stored, e := w.r.writeBlock(w.ctx, w.root.Source, b, w.deletions)
 		if e != nil {
 			return e
 		}

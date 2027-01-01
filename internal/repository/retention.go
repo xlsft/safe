@@ -257,7 +257,7 @@ func (r *Repo) CollectVerified(ctx context.Context, live []Snapshot, grace time.
 			} else if e != nil {
 				return e
 			}
-			if e := r.Storage.Delete(ctx, k); e != nil {
+			if e := r.deleteBlock(ctx, k); e != nil {
 				return e
 			}
 		}
