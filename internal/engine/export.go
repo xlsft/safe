@@ -66,11 +66,17 @@ func (a *App) Export(ctx context.Context, ref, sub string) (*Export, error) {
 	x.Size = n
 	return x, nil
 }
+
+var errRangeComplete = errors.New("range complete")
+
 func (x *Export) WriteRange(ctx context.Context, w io.Writer, start, length int64) error {
 	if w == nil || start < 0 || length <= 0 || start >= x.Size || length > x.Size-start {
 		return errors.New("invalid range")
 	}
 	_, e := x.stream(ctx, w, start, start+length)
+	if e == errRangeComplete {
+		return nil
+	}
 	return e
 }
 func (x *Export) stream(ctx context.Context, w io.Writer, start, end int64) (int64, error) {
@@ -83,7 +89,7 @@ func (x *Export) stream(ctx context.Context, w io.Writer, start, end int64) (int
 			_, e := io.CopyN(io.Discard, r, n)
 			return e
 		}
-		if offset <= start || base >= end {
+		if offset <= start {
 			return nil
 		}
 		skip := max(int64(0), start-base)
@@ -93,6 +99,11 @@ func (x *Export) stream(ctx context.Context, w io.Writer, start, end int64) (int
 			}
 		}
 		_, e := io.CopyN(w, r, min(offset, end)-base-skip)
+		// Stop inside the visitor, before Each skips unread blocks or
+		// requests the next manifest page. Preparation still walks it all.
+		if e == nil && offset >= end {
+			return errRangeComplete
+		}
 		return e
 	}
 	zeros := make([]byte, 1024)
