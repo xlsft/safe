@@ -148,6 +148,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	if ready != nil {
 		close(ready)
 	}
+	wg.Go(func() { a.watchManualMetrics(ctx) })
 	running := map[string]storeUse{}
 	retryAt := map[string]time.Time{}
 	ticks := map[string]*schedule.Tick{}
@@ -219,12 +220,6 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if !active && a.recoverManual(c, t) {
 				if e = t.Save(c); e != nil {
 					return e
-				}
-				// Another process may have published the recovery. Rebuild
-				// local history without delaying admission of other jobs.
-				plan, name := c, strings.TrimPrefix(k, "run-")
-				if plan.Sources[name].To != "" {
-					wg.Go(func() { a.refreshSource(ctx, plan, name) })
 				}
 			}
 			// A crash can leave Due behind after publication. Let the Run

@@ -7,6 +7,8 @@ import (
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -225,5 +227,45 @@ func (a *App) refreshSource(ctx context.Context, c *config.Config, name string) 
 	defer m.mu.Unlock()
 	if generation == m.generation[name] && metricRoute(a.cfg, name, source) {
 		m.historyLocked(name, rows, len(held))
+	}
+}
+
+// Manual checkpoints are replaced atomically. Watch the directory so idle
+// sources cost one local stat per tick in total, even with embedded metrics.
+// Recheck occasionally for coarse timestamps and failed history reads.
+func (a *App) watchManualMetrics(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var plan *config.Config
+	var modified, retry time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			c := a.activeConfig()
+			dir, err := os.Stat(filepath.Join(c.Runtime.State, "manual"))
+			if err != nil || c == plan && dir.ModTime().Equal(modified) && now.Before(retry) {
+				continue
+			}
+			plan, modified, retry = c, dir.ModTime(), now.Add(time.Minute)
+			for name, source := range c.Sources {
+				completed, _, ok := readManual(c, name)
+				if !ok {
+					continue
+				}
+				if source.Parent != "" {
+					a.manualParentMetric(name, source, completed)
+					continue
+				}
+				m := &a.metrics
+				m.mu.Lock()
+				latest := m.latest[fmt.Sprintf("{source=%q}", name)]
+				m.mu.Unlock()
+				if completed.After(latest) {
+					a.refreshSource(ctx, c, name)
+				}
+			}
+		}
 	}
 }
