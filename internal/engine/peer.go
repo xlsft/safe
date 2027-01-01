@@ -13,6 +13,7 @@ import (
 	"github.com/xlsft/safe/internal/transport"
 	"github.com/xlsft/safe/internal/transport/s3client"
 	"io"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -37,7 +38,7 @@ var ErrParentOffline = errors.New("parent unavailable")
 type Forward func(context.Context, Offer, Capture) (repo.Snapshot, error)
 
 func offer(name, run string, s config.Source) Offer {
-	q := Offer{Source: name, Target: s.Parent, Run: run, Kind: "server", Selection: selection(s), Tags: s.Tags, Guard: s.Guard, Keep: s.Keep}
+	q := Offer{Source: name, Target: s.Parent, Run: run, Kind: "server", Selection: selection(s), Tags: s.Tags, Guard: s.Guard, Keep: maps.Clone(s.Keep)}
 	if s.S3 != nil {
 		q.Kind = "s3"
 		q.Prefix = s.S3.Prefix
