@@ -255,7 +255,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					later.LastAttempt, later.ReviewRun = "", ""
 					*t, expired = later, true
 				}
-			} else if !active && !reconciling {
+			} else if !active && !reconciling && !t.Alert {
 				expired = a.expire(c, t, now)
 			}
 			if expired {
@@ -492,17 +492,21 @@ func (a *App) recoverTick(c *config.Config, t *schedule.Tick, completed time.Tim
 	t.Missed, t.LastAttempt = time.Time{}, ""
 }
 
+// Report a missed deadline even during an open incident. A later miss
+// supersedes the older review, but must not emit a second expiry event.
 func (a *App) expire(c *config.Config, t *schedule.Tick, at time.Time) bool {
 	name, ok := strings.CutPrefix(t.Key, "run-")
-	if !ok || t.Alert {
+	if !ok {
 		return false
 	}
 	timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
 	if !at.After(t.AlertDue().Add(timeout)) {
 		return false
 	}
-	a.emit(event.Event{Source: name, Kind: "expired"})
-	t.Alert = true
+	if !t.Alert {
+		a.emit(event.Event{Source: name, Kind: "expired"})
+		t.Alert = true
+	}
 	return true
 }
 
