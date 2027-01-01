@@ -15,6 +15,12 @@ func TestRestoreSparseMixedBlocks(t *testing.T) {
 	ok(t, err)
 	const size = 1 << 20
 	for off := int64(0); off < size; off += 32768 {
+		// Leave one whole window empty per four. A filesystem allocating
+		// 16 KiB extents can then represent the holes below the 50% cutoff
+		// even after rounding. Writing each mixed window still costs 75%.
+		if off/32768%4 == 3 {
+			continue
+		}
 		_, err := f.WriteAt([]byte{1}, off)
 		ok(t, err)
 	}
@@ -53,4 +59,33 @@ func TestSparseWritePropagatesErrorBeforeHole(t *testing.T) {
 	data := make([]byte, 8192)
 	data[0] = 1
 	bad(t, writeFile(f, bytes.NewReader(data), int64(len(data))))
+}
+
+type extentRecorder struct {
+	writes [][2]int64
+	size   int64
+}
+
+func (r *extentRecorder) WriteAt(b []byte, offset int64) (int, error) {
+	r.writes = append(r.writes, [2]int64{offset, int64(len(b))})
+	return len(b), nil
+}
+func (r *extentRecorder) Truncate(size int64) error { r.size = size; return nil }
+
+func TestSparseWriteExtents(t *testing.T) {
+	// Check the writes themselves even when disk allocation hides small holes.
+	data := make([]byte, 1<<20)
+	for offset := 0; offset < len(data); offset += 32768 {
+		data[offset] = 1
+	}
+	var rec extentRecorder
+	ok(t, writeFile(&rec, bytes.NewReader(data), int64(len(data))))
+	if rec.size != int64(len(data)) || len(rec.writes) != len(data)/32768 {
+		t.Fatalf("size %d, writes %v", rec.size, rec.writes)
+	}
+	for i, w := range rec.writes {
+		if w != [2]int64{int64(i * 32768), 4096} {
+			t.Fatalf("write %d spans a sparse region: %v", i, w)
+		}
+	}
 }

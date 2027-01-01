@@ -493,7 +493,13 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	}
 	return nil
 }
-func writeFile(f *os.File, r io.Reader, size int64) error {
+
+type sparseFile interface {
+	io.WriterAt
+	Truncate(int64) error
+}
+
+func writeFile(f sparseFile, r io.Reader, size int64) error {
 	const block = 4096
 	var buf [32768]byte
 	var zeros [block]byte
