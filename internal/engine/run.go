@@ -365,6 +365,13 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 			}
 		}
 	}
+	if v.Local && hooks(s) {
+		access.HookLock, err = local.LockFile(c.Runtime.State, "hook-"+name, true)
+		if err != nil {
+			return err
+		}
+		defer access.HookLock.Close()
+	}
 	if len(v.Hooks.After) > 0 {
 		raw, _ := json.Marshal(v)
 		if e := local.Write(c, journal, raw, true); e != nil {
@@ -423,6 +430,13 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	if old.Group != 0 && (old.Group < 2 || server.HookGroupActive(old.Group)) {
 		return &server.PendingHook{Group: old.Group}
+	}
+	if old.Local {
+		access.HookLock, e = local.LockFile(c.Runtime.State, "hook-"+name, true)
+		if e != nil {
+			return e
+		}
+		defer access.HookLock.Close()
 	}
 	if e = access.Hook(ctx, s.Server.Hooks.After); e != nil {
 		return retainHookGroup(c, path, *s.Server, e)

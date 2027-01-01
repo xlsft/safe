@@ -94,10 +94,11 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 }
 
 type Access struct {
-	Server  config.Server
-	Resolve secret.Resolver
-	Dir     string
-	Private []os.FileInfo // Local-only exclusions, including hard links.
+	Server   config.Server
+	Resolve  secret.Resolver
+	Dir      string
+	Private  []os.FileInfo // Local-only exclusions, including hard links.
+	HookLock *os.File
 }
 
 func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume func(io.Reader) error) error {
@@ -202,6 +203,11 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	if a.Server.Local {
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
+		// Inherit the lock before exec so a crash of the coordinator cannot
+		// expose a running hook to concurrent cleanup, even before Wait.
+		if a.HookLock != nil {
+			cmd.ExtraFiles = []*os.File{a.HookLock}
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
 		if err := cmd.Start(); err != nil {
