@@ -210,6 +210,11 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				}
 				delete(retryAt, k)
 			}
+			if !active && a.recoverManual(c, t) {
+				if e = t.Save(c); e != nil {
+					return e
+				}
+			}
 			// Recheck the specific candidate before its deadline and after
 			// external review. Never let a probe postpone the next backup.
 			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
@@ -428,7 +433,7 @@ func (a *App) reviewResult(c *config.Config, t *schedule.Tick, snap repo.Snapsho
 	if t.Next.After(now) && t.Next.Before(next) {
 		next = t.Next
 	}
-	if deadline := t.Missed.Add(timeout).Add(time.Nanosecond); !t.Alert && deadline.Before(next) {
+	if deadline := t.AlertDue().Add(timeout).Add(time.Nanosecond); !t.Alert && deadline.Before(next) {
 		return deadline
 	}
 	return next
@@ -449,11 +454,7 @@ func (a *App) expire(c *config.Config, t *schedule.Tick, at time.Time) bool {
 		return false
 	}
 	timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
-	due := t.Missed
-	if due.IsZero() {
-		due = t.Next
-	}
-	if !at.After(due.Add(timeout)) {
+	if !at.After(t.AlertDue().Add(timeout)) {
 		return false
 	}
 	a.emit(event.Event{Source: name, Kind: "expired"})

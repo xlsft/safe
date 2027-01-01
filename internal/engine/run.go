@@ -101,7 +101,7 @@ func selection(s config.Source) string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 func (a *App) Run(ctx context.Context, name string) (repo.Snapshot, error) {
-	return a.run(ctx, name, repo.Nonce())
+	return a.run(ctx, name, "")
 }
 func (a *App) run(ctx context.Context, name, run string) (repo.Snapshot, error) {
 	return a.execute(ctx, name, run, nil)
@@ -137,6 +137,10 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
 	start := time.Now()
+	manual := run == ""
+	if manual {
+		run = repo.Nonce()
+	}
 	replayed := false
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
@@ -159,6 +163,9 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		}
 		defer release()
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
+		if manual && err == nil && snap.Run == run && snap.Reason == "" {
+			recordManual(c, name, snap.Completed)
+		}
 		return snap, err
 	}
 	unlock, e := lockStore(c, s.To, false)
@@ -258,6 +265,9 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		err = ErrHeld
 	} else {
 		a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
+		if manual {
+			recordManual(c, name, snap.Completed)
+		}
 	}
 	if e = pins.save(c); e != nil {
 		slog.Error("receipt checkpoint failed after publication", "source", name, "run", run, "snapshot", snap.ID)

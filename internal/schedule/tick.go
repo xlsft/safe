@@ -20,9 +20,23 @@ type Tick struct {
 	Key, Revision     string
 	Next, Due, Missed time.Time
 	Alert             bool
-	Unconfirmed       bool   `json:",omitempty"`
-	LastAttempt       string `json:",omitempty"`
-	ReviewRun         string `json:",omitempty"`
+	AlertFrom         time.Time `json:",omitzero"`
+	Unconfirmed       bool      `json:",omitempty"`
+	LastAttempt       string    `json:",omitempty"`
+	ReviewRun         string    `json:",omitempty"`
+}
+
+// AlertDue skips occurrences already covered by a manual backup, even
+// when the scheduler is still retrying an older occurrence.
+func (t Tick) AlertDue() time.Time {
+	due := t.Missed
+	if due.IsZero() {
+		due = t.Next
+	}
+	if due.Before(t.AlertFrom) {
+		return t.AlertFrom
+	}
+	return due
 }
 
 func (t Tick) ID() string {
@@ -90,7 +104,11 @@ func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, 
 	}
 	// A schedule revision replaces occurrences, but only a new approved
 	// backup can close an open incident for the source.
-	t = Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now, Alert: t.Alert}
+	var missed time.Time
+	if t.Alert {
+		missed = t.AlertDue()
+	}
+	t = Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now, Alert: t.Alert, Missed: missed}
 	if s.Cron != "" {
 		if e = t.Advance(s, now); e != nil {
 			return nil, e
