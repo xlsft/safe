@@ -52,17 +52,21 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 			return Plan{}, fmt.Errorf("source %q: %w", name, err)
 		}
 	}
+	if s.Server != nil && s.Server.Local {
+		access := server.Access{Server: *s.Server}
+		if err := excludePrivate(c, &access); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+		if err := access.ProbeLocal(ctx); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+	}
 	if s.Parent != "" {
 		return Plan{Source: name, Store: "parent:" + s.Parent, Hooks: hooks(s)}, nil
 	}
 	r, e := a.repository(ctx, c, s.To, nil)
 	if e != nil {
 		return Plan{}, e
-	}
-	if s.Server != nil && s.Server.Local {
-		if _, e = os.Stat(s.Server.Root); e != nil {
-			return Plan{}, e
-		}
 	}
 	return Plan{name, s.To, r.ID, config.Bytes(r.Config.Repository.Block), hooks(s)}, nil
 }
