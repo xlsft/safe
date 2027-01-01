@@ -96,10 +96,19 @@ func (t *Tick) Advance(s config.Schedule, now time.Time) error {
 	if e != nil {
 		return e
 	}
-	// A backward clock transition can revisit several matching minutes.
-	// Compare in the configured zone since a reloaded Due has a fixed offset.
+	// Coalescing covers every local minute from the occurrence through now.
+	// A reloaded occurrence can have a fixed offset, so use the configured zone.
 	const minute = "200601021504"
-	handled := t.Due.In(now.Location()).Format(minute)
+	due := t.Due
+	if due.IsZero() {
+		due = t.Next // Manual coverage can precede scheduled admission.
+	}
+	handled := max(due.In(now.Location()).Format(minute), now.Format(minute))
+	// If the clock rolled back during the run, the last minute before
+	// the transition can be later on the wall clock than either endpoint.
+	if start, _ := now.ZoneBounds(); start.After(due) {
+		handled = max(handled, start.Add(-time.Nanosecond).Format(minute))
+	}
 	for e == nil && next.Format(minute) <= handled {
 		next, e = s.Next(next)
 	}
@@ -145,7 +154,8 @@ func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, 
 		next.LastAttempt, next.ReviewRun = t.LastAttempt, t.ReviewRun
 	}
 	if s.Cron != "" {
-		if e = next.Advance(s, now); e != nil {
+		// A new schedule has no covered minutes, even during a clock change.
+		if next.Next, e = s.Next(now); e != nil {
 			return nil, e
 		}
 	}
