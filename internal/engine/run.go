@@ -177,8 +177,8 @@ func (a *App) executeAdmitted(ctx context.Context, c *config.Config, name, run s
 		defer release()
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
 		// The watcher supplies a durable ID even for a manual request.
-		if (manual || ctx.Value(commandResultKey{}) != nil) && err == nil && snap.Run == run && snap.Reason == "" {
-			recordManualReceipt(c, name, snap.Completed, snap.Covered())
+		if (manual || ctx.Value(commandResultKey{}) != nil) && snap.Run == run {
+			recordParentManual(c, offer(name, run, s), snap, err)
 		}
 		return snap, err
 	}

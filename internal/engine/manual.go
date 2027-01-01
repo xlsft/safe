@@ -30,9 +30,10 @@ func manualPath(c *config.Config, name string) string {
 }
 
 // A command can be reconciled after a route change or a newer manual run.
-func recordCommandProbe(c *config.Config, name, target string, snap repo.Snapshot) error {
-	if target == "" || c.Sources[name].Parent != target || snap.Reason != "" {
-		return nil
+func recordCommandProbe(c *config.Config, q Offer, snap repo.Snapshot, outcome error) error {
+	name := q.Source
+	if q.Target == "" || c.Sources[name].Parent != q.Target || outcome != nil && !errors.Is(outcome, ErrHeld) {
+		return outcome
 	}
 	release, err := state.Lock(c.Runtime.State, "run-"+name, true)
 	if errors.Is(err, state.ErrBusy) {
@@ -41,11 +42,11 @@ func recordCommandProbe(c *config.Config, name, target string, snap repo.Snapsho
 	}
 	if err != nil {
 		slog.Warn("could not record command for alert recovery", "source", name)
-		return nil
+		return outcome
 	}
 	defer release()
-	recordManualReceipt(c, name, snap.Completed, snap.Covered())
-	return nil
+	recordParentManual(c, q, snap, outcome)
+	return outcome
 }
 
 func recordManual(c *config.Config, name string, completed time.Time) {

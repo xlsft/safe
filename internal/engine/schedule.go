@@ -178,10 +178,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	ticks := map[string]*schedule.Tick{}
 	resuming := map[string]bool{}
 	reviewAt := map[string]time.Time{}
+	manualAt := map[string]time.Time{}
 	type result struct {
-		k    string
-		snap repo.Snapshot
-		err  error
+		manual bool
+		k      string
+		snap   repo.Snapshot
+		err    error
 	}
 	results := make(chan result, c.Limits.Concurrency)
 	var previous *config.Config
@@ -218,6 +220,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 		}
 		var ready []*schedule.Tick
+		manual := map[string]manualHold{}
 		for k, s := range jobs {
 			t := ticks[k]
 			_, active := running[k]
@@ -244,6 +247,20 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if !active && a.recoverManual(c, t) {
 				if e = t.Save(c); e != nil {
 					return e
+				}
+			}
+			// Check an eligible manual hold before expiring the incident.
+			// Never defer an upcoming capture for a manual review.
+			if name, ok := strings.CutPrefix(k, "run-"); ok && !active && c.Sources[name].Parent != "" &&
+				!manualAt[k].After(now) && !t.AlertDue().After(now) &&
+				(t.Next.After(now) || retryAt[k].After(now)) {
+				if h, ok := pendingManual(c, name); ok && !h.HeldAt.Before(t.AlertDue()) {
+					if manualAt[k].IsZero() {
+						manualAt[k] = now
+					}
+					manual[k] = h
+					ready = append(ready, t)
+					continue
 				}
 			}
 			// A crash can leave Due behind after publication. Let the Run
@@ -312,6 +329,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		// Count waiting time from eligibility. Retrying a probe must not
 		// put it ahead of jobs that were ready during its backoff.
 		eligible := func(t *schedule.Tick) time.Time {
+			if _, ok := manual[t.Key]; ok {
+				return manualAt[t.Key]
+			}
 			if t.Due.IsZero() {
 				return reviewAt[t.Key]
 			}
@@ -340,7 +360,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if len(running) >= c.Limits.Concurrency {
 				break
 			}
-			if retryAt[t.Key].After(now) {
+			if _, checking := manual[t.Key]; !checking && retryAt[t.Key].After(now) {
 				continue
 			}
 			use := scheduledStore(c, t.Key)
@@ -349,6 +369,25 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			if waiting[use.name] || use.conflicts(running) {
 				waiting[use.name] = true
+				continue
+			}
+			if h, ok := manual[t.Key]; ok {
+				k := t.Key
+				running[k] = use
+				queued--
+				plan, deadline := c, t.Next
+				if !deadline.After(now) {
+					deadline = retryAt[k]
+				}
+				wg.Go(func() {
+					bounded, stop := context.WithDeadline(ctx, deadline)
+					defer stop()
+					a.probeManual(bounded, plan, h)
+					select {
+					case results <- result{k: k, manual: true}:
+					case <-ctx.Done():
+					}
+				})
 				continue
 			}
 			k, id, unconfirmed := t.Key, t.ID(), t.Unconfirmed
@@ -393,7 +432,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 						snap, err = a.probe(ctx, plan, name, id, source)
 					}
 					select {
-					case results <- result{k, snap, err}:
+					case results <- result{k: k, snap: snap, err: err}:
 					case <-ctx.Done():
 					}
 				})
@@ -426,6 +465,18 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			res.err = publicationResult(res.err)
 			delete(running, res.k)
 			t := ticks[res.k]
+			if res.manual {
+				now := time.Now()
+				next := now.Add(5 * time.Second)
+				name := strings.TrimPrefix(res.k, "run-")
+				timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
+				// A decision before the deadline can still prevent expiry.
+				if deadline := t.AlertDue().Add(timeout); !t.Alert && deadline.After(now) && deadline.Before(next) {
+					next = deadline
+				}
+				manualAt[res.k] = next
+				continue
+			}
 			s, ok := jobs[res.k]
 			if !ok {
 				delete(ticks, res.k)

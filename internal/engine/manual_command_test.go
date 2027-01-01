@@ -69,5 +69,5 @@ func TestManualCommandAlertStateUnavailable(t *testing.T) {
 	bad := manualPath(c, name)
 	recordManual(c, name, time.Now())
 	c.Runtime.State = bad // A regular file cannot hold the source lock.
-	must(t, recordCommandProbe(c, name, c.Sources[name].Parent, repo.Snapshot{Completed: time.Now()}))
+	must(t, recordCommandProbe(c, offer(name, repo.Nonce(), c.Sources[name]), repo.Snapshot{Completed: time.Now()}, nil))
 }
