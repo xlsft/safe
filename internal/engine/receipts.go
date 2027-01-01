@@ -74,12 +74,22 @@ type receiptEvidence struct {
 // Only an exact reconstruction of the durable pin permits expansion.
 func (s *receiptScan) includesPrevious() bool {
 	old, known := s.previous, s.known
-	if known.Count <= old.Count {
-		return known == old
+	if known == old {
+		return true
+	}
+	if known.Count < old.Count {
+		return false
 	}
 	slices.SortFunc(s.evidence, func(a, b receiptEvidence) int {
 		return a.completed.Compare(b.completed)
 	})
+	if known.Count == old.Count {
+		// A marker can return without its hold having been missing. All
+		// other fields, including the last rejection time, must still match.
+		previous := old.Rejections
+		old.Rejections = known.Rejections
+		return known == old && s.includesRejections(previous, known.Rejections)
+	}
 	excess := int(known.Count - old.Count)
 	known.Count = old.Count
 	toggle := func(row receiptEvidence) {
@@ -100,6 +110,27 @@ func (s *receiptScan) includesPrevious() bool {
 		if i+1 >= excess && known == old {
 			return true
 		}
+	}
+	return false
+}
+
+// Checkpoints have no rejection count. For each possible end of a restored
+// range, remove the prefix through that end from the observed digest. It must
+// match the old digest with a shorter prefix removed (the range's start).
+func (s *receiptScan) includesRejections(old, known [sha256.Size]byte) bool {
+	starts := map[[sha256.Size]byte]bool{old: true}
+	for _, row := range s.evidence {
+		if row.rejected == "" {
+			continue
+		}
+		for i, b := range sha256.Sum256([]byte(row.rejected)) {
+			known[i] ^= b
+			old[i] ^= b
+		}
+		if starts[known] {
+			return true
+		}
+		starts[old] = true
 	}
 	return false
 }
