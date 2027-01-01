@@ -163,3 +163,14 @@ func (a *App) RunOccurrence(ctx context.Context, name, id string) (repo.Snapshot
 	}
 	return a.run(ctx, name, id)
 }
+
+// RunCommand admits a polled command only to a parent route. A reload may
+// withdraw that route during the poll, but cannot redirect an admitted run.
+func RunCommand(ctx context.Context, a *App, name, id string) error {
+	c := a.activeConfig()
+	if c.Sources[name].Parent == "" || !runID.MatchString(id) {
+		return errors.New("invalid network command")
+	}
+	_, err := a.executePlan(ctx, c, name, id, nil)
+	return err
+}

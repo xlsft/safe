@@ -187,26 +187,22 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 			job.Pending = append(job.Pending, job.command)
 		}
 		job.command = command{Source: reply.Path, ID: reply.ID}
-		if cfg.Sources[job.Source].Parent == "" {
-			job.Result = "failed"
-		} else {
-			// Count transport and worker waits against the lease without clock sync.
-			run := context.WithValue(ctx, commandKey{}, func(q engine.Offer) error {
-				job.Offer = &q
-				return save()
-			})
-			if reply.Lease > 0 {
-				var stop context.CancelFunc
-				run, stop = context.WithDeadline(run, started.Add(reply.Lease))
-				defer stop()
-			}
-			_, e = h.app.RunOccurrence(run, job.Source, job.ID)
-			if run.Err() != nil || errors.Is(e, state.ErrBusy) || errors.Is(e, engine.ErrUnconfirmed) {
-				return nil
-			}
-			if errors.Is(e, engine.ErrParentOffline) {
-				return e
-			}
+		// Count transport and worker waits against the lease without clock sync.
+		run := context.WithValue(ctx, commandKey{}, func(q engine.Offer) error {
+			job.Offer = &q
+			return save()
+		})
+		if reply.Lease > 0 {
+			var stop context.CancelFunc
+			run, stop = context.WithDeadline(run, started.Add(reply.Lease))
+			defer stop()
+		}
+		e = engine.RunCommand(run, h.app, job.Source, job.ID)
+		if run.Err() != nil || errors.Is(e, state.ErrBusy) || errors.Is(e, engine.ErrUnconfirmed) {
+			return nil
+		}
+		if errors.Is(e, engine.ErrParentOffline) {
+			return e
 		}
 	}
 	if job.Result == "" {
