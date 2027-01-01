@@ -33,3 +33,29 @@ func TestReloadRepositoryBlock(t *testing.T) {
 		must(t, a.Reload(t.Context(), next))
 	}
 }
+
+func TestReloadExclusiveSourceInput(t *testing.T) {
+	c, err := config.Load("../../safe.yaml")
+	must(t, err)
+	a, err := Open(t.Context(), c, Options{})
+	must(t, err)
+	defer a.Close()
+
+	next := a.Config()
+	web := next.Sources["web"]
+	web.S3 = next.Sources["uploads"].S3
+	next.Sources["web"] = web
+	err = a.Reload(t.Context(), next)
+	if err == nil || !strings.Contains(err.Error(), "sources.web") {
+		t.Errorf("accepted server and S3 or returned unrelated error: %v", err)
+	}
+	if got := a.Config().Sources["web"]; got.Server == nil || got.S3 != nil {
+		t.Fatal("ambiguous input replaced the active server")
+	}
+	web.Server = nil
+	next.Sources["web"] = web
+	must(t, a.Reload(t.Context(), next))
+	if got := a.Config().Sources["web"]; got.Server != nil || got.S3 == nil {
+		t.Fatal("valid switch to S3 did not take effect")
+	}
+}

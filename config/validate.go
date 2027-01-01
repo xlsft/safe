@@ -167,6 +167,9 @@ func (c *Config) Validate() error {
 			return f("limits", "invalid duration or size")
 		}
 		if s.Server != nil {
+			if s.S3 != nil {
+				return f("s3", "cannot combine server and s3 inputs")
+			}
 			v := s.Server
 			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
 				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {
