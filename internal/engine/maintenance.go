@@ -135,17 +135,39 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if state.ID != "" && state.ID != r.ID {
 		return errors.New("invalid verification journal")
 	}
-	rows, held, _, e := checkedHistory(ctx, c, r, "")
+	live, held, pins, e := checkedHistory(ctx, c, r, "")
 	if e != nil {
 		return e
 	}
-	rows = append(rows, held...)
+	rows := append(live, held...)
 	if rows == nil {
 		rows = []repo.Snapshot{}
 	}
 	active := state.Generation
-	if parts == 1 || state.Parts != parts || state.Rows == nil && len(state.Pages) == 0 || state.Inventory == "" {
-		state = verification{ID: r.ID, Parts: parts, Inventory: inventory(rows, nil), Failed: true}
+	current := inventory(rows, nil)
+	resume := parts > 1 && state.Parts == parts && (state.Rows != nil || len(state.Pages) != 0)
+	if resume && state.Inventory != current && len(pins.commits) > len(live) {
+		// Another store name may have verified and pruned this repository.
+		// Only restart if the frozen cycle includes a retired receipt. New
+		// snapshots alone must not prevent a busy store finishing a cycle.
+		retired := pins.commits
+		for _, s := range live {
+			delete(retired, s.ID)
+		}
+		if e = state.eachPage(path, func(page []repo.Snapshot) error {
+			for _, s := range page {
+				if retired[s.ID] {
+					resume = false
+					break
+				}
+			}
+			return nil
+		}); e != nil {
+			return e
+		}
+	}
+	if !resume {
+		state = verification{ID: r.ID, Parts: parts, Inventory: current, Failed: true}
 		if parts > 1 {
 			if e = state.freeze(c, path, rows); e != nil {
 				return errors.Join(e, reclaimPages(c, path, active))
