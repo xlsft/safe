@@ -93,6 +93,11 @@ func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.T
 		if e != nil {
 			return e
 		}
+		// The SDK can decode an empty HTTP 200 or an HTML proxy response as
+		// a zero-valued page. An empty listing needs an explicit result.
+		if len(v.Contents) == 0 && v.IsTruncated == nil && v.KeyCount == nil {
+			return errors.New("incomplete S3 listing: missing page result")
+		}
 		// No delimiter was requested. Every returned key must be in Contents.
 		if len(v.CommonPrefixes) != 0 || v.KeyCount != nil && int(*v.KeyCount) != len(v.Contents) {
 			return errors.New("inconsistent S3 listing: unexpected prefixes or key count")
