@@ -504,7 +504,9 @@ func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, si
 	if e != nil {
 		return e
 	}
-	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+	// Writers can restore the original size and mtime after an in-place rewrite.
+	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) ||
+		changeTime(after.Sys().(*syscall.Stat_t)) != changeTime(info.Sys().(*syscall.Stat_t)) {
 		return fmt.Errorf("file changed during capture: %s", rel)
 	}
 	return nil
