@@ -222,6 +222,11 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 			}
 		}
 	}
+	// Deadlines and interval coalescing use the receipt time. Both payload
+	// verification and tag reservation must finish before we stamp it.
+	if s.Completed.IsZero() {
+		s.Completed = time.Now().UTC()
+	}
 	b, e := json.Marshal(s)
 	if e != nil {
 		return s, e
@@ -272,7 +277,7 @@ func (r *Repo) ReviewGuarded(ctx context.Context, approved, rows []Snapshot, id 
 		if !approve {
 			return s, r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
 		}
-		s.Completed = time.Now().UTC()
+		s.Completed = time.Time{} // Approval publishes a new receipt for the same root.
 		return r.publish(ctx, s, "")
 	}
 	return Snapshot{}, ErrMissing

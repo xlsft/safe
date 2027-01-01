@@ -178,7 +178,7 @@ func (w *Writer) Finish() (Snapshot, error) {
 	if e != nil {
 		return Snapshot{}, e
 	}
-	s := Snapshot{ID: hash(b), Root: w.root, Completed: time.Now().UTC()}
+	s := Snapshot{ID: hash(b), Root: w.root}
 	if e = w.r.put(w.ctx, w.r.scope(s.Source)+"manifests/"+s.ID, b); e != nil {
 		return Snapshot{}, e
 	}
