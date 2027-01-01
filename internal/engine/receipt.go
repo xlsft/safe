@@ -38,7 +38,7 @@ func (a *App) ResolveOccurrence(ctx context.Context, name, run string) (repo.Sna
 	start := time.Now()
 	snap, err := a.Probe(ctx, name, run)
 	if !errors.Is(err, ErrUnconfirmed) {
-		a.terminal(name, a.Config().Sources[name].To, run, snap, err, start)
+		a.terminal(ctx, name, a.Config().Sources[name].To, run, snap, err, start)
 	}
 	return snap, err
 }

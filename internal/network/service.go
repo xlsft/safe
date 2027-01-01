@@ -103,6 +103,7 @@ type command struct {
 func (h *hub) step(ctx context.Context, c *Client) error {
 	cfg := h.app.Config()
 	path := filepath.Join(dir(cfg), "command.json")
+	ctx, publish := engine.DeferCommandResult(ctx)
 	var job command
 	save := func() error {
 		data, _ := json.Marshal(job)
@@ -158,6 +159,7 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 	if e = save(); e != nil {
 		return e
 	}
+	publish()
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_, e = c.Do(bounded, Request{Action: "poll", Source: job.Source, Selector: job.ID, Result: job.Result}, nil)

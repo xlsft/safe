@@ -147,7 +147,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.terminal(name, s.To, run, snap, publicationResult(err), start)
+		a.terminal(ctx, name, s.To, run, snap, publicationResult(err), start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -265,7 +265,25 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	}
 	return snap, err
 }
-func (a *App) terminal(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+
+type commandResultKey struct{}
+
+// DeferCommandResult lets the network watcher persist the terminal outcome
+// before counting it. A write failure leaves the journal ready for a probe.
+func DeferCommandResult(ctx context.Context) (context.Context, func()) {
+	publish := func() {}
+	return context.WithValue(ctx, commandResultKey{}, &publish), func() { publish() }
+}
+
+func (a *App) terminal(ctx context.Context, name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+	if publish, ok := ctx.Value(commandResultKey{}).(*func()); ok {
+		*publish = func() { a.reportResult(name, store, run, snap, err, start) }
+		return
+	}
+	a.reportResult(name, store, run, snap, err, start)
+}
+
+func (a *App) reportResult(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
 	a.metrics.run(name, snap, err, start)
 	kind := "completed"
 	if err != nil {
