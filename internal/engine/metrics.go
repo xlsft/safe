@@ -17,12 +17,16 @@ type counters struct {
 	values map[string]float64
 }
 
-func (m *counters) record(k string, v float64, delta bool) {
+func (m *counters) lock() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.values == nil {
 		m.values = map[string]float64{}
 	}
+}
+
+func (m *counters) record(k string, v float64, delta bool) {
+	m.lock()
+	defer m.mu.Unlock()
 	if delta {
 		v += m.values[k]
 	}
@@ -42,14 +46,21 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	if errors.Is(err, ErrHeld) {
 		kind = "held"
 	}
-	m.record(fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind), 1, true)
 	label := fmt.Sprintf("{source=%q}", source)
-	m.record("safe_backup_last_duration_seconds"+label, time.Since(begin).Seconds(), false)
+	m.lock()
+	defer m.mu.Unlock()
+	m.values[fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind)]++
+	m.values["safe_backup_last_duration_seconds"+label] = time.Since(begin).Seconds()
 	if err == nil {
-		for k, v := range map[string]int64{"success_timestamp_seconds": s.Completed.Unix(), "logical_bytes": s.LogicalSize(), "uploaded_bytes": s.Uploaded, "reused_bytes": s.Reused} {
-			m.record("safe_backup_last_"+k+label, float64(v), false)
-		}
+		m.successLocked(label, s)
 	}
+}
+
+func (m *counters) successLocked(label string, s repo.Snapshot) {
+	m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(s.Completed.Unix())
+	m.values["safe_backup_last_logical_bytes"+label] = float64(s.LogicalSize())
+	m.values["safe_backup_last_uploaded_bytes"+label] = float64(s.Uploaded)
+	m.values["safe_backup_last_reused_bytes"+label] = float64(s.Reused)
 }
 
 // RecordClaimLimit counts throttled download claims without exposing grant or client IDs.
@@ -78,14 +89,20 @@ func (a *App) Metrics() http.Handler {
 
 func (m *counters) history(source string, rows []repo.Snapshot, held int) {
 	label := fmt.Sprintf("{source=%q}", source)
-	m.record("safe_snapshots"+label, float64(len(rows)), false)
-	m.record("safe_holds"+label, float64(held), false)
-	stamp := 0.0
+	m.lock()
+	defer m.mu.Unlock()
+	m.values["safe_snapshots"+label] = float64(len(rows))
+	m.values["safe_holds"+label] = float64(held)
 	if len(rows) > 0 {
-		stamp = float64(rows[0].Completed.Unix())
+		m.successLocked(label, rows[0])
+		return
 	}
-	m.record("safe_backup_last_success_timestamp_seconds"+label, stamp, false)
+	m.values["safe_backup_last_success_timestamp_seconds"+label] = 0
+	delete(m.values, "safe_backup_last_logical_bytes"+label)
+	delete(m.values, "safe_backup_last_uploaded_bytes"+label)
+	delete(m.values, "safe_backup_last_reused_bytes"+label)
 }
+
 func (a *App) refresh(ctx context.Context, c *config.Config) {
 	for name, v := range c.Sources {
 		r, e := a.repository(ctx, c, v.To, nil)
