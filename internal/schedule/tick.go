@@ -138,15 +138,16 @@ func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, 
 	}
 	// A schedule revision replaces occurrences, but only a new approved
 	// backup can close an open incident for the source.
-	var missed time.Time
+	next := Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now}
 	if t.Alert {
-		missed = t.AlertDue()
+		next.Alert, next.Missed = true, t.AlertDue()
+		// Run IDs depend on the revision that created the candidate.
+		next.LastAttempt, next.ReviewRun = t.LastAttempt, t.ReviewRun
 	}
-	t = Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now, Alert: t.Alert, Missed: missed}
 	if s.Cron != "" {
-		if e = t.Advance(s, now); e != nil {
+		if e = next.Advance(s, now); e != nil {
 			return nil, e
 		}
 	}
-	return &t, t.Save(c)
+	return &next, next.Save(c)
 }
