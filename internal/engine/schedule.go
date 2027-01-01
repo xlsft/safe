@@ -238,11 +238,23 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			ready = append(ready, t)
 		}
+		// Count waiting time from eligibility. Retrying a probe must not
+		// put it ahead of jobs that were ready during its backoff.
+		eligible := func(t *schedule.Tick) time.Time {
+			if t.Due.IsZero() {
+				return reviewAt[t.Key]
+			}
+			if retryAt[t.Key].After(t.Due) {
+				return retryAt[t.Key]
+			}
+			return t.Due
+		}
 		sort.Slice(ready, func(i, j int) bool {
-			if ready[i].Due.Equal(ready[j].Due) {
+			left, right := eligible(ready[i]), eligible(ready[j])
+			if left.Equal(right) {
 				return ready[i].Key < ready[j].Key
 			}
-			return ready[i].Due.Before(ready[j].Due)
+			return left.Before(right)
 		})
 		// A queued verification must eventually drain earlier shared users.
 		waiting := map[string]bool{}

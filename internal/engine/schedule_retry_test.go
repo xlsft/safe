@@ -46,3 +46,40 @@ func TestScheduleRetryAfterRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestScheduleReviewFairness(t *testing.T) {
+	c := senderSchedule(t, "24h")
+	c.Sources["another"] = c.Sources["system"]
+	c.Sources["healthy"] = c.Sources["system"]
+	synctest.Test(t, func(t *testing.T) {
+		for _, key := range []string{"system", "another"} {
+			rule := c.Sources[key].Schedule
+			j, e := schedule.Load(c, "run-"+key, rule, time.Now().Add(-2*time.Minute))
+			must(t, e)
+			j.Due = j.Next
+			j.Missed = j.Due
+			j.LastAttempt = j.ID()
+			j.ReviewRun = j.ID()
+			must(t, j.Advance(rule, time.Now()))
+			j.Due = time.Time{}
+			must(t, j.Save(c))
+		}
+		var probes, healthy int
+		var events []string
+		a, e := Open(t.Context(), c, Options{Forward: func(_ context.Context, q Offer, _ Capture) (repo.Snapshot, error) {
+			if q.Probe {
+				probes++
+				time.Sleep(6 * time.Second)
+				return repo.Snapshot{}, ErrParentOffline
+			}
+			healthy++
+			return repo.Snapshot{Root: repo.Root{Run: q.Run}, Completed: time.Now()}, nil
+		}, OnEvent: func(ev event.Event) { events = append(events, ev.Kind+" "+ev.Source) }})
+		must(t, e)
+		defer a.Close()
+		serveFor(t, a, 125*time.Second)
+		if healthy != 1 || probes < 2 || strings.Join(events, ",") != "completed healthy" {
+			t.Errorf("probes=%d healthy=%d events=%v", probes, healthy, events)
+		}
+	})
+}
