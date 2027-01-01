@@ -61,7 +61,7 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		q.Probe = true
 		return a.opts.Forward(ctx, q, nil)
 	}
-	unlock, err := state.Lock(c.Runtime.State, "store-"+s.To, false)
+	unlock, err := lockStore(c, s.To, false)
 	if err != nil {
 		return repo.Snapshot{}, err
 	}

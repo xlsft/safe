@@ -42,7 +42,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if !ok {
 		return errors.New("unknown store")
 	}
-	release, e := local.Lock(c.Runtime.State, "store-"+name, true)
+	release, e := lockStore(c, name, true)
 	if e != nil {
 		return e
 	}
@@ -179,7 +179,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if !ok {
 		return nil, errors.New("unknown store")
 	}
-	release, e := local.Lock(c.Runtime.State, "store-"+name, true)
+	release, e := lockStore(c, name, true)
 	if e != nil {
 		return nil, e
 	}

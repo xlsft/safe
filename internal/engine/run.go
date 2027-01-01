@@ -161,7 +161,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
 		return snap, err
 	}
-	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
+	unlock, e := lockStore(c, s.To, false)
 	if e != nil {
 		return snap, e
 	}
@@ -417,7 +417,7 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if !ok {
 		return errors.New("unknown source")
 	}
-	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, true)
+	unlock, e := lockStore(c, s.To, true)
 	if e != nil {
 		return e
 	}

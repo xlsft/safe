@@ -16,7 +16,6 @@ import (
 
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
-	local "github.com/xlsft/safe/internal/state"
 )
 
 // Omissions counts non-directory entries excluded from the selected archive.
@@ -49,11 +48,11 @@ func (a *App) Export(ctx context.Context, ref, sub string) (*Export, error) {
 	if sub != "" && (!strings.HasPrefix(sub, "/") || sub != path.Clean(sub) || sub == "/") {
 		return nil, errors.New("invalid subtree")
 	}
-	done, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
+	done, e := lockStore(c, s.To, false)
 	if e != nil {
 		return nil, e
 	}
-	r, v, e := a.Lookup(ctx, s.To, ref)
+	r, v, e := a.lookup(ctx, c, s.To, ref)
 	if e != nil {
 		done()
 		return nil, e
