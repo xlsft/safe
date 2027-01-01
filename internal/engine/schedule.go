@@ -300,6 +300,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			if t.Due.IsZero() {
 				t.Due = t.Next
+				// A restart while queued must still check the original
+				// deadline. No receipt can exist before admission.
+				t.BeforeCapture = strings.HasPrefix(k, "run-")
 				if e = t.Save(c); e != nil {
 					return e
 				}
@@ -330,6 +333,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		// A queued verification must eventually drain earlier shared users.
 		waiting := map[string]bool{}
 		queued := len(ready)
+		var worker chan struct{}
+		var waitingCapture func() error
+	admit:
 		for _, t := range ready {
 			if len(running) >= c.Limits.Concurrency {
 				break
@@ -350,48 +356,72 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			if review {
 				id = t.ReviewRun
 			}
-			// A crash during this retry may leave a published receipt.
-			if t.BeforeCapture {
-				t.BeforeCapture = false
-				if e = t.Save(c); e != nil {
-					return e
+			plan := c.Clone()
+			name, backup := strings.CutPrefix(k, "run-")
+			source, available := t.Source(plan)
+			current := plan.Sources[name]
+			capture := backup && available && !unconfirmed && !review &&
+				source.To == current.To && source.Parent == current.Parent
+			start := func() error {
+				// Once admitted a crash may leave a published receipt.
+				if t.BeforeCapture {
+					t.BeforeCapture = false
+					if err := t.Save(plan); err != nil {
+						if capture {
+							<-a.available
+						}
+						return err
+					}
 				}
-			}
-			running[k] = use
-			queued--
-			c := c.Clone()
-			source, available := t.Source(c)
-			wg.Go(func() {
-				var err error
-				var snap repo.Snapshot
-				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					current := c.Sources[name]
+				running[k] = use
+				queued--
+				wg.Go(func() {
+					var err error
+					var snap repo.Snapshot
 					switch {
+					case !backup:
+						timeout, _ := time.ParseDuration(plan.Limits.Timeout)
+						err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
 					case !available:
 						err = ErrUnconfirmed
 					case unconfirmed:
-						snap, err = a.resolveOccurrence(ctx, c, name, id, source)
-					case review || source.To != current.To || source.Parent != current.Parent:
-						// Never start a capture with an obsolete destination.
-						snap, err = a.probe(ctx, c, name, id, source)
+						snap, err = a.resolveOccurrence(ctx, plan, name, id, source)
+					case capture:
+						snap, err = a.executeAdmitted(ctx, plan, name, id, source, nil)
 					default:
-						snap, err = a.executePlan(ctx, c, name, id, nil)
+						// Never start a capture with an obsolete destination.
+						snap, err = a.probe(ctx, plan, name, id, source)
 					}
-				} else {
-					timeout, _ := time.ParseDuration(c.Limits.Timeout)
-					err = a.verify(ctx, strings.TrimPrefix(k, "verify-"), false, timeout)
-				}
+					select {
+					case results <- result{k, snap, err}:
+					case <-ctx.Done():
+					}
+				})
+				return nil
+			}
+			if capture {
+				// Manual and incoming runs share this pool. Wait alongside
+				// the ticker so deadlines remain live until admission.
 				select {
-				case results <- result{k, snap, err}:
-				case <-ctx.Done():
+				case a.available <- struct{}{}:
+				default:
+					worker, waitingCapture = a.available, start
+					break admit
 				}
-			})
+			}
+			if e = start(); e != nil {
+				return e
+			}
 		}
 		a.metrics.record("safe_runs_queued", float64(queued), false)
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-beat.C:
+		case worker <- struct{}{}:
+			if e = waitingCapture(); e != nil {
+				return e
+			}
 		case res := <-results:
 			res.err = publicationResult(res.err)
 			delete(running, res.k)

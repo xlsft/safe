@@ -137,6 +137,11 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	if err := a.acquireWorker(ctx); err != nil {
 		return snap, err
 	}
+	return a.executeAdmitted(ctx, c, name, run, s, in)
+}
+
+// executeAdmitted takes ownership of an acquired worker.
+func (a *App) executeAdmitted(ctx context.Context, c *config.Config, name, run string, s config.Source, in *incoming) (snap repo.Snapshot, err error) {
 	ctx = s3client.WithRetries(ctx, *s.Limits.Retries)
 	timeout, _ := time.ParseDuration(s.Limits.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
