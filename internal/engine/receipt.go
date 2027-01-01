@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -22,7 +23,7 @@ func (a *App) probe(ctx context.Context, c *config.Config, name, run string, s c
 	if _, ok := c.Sources[name]; !ok || !runID.MatchString(run) {
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
-	snap, err := a.lookupReceipt(ctx, c, name, run, s)
+	snap, err := a.lookupReceipt(ctx, c, name, run, s, false)
 	return probeResult(run, snap, err)
 }
 
@@ -55,7 +56,7 @@ func (a *App) resolveOccurrence(ctx context.Context, c *config.Config, name, run
 	return snap, err
 }
 
-func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
+func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run string, s config.Source, unbound bool) (repo.Snapshot, error) {
 	if err := a.acquireWorker(ctx); err != nil {
 		return repo.Snapshot{}, err
 	}
@@ -86,6 +87,22 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 	r, err := a.repository(ctx, c, s.To, limiter(s.Limits.Bandwidth))
 	if err != nil {
 		// A missing store descriptor must not be interpreted as a missing run.
+		return repo.Snapshot{}, ErrUnconfirmed
+	}
+	if unbound {
+		// The parent may have been offline before the first admission.
+		// Only confirm absence on an empty source. Never expose receipts
+		// or update checkpoints if a previous binding was lost.
+		_, _, pins, err := readCheckedHistory(ctx, c, r, name)
+		if err != nil || pins.sources[name] != nil {
+			return repo.Snapshot{}, ErrUnconfirmed
+		}
+		if _, err := r.Outcome(ctx, name, run); err == repo.ErrMissing {
+			// A binding may have appeared while waiting for the lock.
+			if _, err = os.Lstat(policyPath(c, name)); os.IsNotExist(err) {
+				return repo.Snapshot{}, repo.ErrMissing
+			}
+		}
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	rows, held, pins, err := checkedRunHistory(ctx, c, r, name, run)

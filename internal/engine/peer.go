@@ -14,6 +14,7 @@ import (
 	"github.com/xlsft/safe/internal/transport/s3client"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -145,10 +146,11 @@ func (a *App) Receive(ctx context.Context, node, owner string, q Offer, capture 
 		// A read must never create or replace the source's policy.
 		raw, err := secret.File(path, true)
 		var saved policy
-		if err != nil || json.Unmarshal(raw, &saved) != nil || !reflect.DeepEqual(saved, p) {
+		unbound := os.IsNotExist(err)
+		if !unbound && (err != nil || json.Unmarshal(raw, &saved) != nil || !reflect.DeepEqual(saved, p)) {
 			return repo.Snapshot{}, errors.New("receiver policy or node identity changed")
 		}
-		return a.lookupReceipt(ctx, c, name, q.Run, p.source(c))
+		return a.lookupReceipt(ctx, c, name, q.Run, p.source(c), unbound)
 	}
 	b, _ := json.Marshal(p)
 	if err := state.Write(c, path, b, true); err != nil {
