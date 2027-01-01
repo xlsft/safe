@@ -402,6 +402,8 @@ func (s *Service) Public() http.Handler {
 	mux.HandleFunc("POST /claim", s.claim)
 	mux.HandleFunc("GET /file/{id}", s.file)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		// With no-referrer, browsers send Origin: null on the form POST.
+		w.Header().Set("Referrer-Policy", "same-origin")
 		nonce := random(20)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
