@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -154,6 +155,32 @@ func (v verification) valid() bool {
 	return v.Cursor == 0
 }
 
+// Legacy writers always put ID first. Recover just that binding even if
+// the inline rows are damaged. Bound the read in case the ID is damaged too.
+func legacyCursorID(path string, previous os.FileInfo) (string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(info, previous) || info.Mode() != previous.Mode() ||
+		info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return "", errors.New("verification cursor changed")
+	}
+	dec := json.NewDecoder(io.LimitReader(f, 4096))
+	for _, want := range []json.Token{json.Delim('{'), "ID"} {
+		if got, err := dec.Token(); err != nil || got != want {
+			return "", errors.New("invalid legacy verification journal")
+		}
+	}
+	var id string
+	if dec.Decode(&id) != nil || id == "" {
+		return "", errors.New("invalid legacy verification ID")
+	}
+	return id, nil
+}
+
 // A read-only cursor is a durable failure hold when neither the page
 // directory nor scratch space can accept an ordinary failure record.
 // A successful journal replacement restores mode 0600, carrying the hold
@@ -175,7 +202,11 @@ func readCursor(c *config.Config, path string, full bool) (verification, os.File
 	}
 	// Only a full scan may replace an oversized legacy inventory.
 	if full && info.Size() > journalLimit {
-		return verification{Failed: true}, info, nil
+		id, err := legacyCursorID(path, info)
+		if err != nil {
+			return v, nil, err
+		}
+		return verification{ID: id, Failed: true}, info, nil
 	}
 	b, err := secret.File(path, true)
 	if err != nil {
