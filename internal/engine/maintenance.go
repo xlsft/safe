@@ -213,8 +213,9 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		return nil, errors.New("repository changed since verification")
 	}
 	var rows []repo.Snapshot
+	var pins receiptPins
 	if apply {
-		rows, _, _, e = checkedHistory(ctx, c, r, "")
+		rows, _, pins, e = checkedHistory(ctx, c, r, "")
 	} else {
 		rows, _, _, e = readCheckedHistory(ctx, c, r, "")
 	}
@@ -257,7 +258,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 			return expired, e
 		}
 	}
-	e = r.Collect(ctx, live, 24*time.Hour)
+	e = r.CollectVerified(ctx, live, 24*time.Hour, pins.commits)
 	if errors.Is(e, repo.ErrInventoryChanged) {
 		// Even if the next listing agrees again, require a fresh verification.
 		// The cursor may have been replaced above when carrying coverage forward.

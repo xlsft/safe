@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/xlsft/safe/config"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -135,6 +136,12 @@ var ErrInventoryChanged = errors.New("snapshot inventory changed during pruning,
 // Collect retries outstanding retirements only after a grace period. Preserve
 // retired manifests as the audit trail needed to retry interrupted deletes.
 func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration) error {
+	return r.CollectVerified(ctx, live, grace, nil)
+}
+
+// CollectVerified also matches all commit IDs against the initial inventory.
+// A stale listing may omit both a retirement and its corresponding commit.
+func (r *Repo) CollectVerified(ctx context.Context, live []Snapshot, grace time.Duration, verified map[string]bool) error {
 	held, e := r.History(ctx, "", true)
 	if e != nil {
 		return e
@@ -151,7 +158,7 @@ func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration
 	}
 	// A truncated second listing must never shrink the set of protected
 	// blocks. An unexpected addition may also reference a deletion candidate.
-	if !slices.Equal(listed, live) {
+	if !slices.Equal(listed, live) || verified != nil && !maps.Equal(commits, verified) {
 		return ErrInventoryChanged
 	}
 	for _, s := range live {
