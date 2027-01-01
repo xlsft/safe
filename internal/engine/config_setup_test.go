@@ -74,3 +74,17 @@ func TestSetupZeroTimeout(t *testing.T) {
 		t.Fatalf("unexpected inherited timeout %q", got)
 	}
 }
+
+func TestSetupParts(t *testing.T) {
+	a := setupReloadApp(t)
+	for _, parts := range []int{257, 0, -1} {
+		next := a.Config()
+		next.Stores["archive"].Verify.Parts = parts
+		rejectSetupEdit(t, a, next, "stores.archive.verify.parts")
+	}
+	for _, parts := range []int{1, 256} {
+		next := a.Config()
+		next.Stores["archive"].Verify.Parts = parts
+		must(t, a.Reload(t.Context(), next))
+	}
+}

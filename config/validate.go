@@ -129,6 +129,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("stores.%s.repository.block: unsupported block size", k)
 		}
 		if st.Verify != nil {
+			if st.Verify.Parts < 1 || st.Verify.Parts > 256 {
+				return fmt.Errorf("stores.%s.verify.parts: expected a count from 1 to 256", k)
+			}
 			if _, e := st.Verify.Schedule.Next(now); e != nil {
 				return fmt.Errorf("stores.%s.verify.schedule: %w", k, e)
 			}
