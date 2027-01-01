@@ -76,6 +76,10 @@ Before publishing a receipt, Safe reads back and authenticates the manifest and 
 
 Preserve `runtime.state/.safe-verify` across restarts. Safe checks each source's receipt history against a durable checkpoint. A missing receipt blocks new captures of that source, verification and prune. Restore the missing records from an independent copy or object history, then run a full verification. A full check cannot erase evidence of a missing snapshot. On upgrade or with fresh state, the first checkpoint covers only the receipts still present. Compare with independent records before resuming maintenance.
 
+A checkpoint also protects listings, short tags and `@latest`. On a mismatch, stop maintenance and check the storage provider. You can still [restore a known full ID](recovery.md#on-a-clean-machine) directly. If the initial checkpoint missed older receipts, restore one continuous time range per source at a time and run `safe verify archive --full` between ranges. The original checkpoint must still match after accounting for the added records. Checking history uses memory proportional to the number of receipts, including retired ones.
+
+Use a single writer and persistent state. Safe checks retirement records and all previously inventoried commits again before deleting blocks. Use storage with consistent read and list operations. No checkpoint can identify an object absent from every observation.
+
 Set `stores.<name>.verify.schedule` using the regular schedule syntax and `parts` to an integer from 1 to 256. Both fields are required when enabled. Omission disables scheduled checks. Run at repository scope across all retained histories, protected holds and pinned snapshots. Shared blocks count once per scope.
 
 1. Read receipts, holds and manifest pages, check their authenticity and compare referenced block IDs against the store inventory. Freeze a verification inventory for the cycle and protect it from garbage collection. Report unreadable or missing objects immediately. Newly committed data joins the next cycle.
