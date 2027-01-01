@@ -51,9 +51,9 @@ func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s
 	}
 	q := offer(name, run, s)
 	captured := false
-	snap, err := a.opts.Forward(ctx, q, func(add server.Sink) error {
+	wait := a.wait(limiter(s.Limits.Bandwidth))
+	send := func(add server.Sink) error {
 		captured = true
-		wait := a.wait(limiter(s.Limits.Bandwidth))
 		if s.S3 != nil {
 			b, e := s3client.New(ctx, *s.S3, a.resolver(c))
 			if e != nil {
@@ -63,7 +63,20 @@ func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s
 			return bucket.Capture(ctx, b, add)
 		}
 		return a.capture(ctx, c, name, s, func(v repo.Entry, r io.Reader) error { return add(v, transport.Throttled{Ctx: ctx, R: r, Wait: wait}) })
-	})
+	}
+	var snap repo.Snapshot
+	attempt := func() error {
+		var err error
+		captured = false
+		snap, err = a.opts.Forward(ctx, q, send)
+		return err
+	}
+	var err error
+	if s.S3 != nil {
+		err = bucket.RetryScan(ctx, *s.Limits.Retries, attempt)
+	} else {
+		err = attempt()
+	}
 	// An early receipt for this Run already reached a terminal state.
 	return snap, !captured && snap.Run == run && snap.ID != "", err
 }

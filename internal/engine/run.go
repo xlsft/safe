@@ -212,7 +212,8 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	} else {
 		sel = selection(s)
 	}
-	w := r.Begin(ctx, name, kind, sel, run)
+	var w *repo.Writer
+	begin := func() { w = r.Begin(ctx, name, kind, sel, run) }
 	last := time.Now()
 	add := func(v repo.Entry, rd io.Reader) error {
 		if time.Since(last) > time.Second {
@@ -227,21 +228,25 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		return w.Add(v, rd)
 	}
 	if in != nil {
+		begin()
 		w.SetPrefix(in.Prefix)
-		if e = in.capture(add); e != nil {
-			return snap, e
-		}
+		e = in.capture(add)
 	} else if s.S3 != nil {
-		w.SetPrefix(s.S3.Prefix)
-		src, e := s3client.New(ctx, *s.S3, a.resolver(c))
-		if e != nil {
-			return snap, e
+		src, err := s3client.New(ctx, *s.S3, a.resolver(c))
+		if err != nil {
+			return snap, err
 		}
 		src.Wait = a.wait(limit)
-		if e = bucket.Capture(ctx, src, add); e != nil {
-			return snap, e
-		}
-	} else if e = a.capture(ctx, c, name, s, add); e != nil {
+		e = bucket.RetryScan(ctx, *s.Limits.Retries, func() error {
+			begin()
+			w.SetPrefix(s.S3.Prefix)
+			return bucket.Capture(ctx, src, add)
+		})
+	} else {
+		begin()
+		e = a.capture(ctx, c, name, s, add)
+	}
+	if e != nil {
 		return snap, e
 	}
 	if e = local.CheckDisk(c); e != nil {
