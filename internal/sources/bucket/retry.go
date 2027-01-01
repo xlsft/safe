@@ -18,6 +18,12 @@ type interrupted struct{ error }
 
 func (e interrupted) Unwrap() error { return e.error }
 
+// Interrupted reports the same source errors that allow RetryScan to restart.
+func Interrupted(err error) bool {
+	_, ok := err.(interrupted)
+	return ok
+}
+
 func objectError(err error) error {
 	if res, ok := errors.AsType[*smithyhttp.ResponseError](err); ok {
 		switch res.HTTPStatusCode() {
@@ -31,12 +37,19 @@ func objectError(err error) error {
 // RetryScan runs a complete scan per attempt. The caller must start a fresh
 // manifest or upload stream each time and discard all partial attempts.
 func RetryScan(ctx context.Context, retries int, scan func() error) error {
+	return RetryStream(ctx, retries, func(bool) error { return scan() })
+}
+
+// RetryStream tells the sender whether an interrupted scan can be retried
+// so the receiver can distinguish a partial attempt from a terminal failure.
+func RetryStream(ctx context.Context, retries int, scan func(mayRetry bool) error) error {
 	for i := 0; ; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := scan()
-		if _, ok := err.(interrupted); !ok || i >= retries {
+		mayRetry := i < retries
+		err := scan(mayRetry)
+		if !mayRetry || !Interrupted(err) {
 			return err
 		}
 		delay := 100 * time.Millisecond << min(i, 5)

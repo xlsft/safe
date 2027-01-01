@@ -24,6 +24,11 @@ import (
 // without running a second polling loop in the background.
 func commandPair(t *testing.T) (*hub, *Client, *config.Config, string) {
 	t.Helper()
+	return commandPairWithReceiver(t, engine.Options{})
+}
+
+func commandPairWithReceiver(t *testing.T, opts engine.Options) (*hub, *Client, *config.Config, string) {
+	t.Helper()
 	bucket, d := networkStore(t)
 	cfg := plan(t, fmt.Sprintf(`node: {name: vault, listen: "127.0.0.1:7543"}
 stores:
@@ -33,7 +38,7 @@ stores:
 receive:
   backup: {to: archive, allow: [web/system, web/files]}
 `, bucket, d))
-	app, e := engine.Open(t.Context(), cfg, engine.Options{})
+	app, e := engine.Open(t.Context(), cfg, opts)
 	must(t, e)
 	t.Cleanup(func() { app.Close() })
 	must(t, app.Init(t.Context(), "archive"))

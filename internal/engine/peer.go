@@ -24,6 +24,7 @@ import (
 // Offer carries only the selection fingerprint and retention settings.
 // Paths, login details and hook commands never leave the sender's plan.
 type Offer struct {
+	MayRetry                                     bool `json:"-"` // Local retry budget, never part of the saved route.
 	Probe                                        bool
 	Source, Target, Run, Kind, Selection, Prefix string
 	Tags                                         int
@@ -34,6 +35,9 @@ type Capture func(server.Sink) error
 
 // ErrParentOffline is only returned before capture and hooks start.
 var ErrParentOffline = errors.New("parent unavailable")
+
+// ErrRescan marks a partial stream discarded for another attempt of the same run.
+var ErrRescan = errors.New("sender restarting S3 scan")
 
 type Forward func(context.Context, Offer, Capture) (repo.Snapshot, error)
 
@@ -66,17 +70,18 @@ func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s
 		return a.capture(ctx, c, name, s, func(v repo.Entry, r io.Reader) error { return add(v, transport.Throttled{Ctx: ctx, R: r, Wait: wait}) })
 	}
 	var snap repo.Snapshot
-	attempt := func() error {
+	attempt := func(mayRetry bool) error {
 		var err error
 		captured = false
+		q.MayRetry = mayRetry
 		snap, err = a.opts.Forward(ctx, q, send)
 		return err
 	}
 	var err error
 	if s.S3 != nil {
-		err = bucket.RetryScan(ctx, *s.Limits.Retries, attempt)
+		err = bucket.RetryStream(ctx, *s.Limits.Retries, attempt)
 	} else {
-		err = attempt()
+		err = attempt(false)
 	}
 	// An early receipt for this Run already reached a terminal state.
 	return snap, !captured && snap.Run == run && snap.ID != "", err

@@ -147,7 +147,8 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	replayed := false
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
-		if replayed || errors.Is(err, local.ErrBusy) || errors.Is(err, ErrParentOffline) || errors.Is(err, ErrUnconfirmed) {
+		if replayed || errors.Is(err, ErrRescan) || errors.Is(err, local.ErrBusy) ||
+			errors.Is(err, ErrParentOffline) || errors.Is(err, ErrUnconfirmed) {
 			// Only report the first terminal result.
 			return
 		}

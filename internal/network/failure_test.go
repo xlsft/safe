@@ -78,7 +78,7 @@ func TestLocalBoundaries(t *testing.T) {
 	h.slots["full"] = make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, e = h.upload(ctx, "test", Member{}, engine.Offer{Target: "full"}, false, w, http.NoBody)
+	_, e = h.upload(ctx, "test", Member{}, engine.Offer{Target: "full"}, false, w, uploadStream{ReadCloser: http.NoBody})
 	reject(t, e)
 	c.Runtime.State = t.TempDir() + "/" + strings.Repeat("x", 180)
 	longPath, e := engine.Open(t.Context(), c, engine.Options{})
