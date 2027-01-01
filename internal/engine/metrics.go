@@ -124,19 +124,29 @@ func (a *App) refresh(ctx context.Context, c *config.Config) {
 func (a *App) refreshSource(ctx context.Context, c *config.Config, r *repo.Repo, name string) {
 	// Never hold a metrics or writer lock over the background read. A run,
 	// review or newer refresh for this source supersedes its result.
+	// A previous plan can reach this source after a reload moved it.
+	store := c.Sources[name].To
+	a.mu.RLock()
+	if a.cfg.Sources[name].To != store {
+		a.mu.RUnlock()
+		return
+	}
 	m := &a.metrics
 	m.lock()
 	m.generation[name]++
 	generation := m.generation[name]
 	m.mu.Unlock()
+	a.mu.RUnlock()
 
 	rows, held, _, e := readCheckedHistory(ctx, c, r, name)
 	if e != nil {
 		return
 	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if generation == m.generation[name] {
+	if generation == m.generation[name] && a.cfg.Sources[name].To == store {
 		m.historyLocked(name, rows, len(held))
 	}
 }

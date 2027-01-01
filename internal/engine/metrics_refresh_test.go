@@ -59,3 +59,22 @@ func TestMetricsIgnoreIncompleteHistory(t *testing.T) {
 	f.refresh(ctx, c)
 	checkSuccessGauges(t, f.App, latest)
 }
+
+func TestMetricsIgnorePreviousStore(t *testing.T) {
+	f := newArchive(t)
+	ctx, previous := t.Context(), f.Config()
+	previous.Recovery = nil
+	previous.Stores["extra"] = f.extraStore(t, "backup/").Stores["extra"]
+	must(t, f.Init(ctx, "extra"))
+	next := previous.Clone()
+	source := next.Sources["web"]
+	source.To = "extra"
+	next.Sources["web"] = source
+	must(t, f.Reload(ctx, next))
+	latest, err := f.Run(ctx, "web")
+	must(t, err)
+
+	// A refresh for the previous plan can reach web after a slow source.
+	f.refresh(ctx, previous)
+	checkSuccessGauges(t, f.App, latest)
+}
