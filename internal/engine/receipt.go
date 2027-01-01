@@ -50,7 +50,7 @@ func (a *App) resolveOccurrence(ctx context.Context, c *config.Config, name, run
 	start := time.Now()
 	snap, err := a.probe(ctx, c, name, run, s)
 	if !errors.Is(err, ErrUnconfirmed) {
-		a.terminal(ctx, name, s.To, run, snap, err, start)
+		a.terminal(ctx, name, s, run, snap, err, start)
 	}
 	return snap, err
 }
@@ -97,7 +97,7 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		return snap, ErrHeld
 	}
 	if err == nil || errors.Is(err, repo.ErrRejected) || errors.Is(err, repo.ErrRetired) {
-		a.metrics.history(name, rows, len(held))
+		a.metricHistory(name, s, rows, len(held))
 	}
 	return snap, err
 }
@@ -141,7 +141,7 @@ func ResolveCommand(ctx context.Context, a *App, q Offer) error {
 	<-a.available
 	snap, err = probeResult(q.Run, snap, err)
 	if !errors.Is(err, ErrUnconfirmed) {
-		a.terminal(ctx, q.Source, "", q.Run, snap, err, start)
+		a.terminal(ctx, q.Source, config.Source{Parent: q.Target}, q.Run, snap, err, start)
 	}
 	return err
 }

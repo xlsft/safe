@@ -71,7 +71,7 @@ func TestQueueIsolationAndMetrics(t *testing.T) {
 			t.Fatalf("%s: %v", name, files)
 		}
 	}
-	a.metrics.run("web", repo.Snapshot{ID: "private", Completed: time.Now()}, nil, time.Now())
+	a.metrics.run("web", repo.Snapshot{ID: "private", Completed: time.Now()}, nil, time.Now(), true)
 	rr := httptest.NewRecorder()
 	a.Metrics().ServeHTTP(rr, httptest.NewRequest("GET", "/metrics", nil))
 	if strings.Contains(rr.Body.String(), "private") || !strings.Contains(rr.Body.String(), "safe_backup_last_success_timestamp_seconds") {

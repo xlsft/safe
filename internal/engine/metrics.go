@@ -42,7 +42,7 @@ func (m *counters) add(k, name string, v float64) {
 	}
 	m.record(k, v, true)
 }
-func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Time) {
+func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Time, current bool) {
 	kind := "completed"
 	if err != nil {
 		kind = "failed"
@@ -54,6 +54,9 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	m.lock()
 	defer m.mu.Unlock()
 	m.values[fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind)]++
+	if !current {
+		return
+	}
 	m.values["safe_backup_last_duration_seconds"+label] = time.Since(begin).Seconds()
 	// A delayed receipt counts as an attempt, but may predate a newer
 	// success even within the same exported Unix second.
@@ -95,7 +98,34 @@ func (a *App) Metrics() http.Handler {
 	})
 }
 
-func (m *counters) history(source string, rows []repo.Snapshot, held int) {
+// Receiver routes cannot change on reload. For local sources, compare both
+// possible destinations while holding the configuration lock.
+func metricRoute(c *config.Config, name string, source config.Source) bool {
+	current, ok := c.Sources[name]
+	return ok && current.To == source.To && current.Parent == source.Parent || peerName.MatchString(name)
+}
+
+// Keep process counters, but invalidate old gauges and any reads in flight.
+func (m *counters) forgetRoute(source string) {
+	m.lock()
+	defer m.mu.Unlock()
+	m.generation[source]++
+	label := fmt.Sprintf("{source=%q}", source)
+	delete(m.latest, label)
+	for _, key := range []string{"safe_snapshots", "safe_holds", "safe_backup_last_duration_seconds",
+		"safe_backup_last_success_timestamp_seconds", "safe_backup_last_logical_bytes",
+		"safe_backup_last_uploaded_bytes", "safe_backup_last_reused_bytes"} {
+		delete(m.values, key+label)
+	}
+}
+
+func (a *App) metricHistory(source string, route config.Source, rows []repo.Snapshot, held int) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !metricRoute(a.cfg, source, route) {
+		return
+	}
+	m := &a.metrics
 	m.lock()
 	defer m.mu.Unlock()
 	m.generation[source]++
@@ -142,10 +172,8 @@ func (a *App) refreshSource(ctx context.Context, c *config.Config, name string) 
 	// Never hold a metrics or writer lock over the background read. A run,
 	// review or newer refresh for this source supersedes its result.
 	// A previous plan can reach this source after a reload moved it.
-	// Receiver routes are immutable until restart.
-	store := c.Sources[name].To
 	a.mu.RLock()
-	if a.cfg.Sources[name].To != store {
+	if !metricRoute(a.cfg, name, source) {
 		a.mu.RUnlock()
 		return
 	}
@@ -164,7 +192,7 @@ func (a *App) refreshSource(ctx context.Context, c *config.Config, name string) 
 	defer a.mu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if generation == m.generation[name] && a.cfg.Sources[name].To == store {
+	if generation == m.generation[name] && metricRoute(a.cfg, name, source) {
 		m.historyLocked(name, rows, len(held))
 	}
 }

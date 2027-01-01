@@ -60,6 +60,11 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 		}
 	}
 	a.mu.Lock()
+	for name, source := range a.cfg.Sources {
+		if !metricRoute(next, name, source) {
+			a.metrics.forgetRoute(name)
+		}
+	}
 	a.cfg = next
 	a.mu.Unlock()
 	return nil

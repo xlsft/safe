@@ -154,7 +154,7 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.terminal(ctx, name, s.To, run, snap, publicationResult(err), start)
+		a.terminal(ctx, name, s, run, snap, publicationResult(err), start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -198,7 +198,7 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		}
 		return previous, e
 	}
-	a.metrics.history(name, rows, len(held))
+	a.metricHistory(name, s, rows, len(held))
 	if len(held) > 0 {
 		return held[0], ErrHeld
 	}
@@ -269,10 +269,10 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	}
 	pins.observe(snap)
 	if reason != "" {
-		a.metrics.history(name, rows, 1)
+		a.metricHistory(name, s, rows, 1)
 		err = ErrHeld
 	} else {
-		a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
+		a.metricHistory(name, s, append([]repo.Snapshot{snap}, rows...), 0)
 		if manual {
 			recordManual(c, name, snap.Completed)
 		}
@@ -293,16 +293,18 @@ func DeferCommandResult(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, commandResultKey{}, &publish), func() { publish() }
 }
 
-func (a *App) terminal(ctx context.Context, name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+func (a *App) terminal(ctx context.Context, name string, source config.Source, run string, snap repo.Snapshot, err error, start time.Time) {
 	if publish, ok := ctx.Value(commandResultKey{}).(*func()); ok {
-		*publish = func() { a.reportResult(name, store, run, snap, err, start) }
+		*publish = func() { a.reportResult(name, source, run, snap, err, start) }
 		return
 	}
-	a.reportResult(name, store, run, snap, err, start)
+	a.reportResult(name, source, run, snap, err, start)
 }
 
-func (a *App) reportResult(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
-	a.metrics.run(name, snap, err, start)
+func (a *App) reportResult(name string, source config.Source, run string, snap repo.Snapshot, err error, start time.Time) {
+	a.mu.RLock()
+	a.metrics.run(name, snap, err, start, metricRoute(a.cfg, name, source))
+	a.mu.RUnlock()
 	kind := "completed"
 	if err != nil {
 		kind = "failed"
@@ -310,7 +312,7 @@ func (a *App) reportResult(name, store, run string, snap repo.Snapshot, err erro
 	if errors.Is(err, ErrHeld) {
 		kind = "held"
 	}
-	a.emit(event.Event{Source: name, Store: store, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
+	a.emit(event.Event{Source: name, Store: source.To, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
 }
 
 // Older journals contain only the embedded Server fields. A local process
@@ -480,6 +482,6 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	} else {
 		pins.reject(decision)
 	}
-	a.metrics.history(source, rows, len(held)-1)
+	a.metricHistory(source, s, rows, len(held)-1)
 	return pins.save(c)
 }
