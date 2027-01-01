@@ -39,7 +39,9 @@ func recordManual(c *config.Config, name string, completed time.Time) {
 
 func (a *App) recoverManual(c *config.Config, t *schedule.Tick) bool {
 	name, ok := strings.CutPrefix(t.Key, "run-")
-	if !ok || !t.Alert && t.Missed.IsZero() {
+	// Check the first eligible interval before opening an incident, even
+	// when no scheduled attempt has reported a failure yet.
+	if !ok || t.AlertDue().After(time.Now()) {
 		return false
 	}
 	data, err := secret.File(manualPath(c, name), true)
