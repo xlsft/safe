@@ -174,6 +174,11 @@ func Capture(ctx context.Context, v config.Server, sink Sink) error {
 	return captureTree(ctx, v, sink, mounts)
 }
 func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func(string) (map[string]bool, error), private ...os.FileInfo) error {
+	return (Access{Server: v, Private: private}).captureTree(ctx, sink, inventory)
+}
+
+func (a Access) captureTree(ctx context.Context, sink Sink, inventory func(string) (map[string]bool, error)) error {
+	v, private := a.Server, a.Private
 	abs, e := filepath.EvalSymlinks(v.Root)
 	if e != nil {
 		return e
@@ -188,6 +193,7 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		return e
 	}
 	boundaries, skipped := mountLayout(abs, v, skip)
+	a.reportSkipped(skipped)
 	if err := requireMounts(v.Mounts, boundaries); err != nil {
 		return err
 	}

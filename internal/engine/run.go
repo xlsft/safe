@@ -66,7 +66,7 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 		}
 	}
 	if s.Server != nil && s.Server.Local {
-		access := server.Access{Server: *s.Server}
+		access := server.Access{Source: name, Server: *s.Server}
 		if err := excludePrivate(c, &access); err != nil {
 			return Plan{}, fmt.Errorf("source %q: %w", name, err)
 		}
@@ -374,7 +374,7 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	if !a.opts.AllowHooks && hooks(s) {
 		return errHooksDisabled
 	}
-	access := server.Access{Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
+	access := server.Access{Source: name, Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
 	if _, e := os.Stat(journal); !os.IsNotExist(e) {
 		return errors.New("outstanding cleanup: run safe cleanup before capture")

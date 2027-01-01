@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -113,9 +114,39 @@ func requireMounts(want []string, actual [][]byte) error {
 	return nil
 }
 
+// Only the SSH root frame may carry the optional diagnostic. Keep the
+// list bounded and quote raw Unix names before logging to the operator.
+type mountReport struct {
+	Count int
+	Paths string
+}
+
+func (a Access) reportSkipped(skipped [][]byte) {
+	if len(skipped) == 0 {
+		return
+	}
+	report := mountReport{len(skipped), fmt.Sprintf("%.256q", skipped[:min(len(skipped), 16)])}
+	if a.report != nil {
+		*a.report = report
+		return
+	}
+	report.log(a.Source)
+}
+
+func (r mountReport) log(source string) {
+	if r.Count > 0 && len(r.Paths) <= 32<<10 {
+		slog.Info("skipped mounts", "source", source, "count", r.Count, "paths", r.Paths)
+	}
+}
+
 func receiveTree(r io.Reader, want []string, sink Sink) error {
+	return (Access{Server: config.Server{Mounts: want}}).receiveTree(r, sink)
+}
+
+func (a Access) receiveTree(r io.Reader, sink Sink) error {
+	want := a.Server.Mounts
 	first := true
-	err := receive(r, func(e repo.Entry, rd io.Reader) error {
+	err := receiveStream(r, false, a.Source, func(e repo.Entry, rd io.Reader) error {
 		if first && len(want) > 0 {
 			if e.Kind != "dir" || string(e.Path) != "." {
 				return errors.New("missing mount inventory")

@@ -32,6 +32,10 @@ type request struct {
 }
 
 func Read(ctx context.Context, in io.Reader, out io.Writer) error {
+	return readTree(ctx, in, out, mounts)
+}
+
+func readTree(ctx context.Context, in io.Reader, out io.Writer, inventory func(string) (map[string]bool, error)) error {
 	var req request
 	b, e := secret.Read(in, 1<<20)
 	if e != nil {
@@ -43,9 +47,14 @@ func Read(ctx context.Context, in io.Reader, out io.Writer) error {
 	if _, e = out.Write([]byte("SAFE1")); e != nil {
 		return e
 	}
-	e = Capture(ctx, config.Server{Root: req.Root, Include: req.Include, Exclude: req.Exclude}, func(v repo.Entry, r io.Reader) error {
+	v := config.Server{Root: req.Root, Include: req.Include, Exclude: req.Exclude}
+	a := Access{Server: v, report: &mountReport{}}
+	e = a.captureTree(ctx, func(v repo.Entry, r io.Reader) error {
+		if a.report.Count > 0 && string(v.Path) == "." {
+			return writeFrame(out, v, r, a.report)
+		}
 		return writeEntry(out, v, r)
-	})
+	}, inventory)
 	if e != nil {
 		return e
 	}
@@ -56,6 +65,17 @@ func receive(in io.Reader, sink Sink) error { return Receive(in, false, sink) }
 // Receive reads a complete SAFE1 stream. Object keys are opaque, while file
 // paths must stay relative to the root of the capture.
 func Receive(in io.Reader, objects bool, sink Sink) error {
+	return receiveStream(in, objects, "", sink)
+}
+
+// Embedding Entry keeps the SAFE1 encoding readable by older workers.
+// The extra field never reaches the sink or the repository.
+type streamEntry struct {
+	repo.Entry
+	SkippedMounts *mountReport `json:",omitempty"`
+}
+
+func receiveStream(in io.Reader, objects bool, source string, sink Sink) error {
 	var magic [5]byte
 	if _, e := io.ReadFull(in, magic[:]); e != nil || string(magic[:]) != "SAFE1" {
 		return errors.New("invalid Safe stream")
@@ -79,12 +99,16 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 		if _, e := io.ReadFull(in, b); e != nil {
 			return e
 		}
-		var v repo.Entry
+		var v streamEntry
 		if json.Unmarshal(b, &v) != nil || v.Size < 0 || !objects && (!filepath.IsLocal(string(v.Path)) || filepath.Clean(string(v.Path)) != string(v.Path)) {
 			return repo.ErrCorrupt
 		}
 		rd := &io.LimitedReader{R: in, N: v.Size}
-		if e := sink(v, rd); e != nil {
+		if source != "" && v.SkippedMounts != nil && string(v.Path) == "." && v.Kind == "dir" {
+			v.SkippedMounts.log(source)
+		}
+		source = "" // Only the first frame can report skipped mounts.
+		if e := sink(v.Entry, rd); e != nil {
 			return e
 		}
 		if rd.N != 0 {
@@ -94,6 +118,8 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 }
 
 type Access struct {
+	Source   string
+	report   *mountReport // SSH reader only
 	Server   config.Server
 	Resolve  secret.Resolver
 	Dir      string
@@ -197,14 +223,14 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 func (a Access) Capture(ctx context.Context, sink Sink) error {
 	v := a.Server
 	if v.Local {
-		return captureTree(ctx, v, sink, mounts, a.Private...)
+		return a.captureTree(ctx, sink, mounts)
 	}
 	b, e := json.Marshal(request{1, v.Root, v.Include, v.Exclude})
 	if e != nil {
 		return e
 	}
 	return a.ssh(ctx, "safe read", bytes.NewReader(b), func(r io.Reader) error {
-		return receiveTree(r, v.Mounts, sink)
+		return a.receiveTree(r, sink)
 	})
 }
 
@@ -316,7 +342,15 @@ func writeEntry(out io.Writer, v repo.Entry, r io.Reader) error { return WriteEn
 
 // WriteEntry emits a single bounded metadata frame and its payload.
 func WriteEntry(out io.Writer, v repo.Entry, r io.Reader) error {
-	b, e := json.Marshal(v)
+	return writeFrame(out, v, r, nil)
+}
+
+func writeFrame(out io.Writer, v repo.Entry, r io.Reader, report *mountReport) error {
+	b, e := json.Marshal(streamEntry{v, report})
+	if report != nil && len(b) > repo.MaxEntryMetadata {
+		// A diagnostic must never push a valid entry beyond the frame limit.
+		return WriteEntry(out, v, r)
+	}
 	if e != nil {
 		return e
 	}
