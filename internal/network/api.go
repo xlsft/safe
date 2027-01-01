@@ -57,6 +57,8 @@ type hub struct {
 	id     Identity
 	slots  map[string]chan struct{}
 	seen   map[string]time.Time
+
+	nextProbe int // Owned by the single command watcher.
 }
 
 func (h *hub) profile() Profile {

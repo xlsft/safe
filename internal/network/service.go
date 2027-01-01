@@ -117,10 +117,20 @@ type commandJournal struct {
 }
 
 func (h *hub) resume(ctx context.Context, cfg *config.Config, journal *commandJournal, origin string) ([]string, error) {
+	if journal.Result != "" && (journal.Origin == "" || journal.Origin == origin) {
+		return nil, nil
+	}
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var skip []string
-	for i, job := range append([]command{journal.command}, journal.Pending...) {
+	// Rotate the first lookup so one timeout cannot exhaust every
+	// iteration's budget before another source gets a chance.
+	jobs := append([]command{journal.command}, journal.Pending...)
+	start := h.nextProbe % len(jobs)
+	h.nextProbe = (start + 1) % len(jobs)
+	for offset := range jobs {
+		i := (start + offset) % len(jobs)
+		job := jobs[i]
 		var err error
 		switch {
 		case job.Origin != "" && job.Origin != origin:
@@ -128,6 +138,8 @@ func (h *hub) resume(ctx context.Context, cfg *config.Config, journal *commandJo
 			continue
 		case job.Result != "":
 			// Only resend the saved acknowledgement.
+		case bounded.Err() != nil:
+			err = engine.ErrUnconfirmed
 		case job.Offer != nil:
 			err = engine.ResolveCommand(bounded, h.app, *job.Offer)
 		case cfg.Sources[job.Source].Parent != "":
