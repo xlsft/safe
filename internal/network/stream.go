@@ -74,7 +74,7 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Capture) (repo.Snapshot, error) {
 	in, out := io.Pipe()
 	defer out.Close()
-	save, _ := ctx.Value(commandKey{}).(func() error)
+	save, _ := ctx.Value(commandKey{}).(func(engine.Offer) error)
 	action := "upload"
 	if q.Probe {
 		action = "probe"
@@ -96,7 +96,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 			return repo.Snapshot{}, repo.ErrCorrupt
 		}
 		if save != nil {
-			if e = save(); e != nil {
+			if e = save(q); e != nil {
 				return repo.Snapshot{}, e
 			}
 		}

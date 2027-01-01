@@ -20,6 +20,10 @@ func (a *App) Probe(ctx context.Context, name, run string) (repo.Snapshot, error
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	snap, err := a.lookupReceipt(ctx, c, name, run, s)
+	return probeResult(run, snap, err)
+}
+
+func probeResult(run string, snap repo.Snapshot, err error) (repo.Snapshot, error) {
 	switch {
 	case err == nil, errors.Is(err, ErrHeld):
 		if snap.Run != run {
@@ -106,4 +110,21 @@ func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo
 		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, p.save(c))
 	}
 	return s, err
+}
+
+// ResolveCommand probes the offer saved before the first hook. The source
+// may have been renamed, removed or redirected since that admission.
+func ResolveCommand(ctx context.Context, a *App, q Offer) error {
+	start := time.Now()
+	if a.opts.Forward == nil || a.acquireWorker(ctx) != nil {
+		return ErrUnconfirmed
+	}
+	q.Probe = true
+	snap, err := a.opts.Forward(ctx, q, nil)
+	<-a.available
+	snap, err = probeResult(q.Run, snap, err)
+	if !errors.Is(err, ErrUnconfirmed) {
+		a.terminal(ctx, q.Source, "", q.Run, snap, err, start)
+	}
+	return err
 }

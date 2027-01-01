@@ -21,6 +21,7 @@ import (
 )
 
 type Request struct {
+	Skip                                                      []string `json:",omitempty"`
 	Result                                                    string
 	Action, Name, Device, Source, Selector, Token, Role, Path string
 	Allow                                                     []string
@@ -136,7 +137,7 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 	// Persist delivery before replying. A redelivery after restart renews
 	// the same occurrence. Idle polls need no registry write.
 	for source := range h.data.Jobs {
-		if !strings.HasPrefix(source, m.Name+"/") || h.data.job(source).Result != "" {
+		if !strings.HasPrefix(source, m.Name+"/") || h.data.job(source).Result != "" || slices.Contains(q.Skip, h.data.Jobs[source].ID) {
 			continue
 		}
 		var out Reply
