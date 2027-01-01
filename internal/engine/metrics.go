@@ -16,6 +16,7 @@ type counters struct {
 	mu         sync.Mutex
 	values     map[string]float64
 	generation map[string]uint64
+	latest     map[string]time.Time
 }
 
 func (m *counters) lock() {
@@ -23,6 +24,7 @@ func (m *counters) lock() {
 	if m.values == nil {
 		m.values = map[string]float64{}
 		m.generation = map[string]uint64{}
+		m.latest = map[string]time.Time{}
 	}
 }
 
@@ -53,13 +55,16 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	defer m.mu.Unlock()
 	m.values[fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind)]++
 	m.values["safe_backup_last_duration_seconds"+label] = time.Since(begin).Seconds()
-	if err == nil {
+	// A delayed receipt counts as an attempt, but may predate a newer
+	// success even within the same exported Unix second.
+	if err == nil && !s.Completed.Before(m.latest[label]) {
 		m.generation[source]++
 		m.successLocked(label, s)
 	}
 }
 
 func (m *counters) successLocked(label string, s repo.Snapshot) {
+	m.latest[label] = s.Completed
 	m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(s.Completed.Unix())
 	m.values["safe_backup_last_logical_bytes"+label] = float64(s.LogicalSize())
 	m.values["safe_backup_last_uploaded_bytes"+label] = float64(s.Uploaded)
@@ -105,6 +110,7 @@ func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) 
 		m.successLocked(label, rows[0])
 		return
 	}
+	delete(m.latest, label)
 	m.values["safe_backup_last_success_timestamp_seconds"+label] = 0
 	delete(m.values, "safe_backup_last_logical_bytes"+label)
 	delete(m.values, "safe_backup_last_uploaded_bytes"+label)
