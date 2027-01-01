@@ -13,16 +13,22 @@ import (
 )
 
 type counters struct {
-	mu     sync.Mutex
-	values map[string]float64
+	mu         sync.Mutex
+	values     map[string]float64
+	generation map[string]uint64
+}
+
+func (m *counters) lock() {
+	m.mu.Lock()
+	if m.values == nil {
+		m.values = map[string]float64{}
+		m.generation = map[string]uint64{}
+	}
 }
 
 func (m *counters) record(k string, v float64, delta bool) {
-	m.mu.Lock()
+	m.lock()
 	defer m.mu.Unlock()
-	if m.values == nil {
-		m.values = map[string]float64{}
-	}
 	if delta {
 		v += m.values[k]
 	}
@@ -42,14 +48,22 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	if errors.Is(err, ErrHeld) {
 		kind = "held"
 	}
-	m.record(fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind), 1, true)
 	label := fmt.Sprintf("{source=%q}", source)
-	m.record("safe_backup_last_duration_seconds"+label, time.Since(begin).Seconds(), false)
+	m.lock()
+	defer m.mu.Unlock()
+	m.values[fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind)]++
+	m.values["safe_backup_last_duration_seconds"+label] = time.Since(begin).Seconds()
 	if err == nil {
-		for k, v := range map[string]int64{"success_timestamp_seconds": s.Completed.Unix(), "logical_bytes": s.LogicalSize(), "uploaded_bytes": s.Uploaded, "reused_bytes": s.Reused} {
-			m.record("safe_backup_last_"+k+label, float64(v), false)
-		}
+		m.generation[source]++
+		m.successLocked(label, s)
 	}
+}
+
+func (m *counters) successLocked(label string, s repo.Snapshot) {
+	m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(s.Completed.Unix())
+	m.values["safe_backup_last_logical_bytes"+label] = float64(s.LogicalSize())
+	m.values["safe_backup_last_uploaded_bytes"+label] = float64(s.Uploaded)
+	m.values["safe_backup_last_reused_bytes"+label] = float64(s.Reused)
 }
 
 // RecordClaimLimit counts throttled download claims without exposing grant or client IDs.
@@ -77,32 +91,62 @@ func (a *App) Metrics() http.Handler {
 }
 
 func (m *counters) history(source string, rows []repo.Snapshot, held int) {
-	label := fmt.Sprintf("{source=%q}", source)
-	m.record("safe_snapshots"+label, float64(len(rows)), false)
-	m.record("safe_holds"+label, float64(held), false)
-	stamp := 0.0
-	if len(rows) > 0 {
-		stamp = float64(rows[0].Completed.Unix())
-	}
-	m.record("safe_backup_last_success_timestamp_seconds"+label, stamp, false)
+	m.lock()
+	defer m.mu.Unlock()
+	m.generation[source]++
+	m.historyLocked(source, rows, held)
 }
+
+func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) {
+	label := fmt.Sprintf("{source=%q}", source)
+	m.values["safe_snapshots"+label] = float64(len(rows))
+	m.values["safe_holds"+label] = float64(held)
+	if len(rows) > 0 {
+		m.successLocked(label, rows[0])
+		return
+	}
+	m.values["safe_backup_last_success_timestamp_seconds"+label] = 0
+	delete(m.values, "safe_backup_last_logical_bytes"+label)
+	delete(m.values, "safe_backup_last_uploaded_bytes"+label)
+	delete(m.values, "safe_backup_last_reused_bytes"+label)
+}
+
 func (a *App) refresh(ctx context.Context, c *config.Config) {
 	for name, v := range c.Sources {
 		r, e := a.repository(ctx, c, v.To, nil)
 		if e != nil {
 			continue
 		}
-		a.refreshSource(ctx, r, name)
+		a.refreshSource(ctx, c, r, name)
 	}
 }
 
-func (a *App) refreshSource(ctx context.Context, r *repo.Repo, name string) {
-	rows, e := r.History(ctx, name, false)
+func (a *App) refreshSource(ctx context.Context, c *config.Config, r *repo.Repo, name string) {
+	// Never hold a metrics or writer lock over the background read. A run,
+	// review or newer refresh for this source supersedes its result.
+	// A previous plan can reach this source after a reload moved it.
+	store := c.Sources[name].To
+	a.mu.RLock()
+	if a.cfg.Sources[name].To != store {
+		a.mu.RUnlock()
+		return
+	}
+	m := &a.metrics
+	m.lock()
+	m.generation[name]++
+	generation := m.generation[name]
+	m.mu.Unlock()
+	a.mu.RUnlock()
+
+	rows, held, _, e := readCheckedHistory(ctx, c, r, name)
 	if e != nil {
 		return
 	}
-	held, e := r.History(ctx, name, true)
-	if e == nil {
-		a.metrics.history(name, rows, len(held))
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if generation == m.generation[name] && a.cfg.Sources[name].To == store {
+		m.historyLocked(name, rows, len(held))
 	}
 }

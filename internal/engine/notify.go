@@ -49,6 +49,25 @@ func queueEvent(c *config.Config, name string, v event.Event) error {
 
 func (a *App) send(ctx context.Context, c *config.Config, v config.Integration, ev event.Event) error {
 	resolve := a.resolver(c)
+	// A custom resolver predates context-aware delivery. Only wait for its
+	// result while this delivery is live. The callback may finish later, but
+	// cannot dispatch the event or hold the worker open.
+	if a.opts.Resolve != nil && ctx.Done() != nil {
+		resolve = func(key config.Secret) ([]byte, error) {
+			type result struct {
+				data []byte
+				err  error
+			}
+			ready := make(chan result, 1)
+			go func() { data, err := a.opts.Resolve(key); ready <- result{data, err} }()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case r := <-ready:
+				return r.data, r.err
+			}
+		}
+	}
 	switch {
 	case v.Heartbeat != nil:
 		b, e := resolve(v.Heartbeat.URL)
@@ -133,29 +152,52 @@ func waitUntil(ctx context.Context, at time.Time) error {
 
 func waitRetry(ctx context.Context, c *config.Config, name string) error {
 	b, err := secret.File(retryPath(c, name), true)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
+	var deadline time.Time
+	if err == nil {
+		if deadline, err = time.Parse(time.RFC3339Nano, string(b)); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	at, err := time.Parse(time.RFC3339Nano, string(b))
-	if err != nil {
+	// The adapter-wide write can fail while the outbox rename succeeds.
+	// An older incident may sort ahead of that entry after promotion, so
+	// consider all reservations before dispatching anything on this adapter.
+	entries, err := os.ReadDir(filepath.Join(c.Runtime.State, "outbox", name))
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return waitUntil(ctx, at)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		_, at, err := queuedDeadline(entry.Name())
+		if err != nil {
+			return err
+		}
+		if at.After(deadline) {
+			deadline = at
+		}
+	}
+	return waitUntil(ctx, deadline)
+}
+
+func queuedDeadline(file string) (string, time.Time, error) {
+	base, stamp, marked := strings.Cut(strings.TrimSuffix(filepath.Base(file), ".json"), ".retry-")
+	if !marked {
+		return base, time.Time{}, nil
+	}
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	return base, at, err
 }
 
 func (a *App) sendQueued(ctx context.Context, c *config.Config, v config.Integration, name, file string, ev queuedEvent) (string, error) {
-	base, stamp, marked := strings.Cut(strings.TrimSuffix(filepath.Base(file), ".json"), ".retry-")
-	if marked {
-		at, err := time.Parse(time.RFC3339Nano, stamp)
-		if err != nil {
-			return file, err
-		}
-		if at.After(ev.RetryAt) {
-			ev.RetryAt = at
-		}
+	base, at, err := queuedDeadline(file)
+	if err != nil {
+		return file, err
+	}
+	if at.After(ev.RetryAt) {
+		ev.RetryAt = at
 	}
 	if err := waitUntil(ctx, ev.RetryAt); err != nil {
 		return file, err

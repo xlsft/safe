@@ -24,9 +24,16 @@ func TestRestoreChecksAllKeysBeforeWriting(t *testing.T) {
 		{"outside source", "new/", "other/key", repo.ErrCorrupt.Error(), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var writes []string
+			var writes, reads []string
 			c := stub(func(r *http.Request) *http.Response {
-				writes = append(writes, r.URL.Path)
+				switch r.Method {
+				case "PUT":
+					writes = append(writes, r.URL.Path)
+				case "GET":
+					reads = append(reads, r.URL.Path)
+				default:
+					t.Fatal(r.Method)
+				}
 				return s3test.Response(200, "")
 			})
 			c.Config.Prefix = tc.destination
@@ -38,8 +45,8 @@ func TestRestoreChecksAllKeysBeforeWriting(t *testing.T) {
 				}
 				return nil
 			})
-			if !slices.Equal(writes, tc.want) || (err == nil) != (tc.fail == "") || err != nil && !strings.Contains(err.Error(), tc.fail) {
-				t.Fatal(writes, err)
+			if !slices.Equal(writes, tc.want) || !slices.Equal(reads, tc.want) || (err == nil) != (tc.fail == "") || err != nil && !strings.Contains(err.Error(), tc.fail) {
+				t.Fatal(writes, reads, err)
 			}
 		})
 	}

@@ -190,7 +190,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		for k, s := range jobs {
 			t := ticks[k]
 			_, active := running[k]
-			if t == nil || !active && !t.Matches(s, c.Runtime.Timezone) {
+			if t == nil || !active && !t.Unconfirmed && !t.Matches(s, c.Runtime.Timezone) {
 				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
@@ -210,6 +210,11 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				}
 				delete(retryAt, k)
 			}
+			if !active && a.recoverManual(c, t) {
+				if e = t.Save(c); e != nil {
+					return e
+				}
+			}
 			// Recheck the specific candidate before its deadline and after
 			// external review. Never let a probe postpone the next backup.
 			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
@@ -222,7 +227,24 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			// lookup resolve it before testing the deadline.
 			// While a backup runs its final reply may arrive after the
 			// deadline. Judge the receipt's timestamp when that happens.
-			if !active && !resuming[k] && !t.Unconfirmed && t.ReviewRun == "" && a.expire(c, t, now) {
+			reconciling := resuming[k] || t.Unconfirmed
+			expired := false
+			if reconciling && !retryAt[k].IsZero() && !t.Alert {
+				// Once a lookup has failed, later intervals can still expire.
+				// Leave the original Due intact for the next receipt lookup.
+				later := *t
+				later.Missed = time.Time{}
+				if e = later.Advance(s, t.Due.In(loc)); e != nil {
+					return e
+				}
+				if a.expire(c, &later, now) {
+					t.Alert, t.Missed = true, later.Next
+					expired = true
+				}
+			} else if !active && !reconciling && t.ReviewRun == "" {
+				expired = a.expire(c, t, now)
+			}
+			if expired {
 				if e = t.Save(c); e != nil {
 					return e
 				}
@@ -238,11 +260,23 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			ready = append(ready, t)
 		}
+		// Count waiting time from eligibility. Retrying a probe must not
+		// put it ahead of jobs that were ready during its backoff.
+		eligible := func(t *schedule.Tick) time.Time {
+			if t.Due.IsZero() {
+				return reviewAt[t.Key]
+			}
+			if retryAt[t.Key].After(t.Due) {
+				return retryAt[t.Key]
+			}
+			return t.Due
+		}
 		sort.Slice(ready, func(i, j int) bool {
-			if ready[i].Due.Equal(ready[j].Due) {
+			left, right := eligible(ready[i]), eligible(ready[j])
+			if left.Equal(right) {
 				return ready[i].Key < ready[j].Key
 			}
-			return ready[i].Due.Before(ready[j].Due)
+			return left.Before(right)
 		})
 		// A queued verification must eventually drain earlier shared users.
 		waiting := map[string]bool{}
@@ -255,6 +289,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			use := scheduledStore(c, t.Key)
+			if t.Route.Store != "" || t.Route.Parent != "" {
+				use.name = t.Route.Store
+			}
 			if waiting[use.name] || use.conflicts(running) {
 				waiting[use.name] = true
 				continue
@@ -266,17 +303,23 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			running[k] = use
 			queued--
-			c := c
+			c := c.Clone()
+			source, available := t.Source(c)
 			wg.Go(func() {
 				var err error
 				var snap repo.Snapshot
 				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					if review {
-						snap, err = a.Probe(ctx, name, id)
-					} else if unconfirmed {
-						snap, err = a.ResolveOccurrence(ctx, name, id)
-					} else {
-						snap, err = a.run(ctx, name, id)
+					current := c.Sources[name]
+					switch {
+					case !available:
+						err = ErrUnconfirmed
+					case unconfirmed:
+						snap, err = a.resolveOccurrence(ctx, c, name, id, source)
+					case review || source.To != current.To || source.Parent != current.Parent:
+						// Never start a capture with an obsolete destination.
+						snap, err = a.probe(ctx, c, name, id, source)
+					default:
+						snap, err = a.executePlan(ctx, c, name, id, nil)
 					}
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)
@@ -294,6 +337,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			return nil
 		case <-beat.C:
 		case res := <-results:
+			res.err = publicationResult(res.err)
 			delete(running, res.k)
 			t := ticks[res.k]
 			s, ok := jobs[res.k]
@@ -334,6 +378,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				retryAt[res.k] = time.Now().Add(time.Second)
 				continue
 			}
+			// Preserve the journaled occurrence and original schedule anchor
+			// while the receiver is unreachable. Never retry hooks in this loop.
+			if errors.Is(res.err, ErrParentOffline) {
+				retryAt[res.k] = time.Now().Add(30 * time.Second)
+				continue
+			}
 			anchor := time.Now().In(loc)
 			if (resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
 				// Coalesce only intervals that were already due at publication.
@@ -356,14 +406,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				if t.Missed.IsZero() {
 					t.Missed = t.Due
 				}
-			} else {
+			} else if !res.snap.Completed.Before(t.Missed) {
+				// An older receipt cannot close a later missed interval.
 				a.recoverTick(c, t, res.snap.Completed)
-			}
-			// Preserve the journaled occurrence and original schedule anchor
-			// while the receiver is unreachable. Never retry hooks in this loop.
-			if errors.Is(res.err, ErrParentOffline) {
-				retryAt[res.k] = time.Now().Add(30 * time.Second)
-				continue
 			}
 			delete(retryAt, res.k)
 			if e = t.Advance(s, anchor); e != nil {
@@ -397,7 +442,7 @@ func (a *App) reviewResult(c *config.Config, t *schedule.Tick, snap repo.Snapsho
 	if t.Next.After(now) && t.Next.Before(next) {
 		next = t.Next
 	}
-	if deadline := t.Missed.Add(timeout).Add(time.Nanosecond); !t.Alert && deadline.Before(next) {
+	if deadline := t.AlertDue().Add(timeout).Add(time.Nanosecond); !t.Alert && deadline.Before(next) {
 		return deadline
 	}
 	return next
@@ -418,11 +463,7 @@ func (a *App) expire(c *config.Config, t *schedule.Tick, at time.Time) bool {
 		return false
 	}
 	timeout, _ := time.ParseDuration(c.Sources[name].Limits.Timeout)
-	due := t.Missed
-	if due.IsZero() {
-		due = t.Next
-	}
-	if !at.After(due.Add(timeout)) {
+	if !at.After(t.AlertDue().Add(timeout)) {
 		return false
 	}
 	a.emit(event.Event{Source: name, Kind: "expired"})

@@ -86,9 +86,19 @@ func TestRestoreMultipart(t *testing.T) {
 			if mode == "single" {
 				expires = "0"
 			}
+			n := (8 << 20) + 1
+			if mode == "single" {
+				n = 3
+			}
 			aborted := false
 			completed := false
 			c := stub(func(r *http.Request) *http.Response {
+				if r.Method == "GET" {
+					if !completed {
+						t.Fatal("verification before completion")
+					}
+					return s3test.Response(200, strings.Repeat("\x00", n))
+				}
 				q := r.URL.Query()
 				if q.Has("uploads") || mode == "single" {
 					if r.Header.Get("Expires") != expires || r.Header.Get("X-Amz-Website-Redirect-Location") != "/new-page" {
@@ -122,10 +132,6 @@ func TestRestoreMultipart(t *testing.T) {
 					return s3test.Response(200, "<CompleteMultipartUploadResult><ETag>final</ETag></CompleteMultipartUploadResult>")
 				}
 			})
-			n := (8 << 20) + 1
-			if mode == "single" {
-				n = 3
-			}
 			entry := repo.Entry{Kind: "object", Path: []byte("prefix/key"), Size: int64(n), Headers: map[string]string{"type": "text/plain", "expires": expires, "redirect": "/new-page"}}
 			if mode == "short" {
 				n = 2

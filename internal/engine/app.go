@@ -277,9 +277,12 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 	if e != nil {
 		return nil, e
 	}
-	rows, e := r.History(ctx, "", held)
+	rows, holds, _, e := readCheckedHistory(ctx, c, r, "")
 	if e != nil {
 		return nil, e
+	}
+	if held {
+		rows = holds
 	}
 	counts := map[string]int{}
 	for i, v := range rows {
@@ -293,7 +296,10 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 	return rows, nil
 }
 func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.Snapshot, error) {
-	c := a.Config()
+	return a.lookup(ctx, a.Config(), store, ref)
+}
+
+func (a *App) lookup(ctx context.Context, c *config.Config, store, ref string) (*repo.Repo, repo.Snapshot, error) {
 	var s repo.Snapshot
 	var src string
 	var tags int
@@ -322,7 +328,11 @@ func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.S
 	if src == "" || len(ref) == 64 {
 		s, e = r.ResolveID(ctx, src, ref)
 	} else {
-		s, e = r.Resolve(ctx, src, ref, tags)
+		rows, _, _, err := readCheckedHistory(ctx, c, r, src)
+		if err != nil {
+			return r, s, err
+		}
+		s, e = r.ResolveFrom(ctx, rows, ref, tags)
 	}
 	return r, s, e
 }
@@ -331,12 +341,12 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if _, ok := cfg.Stores[store]; !ok {
 		return errors.New("unknown store")
 	}
-	release, e := local.Lock(cfg.Runtime.State, "store-"+store, false)
+	release, e := lockStore(cfg, store, false)
 	if e != nil {
 		return e
 	}
 	defer release()
-	r, s, e := a.Lookup(ctx, store, ref)
+	r, s, e := a.lookup(ctx, cfg, store, ref)
 	if e != nil {
 		return e
 	}
@@ -369,6 +379,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if e = b.Walk(ctx, "", func(string, time.Time) error { return errors.New("destination is not empty") }); e != nil {
 		return e
 	}
+	b.Wait = a.wait(nil)
 	return b.RestoreSnapshot(ctx, s.Prefix, func(visit func(repo.Entry, io.Reader) error) error {
 		return r.Each(ctx, s, visit)
 	})

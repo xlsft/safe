@@ -20,7 +20,16 @@ func (r *Repo) record(s Snapshot, kind string) string {
 	return r.scope(s.Source) + kind + "/" + r.mac("source", []byte(s.Source)) + "/" + s.Run
 }
 func (r *Repo) recordExists(ctx context.Context, s Snapshot, kind string) (bool, error) {
-	e := r.Storage.Head(ctx, r.record(s, kind))
+	var e error
+	if kind == "rejected" {
+		var id []byte
+		id, e = r.get(ctx, r.record(s, kind), 256)
+		if e == nil && string(id) != s.ID {
+			return false, ErrCorrupt
+		}
+	} else {
+		e = r.Storage.Head(ctx, r.record(s, kind))
+	}
 	if errors.Is(e, ErrMissing) {
 		return false, nil
 	}
@@ -32,6 +41,16 @@ func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapsho
 
 // ObserveHistory also reports authenticated receipts hidden by later decisions.
 func (r *Repo) ObserveHistory(ctx context.Context, source string, held bool, observe func(Snapshot)) ([]Snapshot, error) {
+	return r.history(ctx, source, held, observe, nil)
+}
+
+// ObserveHolds reports decisions even when the corresponding commit is missing
+// from LIST. The caller can then reject inconsistent inventories before pruning.
+func (r *Repo) ObserveHolds(ctx context.Context, source string, observe func(Snapshot), decision func(Snapshot, string) error) ([]Snapshot, error) {
+	return r.history(ctx, source, true, observe, decision)
+}
+
+func (r *Repo) history(ctx context.Context, source string, held bool, observe func(Snapshot), decision func(Snapshot, string) error) ([]Snapshot, error) {
 	var rows []Snapshot
 	kind := "commits"
 	if held {
@@ -61,6 +80,9 @@ func (r *Repo) ObserveHistory(ctx context.Context, source string, held bool, obs
 		if held {
 			for _, state := range []string{"commits", "rejected"} {
 				yes, e := r.recordExists(ctx, s, state)
+				if yes && decision != nil {
+					return decision(s, state)
+				}
 				if e != nil || yes {
 					return e
 				}
@@ -89,6 +111,11 @@ func (r *Repo) Resolve(ctx context.Context, source, key string, tags int) (Snaps
 	if e != nil {
 		return Snapshot{}, e
 	}
+	return r.ResolveFrom(ctx, rows, key, tags)
+}
+
+// ResolveFrom selects from one source's checked, ordered commits without a second LIST.
+func (r *Repo) ResolveFrom(ctx context.Context, rows []Snapshot, key string, tags int) (Snapshot, error) {
 	for i, s := range rows {
 		if key == s.ID || key == "latest" && i == 0 || s.Tag != "" && key == s.Tag && (tags == 0 || i < tags) {
 			return s, r.ValidateRoot(ctx, s)
@@ -195,6 +222,11 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 			}
 		}
 	}
+	// Deadlines and interval coalescing use the receipt time. Both payload
+	// verification and tag reservation must finish before we stamp it.
+	if s.Completed.IsZero() {
+		s.Completed = time.Now().UTC()
+	}
 	b, e := json.Marshal(s)
 	if e != nil {
 		return s, e
@@ -202,25 +234,26 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 	return s, r.putObject(ctx, r.record(s, kind), b, true)
 }
 func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
-	return r.ReviewGuarded(ctx, source, id, approve, nil)
-}
-
-// ReviewGuarded verifies under the caller's exclusive store lock. The optional
-// guard pins the active plan only for the final decision, after payload reads.
-func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve bool, guard func(Snapshot) (func(), error)) error {
 	rows, e := r.History(ctx, source, true)
 	if e != nil {
 		return e
 	}
+	approved, e := r.History(ctx, source, false)
+	if e != nil {
+		return e
+	}
+	_, e = r.ReviewGuarded(ctx, approved, rows, id, approve, nil)
+	return e
+}
+
+// ReviewGuarded uses the inventory checked under the exclusive store lock.
+// The guard pins the active plan for the final decision, after payload reads.
+func (r *Repo) ReviewGuarded(ctx context.Context, approved, rows []Snapshot, id string, approve bool, guard func(Snapshot) (func(), error)) (Snapshot, error) {
 	for _, s := range rows {
 		if s.ID != id {
 			continue
 		}
 		if approve {
-			approved, e := r.History(ctx, source, false)
-			if e != nil {
-				return e
-			}
 			check := []Snapshot{s}
 			var baseline string
 			if len(approved) > 0 {
@@ -228,27 +261,30 @@ func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve boo
 				check = append(check, approved[0])
 			}
 			if baseline != s.Baseline {
-				return errors.New("approval baseline changed")
+				return Snapshot{}, errors.New("approval baseline changed")
 			}
-			if e = r.CheckMany(ctx, check, 0, 1); e != nil {
-				return e
+			// Older versions could hold an incomplete tree before checking mounts.
+			if e := r.checkMountBaseline(ctx, s, approved); e != nil {
+				return Snapshot{}, e
+			}
+			if e := r.CheckMany(ctx, check, 0, 1); e != nil {
+				return Snapshot{}, e
 			}
 		}
 		if guard != nil {
 			release, err := guard(s)
 			if err != nil {
-				return err
+				return Snapshot{}, err
 			}
 			defer release()
 		}
 		if !approve {
-			return r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
+			return s, r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
 		}
-		s.Completed = time.Now().UTC()
-		_, e = r.publish(ctx, s, "")
-		return e
+		s.Completed = time.Time{} // Approval publishes a new receipt for the same root.
+		return r.publish(ctx, s, "")
 	}
-	return ErrMissing
+	return Snapshot{}, ErrMissing
 }
 
 // The server root carries restore metadata even when no path was selected.
@@ -267,6 +303,9 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 
 // GuardAgainst uses the exact baseline checked before capture.
 func (r *Repo) GuardAgainst(ctx context.Context, s Snapshot, c config.Source, rows []Snapshot) (string, error) {
+	if err := r.checkMountBaseline(ctx, s, rows); err != nil {
+		return "", err
+	}
 	if s.Count == 0 {
 		return "empty", nil
 	}
@@ -291,11 +330,6 @@ func (r *Repo) GuardAgainst(ctx context.Context, s Snapshot, c config.Source, ro
 	prev := rows[0]
 	if prev.Selection != s.Selection {
 		return "selection_changed", nil
-	}
-	if s.Kind == "server" && prev.Kind == "server" {
-		if err := r.requirePreviousMounts(ctx, prev, s); err != nil {
-			return "", err
-		}
 	}
 	if c.Guard.MaxDeletion == "" || prev.Count == 0 {
 		return "", nil

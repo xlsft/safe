@@ -15,11 +15,18 @@ import (
 // has no receipt. A failed read is not evidence that publication failed.
 func (a *App) Probe(ctx context.Context, name, run string) (repo.Snapshot, error) {
 	c := a.Config()
-	s, ok := c.Sources[name]
-	if !ok || !runID.MatchString(run) {
+	return a.probe(ctx, c, name, run, c.Sources[name])
+}
+
+func (a *App) probe(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
+	if _, ok := c.Sources[name]; !ok || !runID.MatchString(run) {
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	snap, err := a.lookupReceipt(ctx, c, name, run, s)
+	return probeResult(run, snap, err)
+}
+
+func probeResult(run string, snap repo.Snapshot, err error) (repo.Snapshot, error) {
 	switch {
 	case err == nil, errors.Is(err, ErrHeld):
 		if snap.Run != run {
@@ -35,10 +42,15 @@ func (a *App) Probe(ctx context.Context, name, run string) (repo.Snapshot, error
 // ResolveOccurrence reports the first terminal outcome after ErrUnconfirmed.
 // Ordinary replays and review checks use Probe, which never emits events.
 func (a *App) ResolveOccurrence(ctx context.Context, name, run string) (repo.Snapshot, error) {
+	c := a.Config()
+	return a.resolveOccurrence(ctx, c, name, run, c.Sources[name])
+}
+
+func (a *App) resolveOccurrence(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
 	start := time.Now()
-	snap, err := a.Probe(ctx, name, run)
+	snap, err := a.probe(ctx, c, name, run, s)
 	if !errors.Is(err, ErrUnconfirmed) {
-		a.terminal(name, a.Config().Sources[name].To, run, snap, err, start)
+		a.terminal(ctx, name, s.To, run, snap, err, start)
 	}
 	return snap, err
 }
@@ -61,7 +73,7 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		q.Probe = true
 		return a.opts.Forward(ctx, q, nil)
 	}
-	unlock, err := state.Lock(c.Runtime.State, "store-"+s.To, false)
+	unlock, err := lockStore(c, s.To, false)
 	if err != nil {
 		return repo.Snapshot{}, err
 	}
@@ -76,12 +88,51 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		// A missing store descriptor must not be interpreted as a missing run.
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
-	snap, err := r.Outcome(ctx, name, run)
+	rows, held, pins, err := checkedHistory(ctx, c, r, name)
+	if err != nil {
+		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, err)
+	}
+	snap, err := pins.outcome(ctx, c, r, name, run)
 	if err == nil && snap.Reason != "" {
 		return snap, ErrHeld
 	}
 	if err == nil || errors.Is(err, repo.ErrRejected) || errors.Is(err, repo.ErrRetired) {
-		a.refreshSource(ctx, r, name)
+		a.metrics.history(name, rows, len(held))
 	}
 	return snap, err
+}
+
+// A direct GET may see a publication that LIST still omits. Preserve the
+// authenticated receipt, but wait for consistent history before confirming it.
+func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo, name, run string) (repo.Snapshot, error) {
+	s, err := r.Outcome(ctx, name, run)
+	seen := p.commits
+	if s.Reason != "" {
+		seen = p.holds
+	}
+	if s.ID != "" && !seen[s.ID] {
+		p.observe(s)
+		if errors.Is(err, repo.ErrRejected) {
+			p.reject(s)
+		}
+		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, p.save(c))
+	}
+	return s, err
+}
+
+// ResolveCommand probes the offer saved before the first hook. The source
+// may have been renamed, removed or redirected since that admission.
+func ResolveCommand(ctx context.Context, a *App, q Offer) error {
+	start := time.Now()
+	if a.opts.Forward == nil || a.acquireWorker(ctx) != nil {
+		return ErrUnconfirmed
+	}
+	q.Probe = true
+	snap, err := a.opts.Forward(ctx, q, nil)
+	<-a.available
+	snap, err = probeResult(q.Run, snap, err)
+	if !errors.Is(err, ErrUnconfirmed) {
+		a.terminal(ctx, q.Source, "", q.Run, snap, err, start)
+	}
+	return err
 }

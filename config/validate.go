@@ -118,6 +118,11 @@ func (c *Config) Validate() error {
 	}
 	now := time.Now()
 	for k, st := range c.Stores {
+		switch st.Repository.Block {
+		case "1MiB", "2MiB", "4MiB", "8MiB", "16MiB", "32MiB", "64MiB":
+		default:
+			return fmt.Errorf("stores.%s.repository.block: unsupported block size", k)
+		}
 		if st.Verify != nil {
 			if _, e := st.Verify.Schedule.Next(now); e != nil {
 				return fmt.Errorf("stores.%s.verify.schedule: %w", k, e)
@@ -162,6 +167,9 @@ func (c *Config) Validate() error {
 			return f("limits", "invalid duration or size")
 		}
 		if s.Server != nil {
+			if s.S3 != nil {
+				return f("s3", "cannot combine server and s3 inputs")
+			}
 			v := s.Server
 			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
 				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {

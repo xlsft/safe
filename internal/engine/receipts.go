@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,9 +26,13 @@ type receiptPin struct {
 	Through        time.Time
 	Count          uint64
 	Sum            [sha256.Size]byte
+	// Old checkpoints did not cover rejections. Start tracking decisions
+	// only after validating the original commit and hold digest.
+	Rejected   time.Time         `json:",omitzero"`
+	Rejections [sha256.Size]byte `json:",omitzero"`
 }
 
-func (p *receiptPin) add(s repo.Snapshot) {
+func (p *receiptPin) add(s repo.Snapshot) [sha256.Size]byte {
 	p.Source = s.Source
 	if s.Completed.After(p.Through) || s.Completed.Equal(p.Through) && s.ID > p.Latest {
 		p.Through, p.Latest = s.Completed.UTC(), s.ID
@@ -39,17 +44,71 @@ func (p *receiptPin) add(s repo.Snapshot) {
 		p.Sum[i] ^= b
 	}
 	p.Count++
+	return sum
+}
+
+func (p *receiptPin) reject(s repo.Snapshot) {
+	if s.Completed.After(p.Rejected) {
+		p.Rejected = s.Completed.UTC()
+	}
+	for i, b := range sha256.Sum256([]byte(s.ID)) {
+		p.Rejections[i] ^= b
+	}
 }
 
 type receiptScan struct {
 	previous receiptPin // durable before this operation
 	known    receiptPin // observed through the previous cutoff
 	current  receiptPin // all observed receipts
+	evidence []receiptEvidence
+}
+
+type receiptEvidence struct {
+	completed time.Time
+	sum       [sha256.Size]byte
+	rejected  string
+}
+
+// A first import can miss a range of old receipts. Try each chronological
+// window of the excess length, undoing its contribution to both digests.
+// Only an exact reconstruction of the durable pin permits expansion.
+func (s *receiptScan) includesPrevious() bool {
+	old, known := s.previous, s.known
+	if known.Count <= old.Count {
+		return known == old
+	}
+	slices.SortFunc(s.evidence, func(a, b receiptEvidence) int {
+		return a.completed.Compare(b.completed)
+	})
+	excess := int(known.Count - old.Count)
+	known.Count = old.Count
+	toggle := func(row receiptEvidence) {
+		for i, b := range row.sum {
+			known.Sum[i] ^= b
+		}
+		if row.rejected != "" {
+			for i, b := range sha256.Sum256([]byte(row.rejected)) {
+				known.Rejections[i] ^= b
+			}
+		}
+	}
+	for i, row := range s.evidence {
+		toggle(row)
+		if i >= excess {
+			toggle(s.evidence[i-excess])
+		}
+		if i+1 >= excess && known == old {
+			return true
+		}
+	}
+	return false
 }
 
 type receiptPins struct {
 	base    string
 	sources map[string]*receiptScan
+	commits map[string]bool
+	holds   map[string]bool
 }
 
 func (p receiptPins) path(source string) string {
@@ -66,7 +125,16 @@ func (p receiptPins) observe(s repo.Snapshot) {
 	// A publication may have reached the repository just before a crash.
 	// Newer rows must never compensate for a missing older receipt.
 	if scan.previous.Count != 0 && !s.Completed.After(scan.previous.Through) {
-		scan.known.add(s)
+		sum := scan.known.add(s)
+		scan.evidence = append(scan.evidence, receiptEvidence{completed: s.Completed, sum: sum})
+	}
+}
+
+func (p receiptPins) reject(s repo.Snapshot) {
+	scan := p.sources[s.Source]
+	scan.current.reject(s)
+	if !s.Completed.After(scan.previous.Rejected) {
+		scan.known.reject(s)
 	}
 }
 
@@ -91,14 +159,18 @@ func (p receiptPins) save(c *config.Config) error {
 }
 
 func (p receiptPins) load(c *config.Config, source string) error {
-	if err := prepareVerification(p.base); err != nil {
-		return err
+	dir := filepath.Dir(verificationBase(p.base))
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("expected private verification directory")
 	}
 	paths := []string{p.path(source)}
 	if source == "" {
 		// Enumerate pins independently of remote rows. A source may have
 		// disappeared entirely, even after removal from the current plan.
-		dir := filepath.Dir(verificationBase(p.base))
 		files, err := os.ReadDir(dir)
 		if err != nil {
 			return err
@@ -132,24 +204,55 @@ func (p receiptPins) load(c *config.Config, source string) error {
 
 // Call under the store lock (or the source writer lock for one source).
 func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+	rows, held, pins, err = readCheckedHistory(ctx, c, r, source)
+	if err == nil {
+		err = prepareVerification(pins.base)
+	}
+	if err == nil {
+		err = pins.save(c)
+	}
+	return
+}
+
+// Readers check existing pins without claiming a writer lock or creating state.
+func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
 	pins = receiptPins{
 		base:    filepath.Join(c.Runtime.State, fmt.Sprintf("receipts-%x-", sha256.Sum256([]byte(r.ID)))),
 		sources: make(map[string]*receiptScan),
+		commits: make(map[string]bool),
+		holds:   make(map[string]bool),
 	}
 	if err = pins.load(c, source); err != nil {
 		return
 	}
-	if rows, err = r.ObserveHistory(ctx, source, false, pins.observe); err != nil {
+	if rows, err = r.ObserveHistory(ctx, source, false, func(s repo.Snapshot) {
+		pins.commits[s.ID] = true
+		pins.observe(s)
+	}); err != nil {
 		return
 	}
-	if held, err = r.ObserveHistory(ctx, source, true, pins.observe); err != nil {
+	if held, err = r.ObserveHolds(ctx, source, func(s repo.Snapshot) {
+		pins.holds[s.ID] = true
+		pins.observe(s)
+	}, func(s repo.Snapshot, state string) error {
+		if state == "rejected" {
+			pins.reject(s)
+			scan := pins.sources[s.Source]
+			if !s.Completed.After(scan.previous.Rejected) && len(scan.evidence) > 0 {
+				scan.evidence[len(scan.evidence)-1].rejected = s.ID
+			}
+		}
+		if state == "commits" && !pins.commits[s.ID] {
+			return fmt.Errorf("approval missing from inventory for %q: %w", s.Source, repo.ErrCorrupt)
+		}
+		return nil
+	}); err != nil {
 		return
 	}
 	for name, scan := range pins.sources {
-		if scan.known != scan.previous {
+		if !scan.includesPrevious() {
 			return nil, nil, pins, fmt.Errorf("missing or changed snapshot receipt for %q (last recorded ID %s): %w", name, scan.previous.Latest, repo.ErrCorrupt)
 		}
 	}
-	err = pins.save(c)
 	return
 }

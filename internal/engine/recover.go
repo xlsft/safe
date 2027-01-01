@@ -68,6 +68,9 @@ func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) err
 	if v.Stores[store] != r.ID {
 		return errors.New("store identity mismatch")
 	}
+	if e = ctx.Err(); e != nil {
+		return e
+	}
 	if e = os.Mkdir(dest, 0700); e != nil {
 		return e
 	}
@@ -81,19 +84,14 @@ func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) err
 	}
 	if v.Entries != nil {
 		keys := secret.Chain{File: filepath.Join(dest, "keychain.age"), Key: filepath.Join(dest, "private", "safe.agekey")}
-		if e = keys.Init(); e != nil {
+		if e = keys.InitWithEntries(ctx, v.Entries); e != nil {
 			return e
-		}
-		for k, data := range v.Entries {
-			if e = keys.Put(k, data); e != nil {
-				return e
-			}
 		}
 	}
 	if _, e = config.Load(filepath.Join(dest, "safe.yaml")); e != nil {
 		return fmt.Errorf("review recovered settings: %w", e)
 	}
-	return nil
+	return ctx.Err()
 }
 
 // Inventory is for offline review only. Do not resurrect expired sessions,

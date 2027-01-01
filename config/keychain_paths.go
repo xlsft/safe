@@ -42,7 +42,8 @@ func (r Runtime) CheckKeychain(file, identity string) error {
 	if file == identity || key == bundle || os.SameFile(keyInfo, bundleInfo) {
 		return unsafe
 	}
-	for _, dir := range []string{r.State, r.Cache} {
+	roots := [2]string{r.State, r.Cache}
+	for i, dir := range roots {
 		if dir == "" {
 			continue
 		}
@@ -50,18 +51,31 @@ func (r Runtime) CheckKeychain(file, identity string) error {
 		if err != nil {
 			return fmt.Errorf("runtime: %w", err)
 		}
-		if Inside(identity, dir) || Inside(key, root) {
+		if Inside(identity, dir) || insidePhysical(key, root) {
 			return unsafe
 		}
-		// A differently cased path or a bind mount can alias the same directory.
-		if info, err := os.Stat(root); err == nil {
-			for p := filepath.Dir(key); p != filepath.Dir(p); p = filepath.Dir(p) {
-				parent, _ := os.Stat(p)
-				if os.SameFile(parent, info) {
-					return unsafe
-				}
+		roots[i] = root
+	}
+	state, cache := roots[0], roots[1]
+	if state != "" && cache != "" && (insidePhysical(state, cache) || insidePhysical(cache, state)) {
+		return errors.New("runtime: overlapping state and cache")
+	}
+	return nil
+}
+
+// Compare resolved paths, including missing suffixes. A differently cased
+// path or a bind mount can also alias an existing directory.
+func insidePhysical(path, root string) bool {
+	if Inside(path, root) {
+		return true
+	}
+	if info, err := os.Stat(root); err == nil {
+		for p := path; p != filepath.Dir(p); p = filepath.Dir(p) {
+			parent, _ := os.Stat(p)
+			if os.SameFile(parent, info) {
+				return true
 			}
 		}
 	}
-	return nil
+	return false
 }

@@ -42,7 +42,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if !ok {
 		return errors.New("unknown store")
 	}
-	release, e := local.Lock(c.Runtime.State, "store-"+name, true)
+	release, e := lockStore(c, name, true)
 	if e != nil {
 		return e
 	}
@@ -69,10 +69,11 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	}()
 	// Revoke approval before touching the cursor. A transient read error
 	// can leave the old success intact, and it may be unsafe to chmod it.
+	const pending = "pending"
 	marker := verificationBase(path) + ".failed"
-	hasMarker, markerErr := verificationFallback(c, path, marker)
-	if markerErr == nil && !hasMarker {
-		markerErr = local.Write(c, marker, []byte(`{"ID":"pending"}`), true)
+	markerID, markerErr := verificationFallback(c, path, marker)
+	if markerErr == nil && markerID == "" {
+		markerErr = local.Write(c, marker, []byte(`{"ID":"`+pending+`"}`), true)
 	}
 	state, previous, e := readCursor(c, path, parts == 1)
 	if e != nil {
@@ -92,7 +93,15 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		return markerErr
 	}
-	state.Failed = state.Failed || hasMarker
+	// Before v0.3.2 the marker was the previous cursor. Carry its binding
+	// into the replacement before removing the only surviving copy.
+	if markerID != "" && markerID != pending {
+		if state.ID != "" && state.ID != markerID {
+			return errors.New("conflicting verification repository IDs")
+		}
+		state.ID = markerID
+	}
+	state.Failed = state.Failed || markerID != ""
 	failed = state.Failed
 	// A full check never resumes inline rows. Do not re-encode an older
 	// inventory merely to set the failure flag: it may exceed today's budget.
@@ -179,7 +188,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if !ok {
 		return nil, errors.New("unknown store")
 	}
-	release, e := local.Lock(c.Runtime.State, "store-"+name, true)
+	release, e := lockStore(c, name, true)
 	if e != nil {
 		return nil, e
 	}
@@ -213,10 +222,11 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		return nil, errors.New("repository changed since verification")
 	}
 	var rows []repo.Snapshot
+	var pins receiptPins
 	if apply {
-		rows, _, _, e = checkedHistory(ctx, c, r, "")
+		rows, _, pins, e = checkedHistory(ctx, c, r, "")
 	} else {
-		rows, e = r.History(ctx, "", false)
+		rows, _, _, e = readCheckedHistory(ctx, c, r, "")
 	}
 	if e != nil {
 		return nil, e
@@ -257,7 +267,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 			return expired, e
 		}
 	}
-	e = r.Collect(ctx, live, 24*time.Hour)
+	e = r.CollectVerified(ctx, live, 24*time.Hour, pins.commits)
 	if errors.Is(e, repo.ErrInventoryChanged) {
 		// Even if the next listing agrees again, require a fresh verification.
 		// The cursor may have been replaced above when carrying coverage forward.

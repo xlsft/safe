@@ -17,11 +17,13 @@ import (
 // mounted filesystems selected for capture, including the backing mount
 // when the source is a subdirectory on a separate disk.
 func mountPaths(root string, v config.Server, table map[string]bool) [][]byte {
-	var names [][]byte
+	names, _ := mountLayout(root, v, table)
+	return names
+}
+
+// Skipped boundaries affect the walk but must never enter the manifest.
+func mountLayout(root string, v config.Server, table map[string]bool) (names, skipped [][]byte) {
 	for p, skip := range table {
-		if skip {
-			continue
-		}
 		if p != root && config.Inside(root, p) {
 			// Record only the depth of a covering mount, never an absolute host path.
 			up, _ := filepath.Rel(root, p)
@@ -39,12 +41,18 @@ func mountPaths(root string, v config.Server, table map[string]bool) [][]byte {
 				break
 			}
 		}
-		if !masked {
+		if masked {
+			continue
+		}
+		if skip {
+			skipped = append(skipped, []byte(name))
+		} else {
 			names = append(names, []byte(name))
 		}
 	}
 	slices.SortFunc(names, bytes.Compare)
-	return names
+	slices.SortFunc(skipped, bytes.Compare)
+	return names, skipped
 }
 
 func sameMounts(old, next [][]byte) bool { return slices.EqualFunc(old, next, bytes.Equal) }

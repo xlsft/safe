@@ -21,6 +21,7 @@ import (
 )
 
 type Request struct {
+	Skip                                                      []string `json:",omitempty"`
 	Result                                                    string
 	Action, Name, Device, Source, Selector, Token, Role, Path string
 	Allow                                                     []string
@@ -136,7 +137,7 @@ func (h *hub) poll(m Member, q Request) (Reply, error) {
 	// Persist delivery before replying. A redelivery after restart renews
 	// the same occurrence. Idle polls need no registry write.
 	for source := range h.data.Jobs {
-		if !strings.HasPrefix(source, m.Name+"/") || h.data.job(source).Result != "" {
+		if !strings.HasPrefix(source, m.Name+"/") || h.data.job(source).Result != "" || slices.Contains(q.Skip, h.data.Jobs[source].ID) {
 			continue
 		}
 		var out Reply
@@ -287,6 +288,18 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 				return out, e
 			}
 			defer x.Close()
+			// A stalled client can block Write even after membership is revoked.
+			// Finish the callback before net/http reuses the response writer.
+			done := make(chan struct{})
+			stop := context.AfterFunc(ctx, func() {
+				defer close(done)
+				http.NewResponseController(w).SetWriteDeadline(time.Now())
+			})
+			defer func() {
+				if !stop() {
+					<-done
+				}
+			}()
 			w.Header().Set("Content-Length", fmt.Sprint(x.Size))
 			w.Header().Set("Content-Type", "application/x-tar")
 			w.WriteHeader(200)

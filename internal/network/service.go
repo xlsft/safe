@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/xlsft/safe/config"
@@ -98,32 +99,102 @@ type commandKey struct{}
 // receipt lookup. A terminal record permits only an acknowledgement.
 type command struct {
 	Source, ID, Result string
+	Offer              *engine.Offer `json:",omitempty"`
+}
+
+// Keep the active command at the top level for pre-upgrade journals.
+// Pending admissions may be probed but must never start another capture.
+type commandJournal struct {
+	command
+	Pending []command `json:",omitempty"`
+}
+
+func (h *hub) resume(ctx context.Context, cfg *config.Config, journal *commandJournal) ([]string, error) {
+	if journal.Result != "" {
+		return nil, nil
+	}
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var skip []string
+	for i, job := range append([]command{journal.command}, journal.Pending...) {
+		var err error
+		switch {
+		case job.Offer != nil:
+			err = engine.ResolveCommand(bounded, h.app, *job.Offer)
+		case cfg.Sources[job.Source].Parent != "":
+			// A legacy admission has no saved offer.
+			_, err = h.app.ResolveOccurrence(bounded, job.Source, job.ID)
+			if errors.Is(err, engine.ErrParentOffline) {
+				return nil, err
+			}
+		default:
+			err = engine.ErrUnconfirmed
+		}
+		if !errors.Is(err, engine.ErrUnconfirmed) {
+			if i != 0 {
+				journal.Pending[i-1], journal.command = journal.command, job
+			}
+			return nil, err
+		}
+		skip = append(skip, job.ID)
+	}
+	return skip, engine.ErrUnconfirmed
 }
 
 func (h *hub) step(ctx context.Context, c *Client) error {
 	cfg := h.app.Config()
 	path := filepath.Join(dir(cfg), "command.json")
-	var job command
+	ctx, publish := engine.DeferCommandResult(ctx)
+	var job commandJournal
 	save := func() error {
 		data, _ := json.Marshal(job)
 		return state.Write(cfg, path, data, false)
 	}
 	data, e := secret.File(path, true)
-	switch {
-	case os.IsNotExist(e):
+	var skip []string
+	if e == nil {
+		if json.Unmarshal(data, &job) != nil {
+			return errors.New("invalid network command journal")
+		}
+		for _, j := range append([]command{job.command}, job.Pending...) {
+			if j.ID == "" || j.Source == "" || j.Offer != nil && (j.Offer.Run != j.ID || j.Offer.Source != j.Source) {
+				return errors.New("invalid network command journal")
+			}
+		}
+		skip, e = h.resume(ctx, cfg, &job)
+		if len(skip) == 0 && errors.Is(e, engine.ErrUnconfirmed) {
+			return e
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	if job.ID == "" || len(skip) > 0 {
 		started := time.Now()
 		bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
-		reply, err := c.Do(bounded, Request{Action: "poll"}, nil)
+		reply, err := c.Do(bounded, Request{Action: "poll", Skip: skip}, nil)
 		cancel()
-		if err != nil || reply.ID == "" {
+		if err != nil {
 			return err
 		}
-		job = command{Source: reply.Path, ID: reply.ID}
+		if reply.ID == "" && len(skip) == 0 {
+			return nil
+		}
+		if reply.ID == "" || slices.Contains(skip, reply.ID) {
+			// Older receivers may redeliver a command despite the skip list.
+			return engine.ErrUnconfirmed
+		}
+		if len(skip) > 0 {
+			job.Pending = append(job.Pending, job.command)
+		}
+		job.command = command{Source: reply.Path, ID: reply.ID}
 		if cfg.Sources[job.Source].Parent == "" {
 			job.Result = "failed"
 		} else {
 			// Count transport and worker waits against the lease without clock sync.
-			run := context.WithValue(ctx, commandKey{}, save)
+			run := context.WithValue(ctx, commandKey{}, func(q engine.Offer) error {
+				job.Offer = &q
+				return save()
+			})
 			if reply.Lease > 0 {
 				var stop context.CancelFunc
 				run, stop = context.WithDeadline(run, started.Add(reply.Lease))
@@ -137,15 +208,6 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 				return e
 			}
 		}
-	case e != nil:
-		return e
-	case json.Unmarshal(data, &job) != nil || job.ID == "" || job.Source == "":
-		return errors.New("invalid network command journal")
-	case job.Result == "":
-		_, e = h.app.ResolveOccurrence(ctx, job.Source, job.ID)
-		if errors.Is(e, engine.ErrUnconfirmed) {
-			return e
-		}
 	}
 	if job.Result == "" {
 		job.Result = "failed"
@@ -158,11 +220,16 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 	if e = save(); e != nil {
 		return e
 	}
+	publish()
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_, e = c.Do(bounded, Request{Action: "poll", Source: job.Source, Selector: job.ID, Result: job.Result}, nil)
 	if e != nil {
 		return e
+	}
+	if len(job.Pending) > 0 {
+		job.command, job.Pending = job.Pending[0], job.Pending[1:]
+		return save()
 	}
 	return os.Remove(path)
 }

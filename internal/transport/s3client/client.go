@@ -11,8 +11,10 @@ import (
 	awscfg "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/xlsft/safe/config"
 	"github.com/xlsft/safe/internal/secret"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -85,13 +87,20 @@ func (seen KeySet) Add(key string) error {
 }
 
 func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.Time) error) error {
-	p := s3.NewListObjectsV2Paginator(c.API, &s3.ListObjectsV2Input{Bucket: &c.Config.Bucket, Prefix: c.Key(prefix)})
+	p := s3.NewListObjectsV2Paginator(c.API, &s3.ListObjectsV2Input{
+		Bucket: &c.Config.Bucket, Prefix: c.Key(prefix), EncodingType: types.EncodingTypeUrl,
+	})
 	tokens := make(map[string]bool)
 	keys := make(KeySet)
 	for p.HasMorePages() {
 		v, e := p.NextPage(ctx)
 		if e != nil {
 			return e
+		}
+		// The SDK can decode an empty HTTP 200 or an HTML proxy response as
+		// a zero-valued page. An empty listing needs an explicit result.
+		if len(v.Contents) == 0 && v.IsTruncated == nil && v.KeyCount == nil {
+			return errors.New("incomplete S3 listing: missing page result")
 		}
 		// No delimiter was requested. Every returned key must be in Contents.
 		if len(v.CommonPrefixes) != 0 || v.KeyCount != nil && int(*v.KeyCount) != len(v.Contents) {
@@ -106,8 +115,20 @@ func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.T
 		} else if token != "" {
 			return errors.New("inconsistent S3 listing: continuation token on final page")
 		}
-		for _, o := range v.Contents {
+		if v.EncodingType != "" && v.EncodingType != types.EncodingTypeUrl {
+			return errors.New("unsupported S3 listing encoding")
+		}
+		for i, o := range v.Contents {
 			key := aws.ToString(o.Key)
+			// Some providers return raw keys. Only decode advertised URL
+			// encoding, preserving literal plus signs and opaque page tokens.
+			if v.EncodingType == types.EncodingTypeUrl {
+				key, e = url.PathUnescape(key)
+				if e != nil {
+					return errors.New("invalid URL encoding in S3 key")
+				}
+				v.Contents[i].Key = &key
+			}
 			if key == "" || !strings.HasPrefix(key, c.Config.Prefix+prefix) {
 				return errors.New("unexpected S3 key")
 			}

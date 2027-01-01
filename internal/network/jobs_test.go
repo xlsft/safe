@@ -31,7 +31,7 @@ stores:
     s3: {profile: default, bucket: %s}
     repository: {identity: {file: %s/key}, block: 1MiB}
 receive:
-  backup: {to: archive, allow: [web/system]}
+  backup: {to: archive, allow: [web/system, web/files]}
 `, bucket, d))
 	app, e := engine.Open(t.Context(), cfg, engine.Options{})
 	must(t, e)

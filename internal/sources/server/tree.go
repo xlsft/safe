@@ -48,9 +48,10 @@ func loadMounts(root, table string) (map[string]bool, error) {
 	for sc.Scan() {
 		seen = true
 		a, b, ok := strings.Cut(sc.Text(), " - ")
-		fields := strings.Fields(a)
-		rest := strings.Fields(b)
-		if !ok || len(fields) < 6 || len(rest) == 0 {
+		// mountinfo escapes ASCII spaces in paths but preserves Unicode whitespace.
+		fields := strings.Split(a, " ")
+		fsType, _, _ := strings.Cut(b, " ")
+		if !ok || len(fields) < 6 || fsType == "" {
 			return nil, errors.New("invalid mountinfo")
 		}
 		p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(fields[4])
@@ -65,9 +66,9 @@ func loadMounts(root, table string) (map[string]bool, error) {
 		if !config.Inside(p, root) {
 			continue
 		}
-		switch rest[0] {
+		switch fsType {
 		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "bcachefs":
-			if fields[3] == "/" || rest[0] == "btrfs" {
+			if fields[3] == "/" || fsType == "btrfs" {
 				out[p] = false
 				continue
 			}
@@ -125,6 +126,13 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	return out, nil
 }
 
+func fileAttrs(f *os.File) (map[string][]byte, error) {
+	fd := int(f.Fd())
+	return readAttrs(f.Name(),
+		func(_ string, b []byte) (int, error) { return unix.Flistxattr(fd, b) },
+		func(_, key string, b []byte) (int, error) { return unix.Fgetxattr(fd, key, b) })
+}
+
 // os.Root.FS requires UTF-8 even for directories. WalkDir only needs to
 // open directories, so keep its sorted traversal and use rooted Unix opens.
 type treeFS struct{ root *os.Root }
@@ -156,7 +164,7 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
-	boundaries := mountPaths(abs, v, skip)
+	boundaries, skipped := mountLayout(abs, v, skip)
 	if err := requireMounts(v.Mounts, boundaries); err != nil {
 		return err
 	}
@@ -212,22 +220,22 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 		}
 		ent := repo.Entry{Path: []byte(rel), Mode: uint32(info.Mode()), UID: int(st.Uid), GID: int(st.Gid), Modified: info.ModTime().UnixNano()}
 		if rel == "." {
+			// The mount inventory must describe the root we opened.
+			current, err := os.Lstat(abs)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(current, info) {
+				return errors.New("capture root replaced")
+			}
 			ent.Mounts = boundaries
-		}
-		ent.Attrs, e = attrs(path)
-		if e != nil {
-			return e
-		}
-		ent.DarwinACL, e = readDarwinACL(path)
-		if e != nil {
-			return fmt.Errorf("read ACL %q: %w", rel, e)
 		}
 		if st.Nlink > 1 && (info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
 			k := [2]uint64{uint64(st.Dev), st.Ino}
 			if first, ok := links[k]; ok {
 				ent.Kind = "hardlink"
 				ent.Link = first
-				return sink(ent, nil)
+				return captureFile(root, rel, info, ent, sink)
 			}
 			links[k] = ent.Path
 		}
@@ -242,11 +250,12 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 			ent.Link = []byte(s)
 			ent.Kind = "symlink"
 		case info.Mode().IsRegular():
-			return captureFile(root, rel, info, ent, sink)
+			ent.Kind = "file"
+			ent.Size = info.Size()
 		default:
 			return fmt.Errorf("unsupported file type: %s", rel)
 		}
-		return sink(ent, nil)
+		return captureFile(root, rel, info, ent, sink)
 	})
 	if e != nil {
 		return e
@@ -255,7 +264,8 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
-	if !sameMounts(boundaries, mountPaths(abs, v, after)) {
+	next, nextSkipped := mountLayout(abs, v, after)
+	if !sameMounts(boundaries, next) || !sameMounts(skipped, nextSkipped) {
 		return errors.New("mount layout changed during capture")
 	}
 	for _, p := range v.Include {
@@ -481,7 +491,13 @@ func writeFile(f *os.File, r io.Reader, size int64) error {
 
 // A file can be renamed or removed between traversal and open.
 func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, sink Sink) error {
-	f, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	var f *os.File
+	var e error
+	if info.Mode()&os.ModeSymlink != 0 {
+		f, e = openSymlink(root, rel)
+	} else {
+		f, e = root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	}
 	if e != nil {
 		return e
 	}
@@ -493,8 +509,13 @@ func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, si
 	if !os.SameFile(before, info) {
 		return errors.New("source replaced")
 	}
-	ent.Kind = "file"
-	ent.Size = info.Size()
+	// Read attributes from the same inode even if an ancestor is renamed.
+	if e = captureMetadata(f, &ent); e != nil {
+		return fmt.Errorf("read metadata %q: %w", rel, e)
+	}
+	if ent.Kind != "file" {
+		return sink(ent, nil)
+	}
 	if e = sink(ent, f); e != nil {
 		return e
 	}
@@ -502,7 +523,9 @@ func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, si
 	if e != nil {
 		return e
 	}
-	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+	// Writers can restore the original size and mtime after an in-place rewrite.
+	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) ||
+		changeTime(after.Sys().(*syscall.Stat_t)) != changeTime(info.Sys().(*syscall.Stat_t)) {
 		return fmt.Errorf("file changed during capture: %s", rel)
 	}
 	return nil

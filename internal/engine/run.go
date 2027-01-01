@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,19 @@ var ErrUnconfirmed = repo.ErrUnconfirmed
 
 var ErrHeld = errors.New("snapshot on hold")
 var errCleanup = errors.New("cleanup")
+var errCheckpoint = errors.New("receipt checkpoint failed")
+
+// The caller of Run still needs the local write error. Terminal events,
+// scheduled outcomes and peer acknowledgements describe the publication.
+func publicationResult(err error) error {
+	if !errors.Is(err, errCheckpoint) {
+		return err
+	}
+	if errors.Is(err, ErrHeld) {
+		return ErrHeld
+	}
+	return nil
+}
 
 type Plan struct {
 	Source, Store, Repository string
@@ -52,17 +66,21 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 			return Plan{}, fmt.Errorf("source %q: %w", name, err)
 		}
 	}
+	if s.Server != nil && s.Server.Local {
+		access := server.Access{Server: *s.Server}
+		if err := excludePrivate(c, &access); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+		if err := access.ProbeLocal(ctx); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
+	}
 	if s.Parent != "" {
 		return Plan{Source: name, Store: "parent:" + s.Parent, Hooks: hooks(s)}, nil
 	}
 	r, e := a.repository(ctx, c, s.To, nil)
 	if e != nil {
 		return Plan{}, e
-	}
-	if s.Server != nil && s.Server.Local {
-		if _, e = os.Stat(s.Server.Root); e != nil {
-			return Plan{}, e
-		}
 	}
 	return Plan{name, s.To, r.ID, config.Bytes(r.Config.Repository.Block), hooks(s)}, nil
 }
@@ -83,7 +101,7 @@ func selection(s config.Source) string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 func (a *App) Run(ctx context.Context, name string) (repo.Snapshot, error) {
-	return a.run(ctx, name, repo.Nonce())
+	return a.run(ctx, name, "")
 }
 func (a *App) run(ctx context.Context, name, run string) (repo.Snapshot, error) {
 	return a.execute(ctx, name, run, nil)
@@ -101,7 +119,10 @@ func (a *App) acquireWorker(ctx context.Context) error {
 }
 
 func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap repo.Snapshot, err error) {
-	c := a.Config()
+	return a.executePlan(ctx, a.Config(), name, run, in)
+}
+
+func (a *App) executePlan(ctx context.Context, c *config.Config, name, run string, in *incoming) (snap repo.Snapshot, err error) {
 	s, ok := c.Sources[name]
 	if in != nil {
 		s, ok = in.policy.source(c), true
@@ -119,6 +140,10 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	stop := context.AfterFunc(a.life, cancel)
 	defer stop()
 	start := time.Now()
+	manual := run == ""
+	if manual {
+		run = repo.Nonce()
+	}
 	replayed := false
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
@@ -129,7 +154,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.terminal(name, s.To, run, snap, err, start)
+		a.terminal(ctx, name, s.To, run, snap, publicationResult(err), start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -141,9 +166,12 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		}
 		defer release()
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
+		if manual && err == nil && snap.Run == run && snap.Reason == "" {
+			recordManual(c, name, snap.Completed)
+		}
 		return snap, err
 	}
-	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, false)
+	unlock, e := lockStore(c, s.To, false)
 	if e != nil {
 		return snap, e
 	}
@@ -162,7 +190,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	previous, e := r.Outcome(ctx, name, run)
+	previous, e := pins.outcome(ctx, c, r, name, run)
 	if !errors.Is(e, repo.ErrMissing) {
 		replayed = previous.ID != ""
 		if e == nil && previous.Reason != "" {
@@ -184,7 +212,8 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	} else {
 		sel = selection(s)
 	}
-	w := r.Begin(ctx, name, kind, sel, run)
+	var w *repo.Writer
+	begin := func() { w = r.Begin(ctx, name, kind, sel, run) }
 	last := time.Now()
 	add := func(v repo.Entry, rd io.Reader) error {
 		if time.Since(last) > time.Second {
@@ -199,21 +228,25 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		return w.Add(v, rd)
 	}
 	if in != nil {
+		begin()
 		w.SetPrefix(in.Prefix)
-		if e = in.capture(add); e != nil {
-			return snap, e
-		}
+		e = in.capture(add)
 	} else if s.S3 != nil {
-		w.SetPrefix(s.S3.Prefix)
-		src, e := s3client.New(ctx, *s.S3, a.resolver(c))
-		if e != nil {
-			return snap, e
+		src, err := s3client.New(ctx, *s.S3, a.resolver(c))
+		if err != nil {
+			return snap, err
 		}
 		src.Wait = a.wait(limit)
-		if e = bucket.Capture(ctx, src, add); e != nil {
-			return snap, e
-		}
-	} else if e = a.capture(ctx, c, name, s, add); e != nil {
+		e = bucket.RetryScan(ctx, *s.Limits.Retries, func() error {
+			begin()
+			w.SetPrefix(s.S3.Prefix)
+			return bucket.Capture(ctx, src, add)
+		})
+	} else {
+		begin()
+		e = a.capture(ctx, c, name, s, add)
+	}
+	if e != nil {
 		return snap, e
 	}
 	if e = local.CheckDisk(c); e != nil {
@@ -235,17 +268,40 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		return snap, e
 	}
 	pins.observe(snap)
-	if e = pins.save(c); e != nil {
-		return snap, fmt.Errorf("snapshot %s recorded but receipt checkpoint failed: %w", snap.ID, e)
-	}
 	if reason != "" {
 		a.metrics.history(name, rows, 1)
-		return snap, ErrHeld
+		err = ErrHeld
+	} else {
+		a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
+		if manual {
+			recordManual(c, name, snap.Completed)
+		}
 	}
-	a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
-	return snap, nil
+	if e = pins.save(c); e != nil {
+		slog.Error("receipt checkpoint failed after publication", "source", name, "run", run, "snapshot", snap.ID)
+		err = errors.Join(err, fmt.Errorf("snapshot %s recorded but %w: %w", snap.ID, errCheckpoint, e))
+	}
+	return snap, err
 }
-func (a *App) terminal(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+
+type commandResultKey struct{}
+
+// DeferCommandResult lets the network watcher persist the terminal outcome
+// before counting it. A write failure leaves the journal ready for a probe.
+func DeferCommandResult(ctx context.Context) (context.Context, func()) {
+	publish := func() {}
+	return context.WithValue(ctx, commandResultKey{}, &publish), func() { publish() }
+}
+
+func (a *App) terminal(ctx context.Context, name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+	if publish, ok := ctx.Value(commandResultKey{}).(*func()); ok {
+		*publish = func() { a.reportResult(name, store, run, snap, err, start) }
+		return
+	}
+	a.reportResult(name, store, run, snap, err, start)
+}
+
+func (a *App) reportResult(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
 	a.metrics.run(name, snap, err, start)
 	kind := "completed"
 	if err != nil {
@@ -379,7 +435,7 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if !ok {
 		return errors.New("unknown source")
 	}
-	unlock, e := local.Lock(c.Runtime.State, "store-"+s.To, true)
+	unlock, e := lockStore(c, s.To, true)
 	if e != nil {
 		return e
 	}
@@ -388,12 +444,18 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	if _, _, _, e = checkedHistory(ctx, c, r, source); e != nil {
+	rows, held, pins, e := checkedHistory(ctx, c, r, source)
+	if e != nil {
 		return e
 	}
-	e = r.ReviewGuarded(ctx, source, id, approve, func(hold repo.Snapshot) (func(), error) {
+	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
+		}
+		if approve && s.Server != nil && len(s.Server.Mounts) > 0 {
+			if err := r.RequireMounts(ctx, hold, s.Server.Mounts); err != nil {
+				return nil, err
+			}
 		}
 		a.mu.RLock()
 		if a.cfg != c {
@@ -405,9 +467,12 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	rows, held, _, e := checkedHistory(ctx, c, r, source)
-	if e == nil {
-		a.metrics.history(source, rows, len(held))
+	if approve {
+		pins.observe(decision)
+		rows = append([]repo.Snapshot{decision}, rows...)
+	} else {
+		pins.reject(decision)
 	}
-	return e
+	a.metrics.history(source, rows, len(held)-1)
+	return pins.save(c)
 }
