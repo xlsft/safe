@@ -260,10 +260,14 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 		if e != nil {
 			return e
 		}
-		if _, e = c.Do(ctx, q, file); e != nil {
+		reply, e := c.Do(ctx, q, file)
+		if e != nil {
 			return errors.Join(e, file.Close(), os.Remove(file.Name()))
 		}
-		return secret.CommitTemp(file, into, nil, true)
+		if e = secret.CommitTemp(file, into, nil, true); e != nil || reply.Omitted == nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(reply)
 	}
 	reply, e := c.Do(ctx, q, nil)
 	if e != nil {

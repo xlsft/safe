@@ -57,14 +57,21 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 		return Reply{}, e
 	}
 	defer res.Body.Close()
+	var out Reply
 	if res.StatusCode == 200 && res.Header.Get("Content-Type") == "application/x-tar" {
 		if q.Action != "read" || dst == nil || res.ContentLength <= 0 {
 			return Reply{}, denied
 		}
+		if header := res.Header.Get("X-Safe-Omitted"); header != "" {
+			var counts engine.Omissions
+			if decode(header, &counts) != nil || counts.Hardlinks < 0 || counts.Symlinks < 0 || counts.Special < 0 {
+				return Reply{}, denied
+			}
+			out.Omitted = &counts
+		}
 		_, e = io.CopyN(dst, res.Body, res.ContentLength)
-		return Reply{}, e
+		return out, e
 	}
-	var out Reply
 	e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&out)
 	return check(out, e)
 }

@@ -38,6 +38,7 @@ type Status struct {
 	Pending             string
 }
 type Reply struct {
+	Omitted                *engine.Omissions `json:",omitempty"`
 	Lease                  time.Duration     `json:",omitempty"`
 	Grants                 []share.Info      `json:",omitempty"`
 	Error, Token, ID, Path string            `json:",omitempty"`
@@ -300,6 +301,9 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 					<-done
 				}
 			}()
+			if x.Omitted != (engine.Omissions{}) {
+				w.Header().Set("X-Safe-Omitted", encode(x.Omitted))
+			}
 			w.Header().Set("Content-Length", fmt.Sprint(x.Size))
 			w.Header().Set("Content-Type", "application/x-tar")
 			w.WriteHeader(200)
