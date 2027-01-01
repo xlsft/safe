@@ -294,6 +294,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			return nil
 		case <-beat.C:
 		case res := <-results:
+			res.err = publicationResult(res.err)
 			delete(running, res.k)
 			t := ticks[res.k]
 			s, ok := jobs[res.k]

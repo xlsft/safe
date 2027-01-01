@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,19 @@ var ErrUnconfirmed = repo.ErrUnconfirmed
 
 var ErrHeld = errors.New("snapshot on hold")
 var errCleanup = errors.New("cleanup")
+var errCheckpoint = errors.New("receipt checkpoint failed")
+
+// The caller of Run still needs the local write error. Terminal events,
+// scheduled outcomes and peer acknowledgements describe the publication.
+func publicationResult(err error) error {
+	if !errors.Is(err, errCheckpoint) {
+		return err
+	}
+	if errors.Is(err, ErrHeld) {
+		return ErrHeld
+	}
+	return nil
+}
 
 type Plan struct {
 	Source, Store, Repository string
@@ -133,7 +147,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.terminal(name, s.To, run, snap, err, start)
+		a.terminal(name, s.To, run, snap, publicationResult(err), start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -239,15 +253,17 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 		return snap, e
 	}
 	pins.observe(snap)
-	if e = pins.save(c); e != nil {
-		return snap, fmt.Errorf("snapshot %s recorded but receipt checkpoint failed: %w", snap.ID, e)
-	}
 	if reason != "" {
 		a.metrics.history(name, rows, 1)
-		return snap, ErrHeld
+		err = ErrHeld
+	} else {
+		a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
 	}
-	a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
-	return snap, nil
+	if e = pins.save(c); e != nil {
+		slog.Error("receipt checkpoint failed after publication", "source", name, "run", run, "snapshot", snap.ID)
+		err = errors.Join(err, fmt.Errorf("snapshot %s recorded but %w: %w", snap.ID, errCheckpoint, e))
+	}
+	return snap, err
 }
 func (a *App) terminal(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
 	a.metrics.run(name, snap, err, start)

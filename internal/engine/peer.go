@@ -139,7 +139,8 @@ func (a *App) Receive(ctx context.Context, node, owner string, q Offer, capture 
 			return repo.Snapshot{}, errors.New("receiver policy or node identity changed")
 		}
 	}
-	return a.execute(ctx, name, q.Run, &incoming{q, p, capture})
+	snap, err := a.execute(ctx, name, q.Run, &incoming{q, p, capture})
+	return snap, publicationResult(err)
 }
 
 // RunOccurrence reuses an ID when a network command is delivered again.
