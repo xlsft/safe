@@ -3,6 +3,7 @@ package secret
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"filippo.io/age"
@@ -149,21 +150,45 @@ func From(c *config.Config) Chain {
 	return Chain{File: c.Keychain.File, Key: c.Keychain.Identity, runtime: c.Runtime}
 }
 func (c Chain) Init() error {
+	return c.InitWithEntries(context.Background(), nil)
+}
+
+// InitWithEntries creates a fresh identity and publishes the complete, verified
+// keychain once. Neither file may already exist. A failure after the first
+// write can leave the new identity in place.
+func (c Chain) InitWithEntries(ctx context.Context, entries map[string][]byte) error {
 	if err := c.runtime.CheckKeychain(c.File, c.Key); err != nil {
 		return err
 	}
 	if _, e := os.Lstat(c.File); !errors.Is(e, os.ErrNotExist) {
 		return errors.New("keychain already exists or inaccessible")
 	}
+	if entries == nil {
+		entries = map[string][]byte{}
+	}
+	for name, value := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := validateEntry(name, value); err != nil {
+			return err
+		}
+	}
 	id, e := age.GenerateX25519Identity()
 	if e != nil {
 		return e
 	}
-	b, e := Seal([]byte("{}"), id.Recipient())
+	b, e := sealEntries(entries, id)
 	if e != nil {
 		return e
 	}
+	if e = ctx.Err(); e != nil {
+		return e
+	}
 	if e = Atomic(c.Key, []byte(id.String()+"\n"), true); e != nil {
+		return e
+	}
+	if e = ctx.Err(); e != nil {
 		return e
 	}
 	return Atomic(c.File, b, true)
@@ -195,30 +220,45 @@ func (c Chain) read() (map[string][]byte, *age.X25519Identity, error) {
 	return m, id, nil
 }
 func (c Chain) Entries() (map[string][]byte, error) { m, _, e := c.read(); return m, e }
-func (c Chain) Put(name string, v []byte) error {
+func validateEntry(name string, v []byte) error {
 	if name == "" || len(v) == 0 {
 		return errors.New("empty key or secret")
+	}
+	return nil
+}
+
+func (c Chain) Put(name string, v []byte) error {
+	if err := validateEntry(name, v); err != nil {
+		return err
 	}
 	m, id, e := c.read()
 	if e != nil {
 		return e
 	}
 	m[name] = v
-	b, e := json.Marshal(m)
+	b, e := sealEntries(m, id)
 	if e != nil {
-		return e
-	}
-	b, e = Seal(b, id.Recipient())
-	if e != nil {
-		return e
-	}
-	if len(b) > 16<<20 {
-		return errors.New("keychain too large")
-	}
-	if _, e = Open(b, id); e != nil {
 		return e
 	}
 	return Atomic(c.File, b, false)
+}
+
+func sealEntries(m map[string][]byte, id *age.X25519Identity) ([]byte, error) {
+	b, e := json.Marshal(m)
+	if e != nil {
+		return nil, e
+	}
+	b, e = Seal(b, id.Recipient())
+	if e != nil {
+		return nil, e
+	}
+	if len(b) > 16<<20 {
+		return nil, errors.New("keychain too large")
+	}
+	if _, e = Open(b, id); e != nil {
+		return nil, e
+	}
+	return b, nil
 }
 
 type Resolver func(config.Secret) ([]byte, error)
