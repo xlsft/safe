@@ -38,8 +38,8 @@ func (a *App) RecoverBundle(ctx context.Context, store, digest, dest string) err
 	if b, e := hex.DecodeString(digest); e != nil || len(b) != 32 {
 		return errors.New("supply a trusted SHA-256 generation ID")
 	}
-	if !filepath.IsAbs(dest) {
-		return errors.New("recovery requires a fresh absolute directory")
+	if !filepath.IsAbs(dest) || dest == "/" || filepath.Clean(dest) != dest {
+		return errors.New("recovery requires a fresh directory with a clean absolute path")
 	}
 	c := a.Config()
 	b, id, e := a.store(ctx, c, store, nil)
