@@ -32,6 +32,16 @@ func (r *Repo) History(ctx context.Context, source string, held bool) ([]Snapsho
 
 // ObserveHistory also reports authenticated receipts hidden by later decisions.
 func (r *Repo) ObserveHistory(ctx context.Context, source string, held bool, observe func(Snapshot)) ([]Snapshot, error) {
+	return r.history(ctx, source, held, observe, nil)
+}
+
+// ObserveHolds reports decisions even when the corresponding commit is missing
+// from LIST. The caller can then reject inconsistent inventories before pruning.
+func (r *Repo) ObserveHolds(ctx context.Context, source string, observe func(Snapshot), decision func(Snapshot, string) error) ([]Snapshot, error) {
+	return r.history(ctx, source, true, observe, decision)
+}
+
+func (r *Repo) history(ctx context.Context, source string, held bool, observe func(Snapshot), decision func(Snapshot, string) error) ([]Snapshot, error) {
 	var rows []Snapshot
 	kind := "commits"
 	if held {
@@ -61,6 +71,9 @@ func (r *Repo) ObserveHistory(ctx context.Context, source string, held bool, obs
 		if held {
 			for _, state := range []string{"commits", "rejected"} {
 				yes, e := r.recordExists(ctx, s, state)
+				if yes && decision != nil {
+					return decision(s, state)
+				}
 				if e != nil || yes {
 					return e
 				}
@@ -202,25 +215,26 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 	return s, r.putObject(ctx, r.record(s, kind), b, true)
 }
 func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
-	return r.ReviewGuarded(ctx, source, id, approve, nil)
-}
-
-// ReviewGuarded verifies under the caller's exclusive store lock. The optional
-// guard pins the active plan only for the final decision, after payload reads.
-func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve bool, guard func(Snapshot) (func(), error)) error {
 	rows, e := r.History(ctx, source, true)
 	if e != nil {
 		return e
 	}
+	approved, e := r.History(ctx, source, false)
+	if e != nil {
+		return e
+	}
+	_, e = r.ReviewGuarded(ctx, approved, rows, id, approve, nil)
+	return e
+}
+
+// ReviewGuarded uses the inventory checked under the exclusive store lock.
+// The guard pins the active plan for the final decision, after payload reads.
+func (r *Repo) ReviewGuarded(ctx context.Context, approved, rows []Snapshot, id string, approve bool, guard func(Snapshot) (func(), error)) (Snapshot, error) {
 	for _, s := range rows {
 		if s.ID != id {
 			continue
 		}
 		if approve {
-			approved, e := r.History(ctx, source, false)
-			if e != nil {
-				return e
-			}
 			check := []Snapshot{s}
 			var baseline string
 			if len(approved) > 0 {
@@ -228,27 +242,26 @@ func (r *Repo) ReviewGuarded(ctx context.Context, source, id string, approve boo
 				check = append(check, approved[0])
 			}
 			if baseline != s.Baseline {
-				return errors.New("approval baseline changed")
+				return Snapshot{}, errors.New("approval baseline changed")
 			}
-			if e = r.CheckMany(ctx, check, 0, 1); e != nil {
-				return e
+			if e := r.CheckMany(ctx, check, 0, 1); e != nil {
+				return Snapshot{}, e
 			}
 		}
 		if guard != nil {
 			release, err := guard(s)
 			if err != nil {
-				return err
+				return Snapshot{}, err
 			}
 			defer release()
 		}
 		if !approve {
-			return r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
+			return s, r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
 		}
 		s.Completed = time.Now().UTC()
-		_, e = r.publish(ctx, s, "")
-		return e
+		return r.publish(ctx, s, "")
 	}
-	return ErrMissing
+	return Snapshot{}, ErrMissing
 }
 
 // The server root carries restore metadata even when no path was selected.

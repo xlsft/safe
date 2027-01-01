@@ -392,10 +392,11 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	if _, _, _, e = checkedHistory(ctx, c, r, source); e != nil {
+	rows, held, pins, e := checkedHistory(ctx, c, r, source)
+	if e != nil {
 		return e
 	}
-	e = r.ReviewGuarded(ctx, source, id, approve, func(hold repo.Snapshot) (func(), error) {
+	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
@@ -409,9 +410,10 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
-	rows, held, _, e := checkedHistory(ctx, c, r, source)
-	if e == nil {
-		a.metrics.history(source, rows, len(held))
+	if approve {
+		pins.observe(decision)
+		rows = append([]repo.Snapshot{decision}, rows...)
 	}
-	return e
+	a.metrics.history(source, rows, len(held)-1)
+	return pins.save(c)
 }
