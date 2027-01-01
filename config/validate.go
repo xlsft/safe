@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +35,8 @@ func validTimeout(s string) bool {
 func validServerPath(p string) bool {
 	return filepath.IsAbs(p) && filepath.Clean(p) == p && !strings.ContainsAny(p, "*?[]\x00")
 }
+
+var deletionPercent = regexp.MustCompile(`^([0-9]|[1-9][0-9]|100)%$`)
 
 func (c *Config) Validate() error {
 	routes := map[string]bool{}
@@ -180,6 +183,9 @@ func (c *Config) Validate() error {
 		}
 		if Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
 			return f("limits", "invalid size")
+		}
+		if v := s.Guard.MaxDeletion; v != "" && !deletionPercent.MatchString(v) {
+			return f("guard.max_deletion", "expected a percentage from 0% to 100%")
 		}
 		if s.Server != nil {
 			if s.S3 != nil {

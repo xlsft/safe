@@ -109,3 +109,21 @@ func TestSetupRelativeExclude(t *testing.T) {
 	server.Exclude = []string{"/tmp"}
 	must(t, a.Reload(t.Context(), next))
 }
+
+func TestSetupDeletion(t *testing.T) {
+	a := setupReloadApp(t)
+	withGuard := func(value string) *config.Config {
+		next := a.Config()
+		src := next.Sources["web"]
+		src.Guard.MaxDeletion = value
+		next.Sources["web"] = src
+		return next
+	}
+	must(t, a.Reload(t.Context(), withGuard("10%")))
+	for _, value := range []string{"110%", "101%", "-1%", "0.5%", "01%", "50", "%"} {
+		rejectSetupEdit(t, a, withGuard(value), "sources.web.guard.max_deletion")
+	}
+	for _, value := range []string{"0%", "1%", "99%", "100%", ""} {
+		must(t, a.Reload(t.Context(), withGuard(value)))
+	}
+}
