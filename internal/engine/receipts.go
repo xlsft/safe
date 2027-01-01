@@ -141,6 +141,7 @@ type receiptPins struct {
 	commits map[string]bool
 	// Keep the requested run even if review or retirement filters it out.
 	commitID, holdID string
+	heldAt           time.Time
 	rejected         bool
 }
 
@@ -277,6 +278,7 @@ func readRunHistory(ctx context.Context, c *config.Config, r *repo.Repo, source,
 	if held, err = r.ObserveHolds(ctx, source, func(s repo.Snapshot) {
 		if s.Run == run {
 			pins.holdID = s.ID
+			pins.heldAt = s.Completed
 		}
 		pins.observe(s)
 	}, func(s repo.Snapshot, state string) error {

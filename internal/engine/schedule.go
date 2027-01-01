@@ -418,11 +418,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			anchor := time.Now().In(loc)
+			covered := res.snap.Covered()
 			if (res.err == nil || resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() &&
-				!res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
-				// Coalesce only intervals that were already due at publication.
-				// A delayed reply or downtime can span the next occurrence.
-				anchor = res.snap.Completed.In(loc)
+				!covered.IsZero() && covered.Before(anchor) {
+				// Approval and delivery can both happen after the next
+				// occurrence. Only coalesce through the original receipt.
+				anchor = covered.In(loc)
 				if anchor.Before(t.Due) {
 					anchor = t.Due.In(loc)
 				}
@@ -440,7 +441,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				if t.Missed.IsZero() {
 					t.Missed = t.Due
 				}
-			} else if !res.snap.Completed.Before(t.Missed) {
+			} else if !covered.Before(t.Missed) {
 				// An older receipt cannot close a later missed interval.
 				a.recoverTick(c, t, res.snap.Completed)
 			}

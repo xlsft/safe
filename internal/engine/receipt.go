@@ -153,6 +153,9 @@ func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo
 		}
 		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, p.save(c))
 	}
+	if err == nil && s.Reason == "" {
+		s.HeldAt = p.heldAt
+	}
 	return s, err
 }
 

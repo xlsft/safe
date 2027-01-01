@@ -171,6 +171,17 @@ type Snapshot struct {
 	// Keep per-path accounting outside the hashed v1 root. Bytes still
 	// describes the payload that readers must consume and verify.
 	LogicalBytes int64 `json:",omitempty"`
+	// Replays and probes pair an approval with its original hold. This
+	// timestamp is derived from history, never added to stored receipts.
+	HeldAt time.Time `json:",omitzero"`
+}
+
+// Covered returns the last occurrence covered by a run's receipt.
+func (s Snapshot) Covered() time.Time {
+	if !s.HeldAt.IsZero() && s.HeldAt.Before(s.Completed) {
+		return s.HeldAt
+	}
+	return s.Completed
 }
 
 // LogicalSize falls back to the payload size for receipts predating LogicalBytes.
