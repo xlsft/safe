@@ -44,7 +44,7 @@ func recordCommandProbe(c *config.Config, name, target string, snap repo.Snapsho
 		return nil
 	}
 	defer release()
-	recordManual(c, name, snap.Completed)
+	recordManualReceipt(c, name, snap.Completed, snap.Covered())
 	return nil
 }
 
