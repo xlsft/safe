@@ -88,7 +88,9 @@ func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, 
 	} else if !os.IsNotExist(e) {
 		return nil, e
 	}
-	t = Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now}
+	// A schedule revision replaces occurrences, but only a new approved
+	// backup can close an open incident for the source.
+	t = Tick{Key: k, Revision: revision(s, c.Runtime.Timezone), Next: now, Alert: t.Alert}
 	if s.Cron != "" {
 		if e = t.Advance(s, now); e != nil {
 			return nil, e
