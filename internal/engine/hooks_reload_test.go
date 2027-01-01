@@ -131,3 +131,40 @@ func TestReloadDetectsCleanupDuringStoreCheck(t *testing.T) {
 		t.Fatal("active plan replaced despite pending cleanup")
 	}
 }
+
+func TestReloadPreservesRunningHookPlan(t *testing.T) {
+	f := newArchive(t)
+	ctx := t.Context()
+	c := f.Config()
+	c.Recovery = nil
+	c.Sources["web"].Server.Hooks.After = []string{"/usr/bin/touch", f.dir + "/old"}
+	next := c.Clone()
+	next.Sources["web"].Server.Hooks.After = []string{"/usr/bin/touch", f.dir + "/new"}
+	changed := false
+	err := f.capture(ctx, c, "web", c.Sources["web"], func(_ repo.Entry, r io.Reader) error {
+		if !changed {
+			if err := f.Reload(ctx, next); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if r != nil {
+			_, err := io.Copy(io.Discard, r)
+			return err
+		}
+		return nil
+	})
+	must(t, err)
+	if !changed {
+		t.Fatal("no reload during capture")
+	}
+	_, err = os.Stat(f.dir + "/old")
+	must(t, err)
+	if _, err = os.Stat(f.dir + "/new"); !os.IsNotExist(err) {
+		t.Fatal("used new cleanup for existing capture")
+	}
+	_, err = f.Run(ctx, "web")
+	must(t, err)
+	_, err = os.Stat(f.dir + "/new")
+	must(t, err)
+}

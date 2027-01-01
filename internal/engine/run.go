@@ -426,6 +426,10 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 	}
 	if len(v.Hooks.After) > 0 {
 		journal := cleanupPath(c, name)
+		// The source lock excludes another owner. Mark this capture until
+		// after cleanup so reload can distinguish it from an abandoned journal.
+		a.runningCleanup.Store(name, struct{}{})
+		defer a.runningCleanup.Delete(name)
 		raw, _ := json.Marshal(v)
 		if e := local.Write(c, journal, raw, true); e != nil {
 			return e

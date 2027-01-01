@@ -40,7 +40,7 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 			return errors.New("store migration required")
 		}
 	}
-	if e := checkReloadCleanup(old, next); e != nil {
+	if e := a.checkReloadCleanup(old, next); e != nil {
 		return e
 	}
 	if next.Recovery != nil {
@@ -64,7 +64,7 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// A run may have left a journal while we were checking the stores.
-	if e := checkReloadCleanup(a.cfg, next); e != nil {
+	if e := a.checkReloadCleanup(a.cfg, next); e != nil {
 		return e
 	}
 	for name, source := range a.cfg.Sources {
@@ -77,7 +77,7 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	return nil
 }
 
-func checkReloadCleanup(old, next *config.Config) error {
+func (a *App) checkReloadCleanup(old, next *config.Config) error {
 	// Keep pending cleanup reachable even if a source is removed or replaced.
 	for name := range old.Sources {
 		if _, ok := next.Sources[name]; !ok {
@@ -87,6 +87,10 @@ func checkReloadCleanup(old, next *config.Config) error {
 		}
 	}
 	for name, source := range next.Sources {
+		if _, active := a.runningCleanup.Load(name); active && source.Server != nil {
+			// The running capture owns its original cleanup command.
+			continue
+		}
 		if _, e := readCleanup(cleanupPath(next, name), source.Server); e != nil && !os.IsNotExist(e) {
 			return fmt.Errorf("reload source %q: %w", name, e)
 		}

@@ -40,7 +40,8 @@ type App struct {
 	stop      context.CancelFunc
 	life      context.Context
 
-	incidentMu sync.Mutex
+	runningCleanup sync.Map // source names with an in-process owner of the after hook
+	incidentMu     sync.Mutex
 }
 
 func Open(ctx context.Context, c *config.Config, o Options) (*App, error) {
