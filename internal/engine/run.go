@@ -147,14 +147,15 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	replayed := false
 	defer func() {
 		<-a.available // A synchronous completion callback may start the next operation.
-		if replayed || errors.Is(err, local.ErrBusy) || errors.Is(err, ErrParentOffline) || errors.Is(err, ErrUnconfirmed) {
+		if replayed || errors.Is(err, ErrRescan) || errors.Is(err, local.ErrBusy) ||
+			errors.Is(err, ErrParentOffline) || errors.Is(err, ErrUnconfirmed) {
 			// Only report the first terminal result.
 			return
 		}
 		if errors.Is(err, errCleanup) {
 			a.emit(event.Event{Source: name, Kind: "cleanup_failed"})
 		}
-		a.terminal(ctx, name, s.To, run, snap, publicationResult(err), start)
+		a.terminal(ctx, name, s, run, snap, publicationResult(err), start)
 	}()
 	if e := local.CheckDisk(c); e != nil {
 		return snap, e
@@ -166,7 +167,8 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		}
 		defer release()
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
-		if manual && err == nil && snap.Run == run && snap.Reason == "" {
+		// The watcher supplies a durable ID even for a manual request.
+		if (manual || ctx.Value(commandResultKey{}) != nil) && err == nil && snap.Run == run && snap.Reason == "" {
 			recordManual(c, name, snap.Completed)
 		}
 		return snap, err
@@ -186,9 +188,32 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	if e != nil {
 		return snap, e
 	}
-	rows, held, pins, e := checkedHistory(ctx, c, r, name)
+	rows, held, pins, e := checkedRunHistory(ctx, c, r, name, run)
 	if e != nil {
 		return snap, e
+	}
+	pending, e := pendingPublication(ctx, c, r, name, rows, held)
+	if e != nil {
+		return snap, e
+	}
+	if pending != nil {
+		if pending.Review {
+			return snap, ErrUnconfirmed
+		}
+		r.Retry = pending
+		_, e = r.Commit(ctx, pending.Snapshot, pending.Reason)
+		if e != nil {
+			// Failure now cannot disprove an earlier PUT.
+			return snap, fmt.Errorf("%w: %v", ErrUnconfirmed, e)
+		}
+		r.Retry = nil
+		rows, held, pins, e = checkedRunHistory(ctx, c, r, name, run)
+		if e != nil || !slices.Contains(rows, pending.Snapshot) && !slices.Contains(held, pending.Snapshot) {
+			return snap, ErrUnconfirmed
+		}
+		if e = os.Remove(publicationPath(c, r, name)); e != nil {
+			return snap, fmt.Errorf("%w: %v", ErrUnconfirmed, e)
+		}
 	}
 	previous, e := pins.outcome(ctx, c, r, name, run)
 	if !errors.Is(e, repo.ErrMissing) {
@@ -198,7 +223,7 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		}
 		return previous, e
 	}
-	a.metrics.history(name, rows, len(held))
+	a.metricHistory(name, s, rows, len(held))
 	if len(held) > 0 {
 		return held[0], ErrHeld
 	}
@@ -269,10 +294,10 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	}
 	pins.observe(snap)
 	if reason != "" {
-		a.metrics.history(name, rows, 1)
+		a.metricHistory(name, s, rows, 1)
 		err = ErrHeld
 	} else {
-		a.metrics.history(name, append([]repo.Snapshot{snap}, rows...), 0)
+		a.metricHistory(name, s, append([]repo.Snapshot{snap}, rows...), 0)
 		if manual {
 			recordManual(c, name, snap.Completed)
 		}
@@ -293,16 +318,18 @@ func DeferCommandResult(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, commandResultKey{}, &publish), func() { publish() }
 }
 
-func (a *App) terminal(ctx context.Context, name, store, run string, snap repo.Snapshot, err error, start time.Time) {
+func (a *App) terminal(ctx context.Context, name string, source config.Source, run string, snap repo.Snapshot, err error, start time.Time) {
 	if publish, ok := ctx.Value(commandResultKey{}).(*func()); ok {
-		*publish = func() { a.reportResult(name, store, run, snap, err, start) }
+		*publish = func() { a.reportResult(name, source, run, snap, err, start) }
 		return
 	}
-	a.reportResult(name, store, run, snap, err, start)
+	a.reportResult(name, source, run, snap, err, start)
 }
 
-func (a *App) reportResult(name, store, run string, snap repo.Snapshot, err error, start time.Time) {
-	a.metrics.run(name, snap, err, start)
+func (a *App) reportResult(name string, source config.Source, run string, snap repo.Snapshot, err error, start time.Time) {
+	a.mu.RLock()
+	a.metrics.run(name, snap, err, start, metricRoute(a.cfg, name, source))
+	a.mu.RUnlock()
 	kind := "completed"
 	if err != nil {
 		kind = "failed"
@@ -310,7 +337,7 @@ func (a *App) reportResult(name, store, run string, snap repo.Snapshot, err erro
 	if errors.Is(err, ErrHeld) {
 		kind = "held"
 	}
-	a.emit(event.Event{Source: name, Store: store, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
+	a.emit(event.Event{Source: name, Store: source.To, Run: run, Kind: kind, Bytes: snap.LogicalSize(), Reason: snap.Reason})
 }
 
 // Older journals contain only the embedded Server fields. A local process
@@ -362,6 +389,13 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 				return fmt.Errorf("local hook preflight: %w", e)
 			}
 		}
+	}
+	if v.Local && hooks(s) {
+		access.HookLock, err = local.LockFile(c.Runtime.State, "hook-"+name, true)
+		if err != nil {
+			return err
+		}
+		defer access.HookLock.Close()
 	}
 	if len(v.Hooks.After) > 0 {
 		raw, _ := json.Marshal(v)
@@ -422,6 +456,13 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 	if old.Group != 0 && (old.Group < 2 || server.HookGroupActive(old.Group)) {
 		return &server.PendingHook{Group: old.Group}
 	}
+	if old.Local {
+		access.HookLock, e = local.LockFile(c.Runtime.State, "hook-"+name, true)
+		if e != nil {
+			return e
+		}
+		defer access.HookLock.Close()
+	}
 	if e = access.Hook(ctx, s.Server.Hooks.After); e != nil {
 		return retainHookGroup(c, path, *s.Server, e)
 	}
@@ -448,7 +489,19 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
+	var heldAt time.Time
+	candidate, e := pendingPublication(ctx, c, r, source, rows, held)
+	if e != nil {
+		return e
+	}
+	if candidate != nil {
+		if !candidate.Review || candidate.ID != id || candidate.Reject == approve {
+			return ErrUnconfirmed
+		}
+		r.Retry = candidate
+	}
 	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
+		heldAt = hold.Completed
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
@@ -464,15 +517,26 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		}
 		return a.mu.RUnlock, nil
 	})
+	if candidate != nil {
+		if e != nil {
+			return fmt.Errorf("%w: %v", ErrUnconfirmed, e)
+		}
+		_ = os.Remove(publicationPath(c, r, source))
+	}
 	if e != nil {
 		return e
 	}
 	if approve {
 		pins.observe(decision)
+		// Scheduled IDs are 64 hex digits and have their own review probe.
+		// Only local manual nonces belong to this scheduler's checkpoint.
+		if _, local := c.Sources[source]; local && len(decision.Run) == 32 {
+			recordManualReceipt(c, source, decision.Completed, heldAt)
+		}
 		rows = append([]repo.Snapshot{decision}, rows...)
 	} else {
 		pins.reject(decision)
 	}
-	a.metrics.history(source, rows, len(held)-1)
+	a.metricHistory(source, s, rows, len(held)-1)
 	return pins.save(c)
 }

@@ -16,6 +16,7 @@ type counters struct {
 	mu         sync.Mutex
 	values     map[string]float64
 	generation map[string]uint64
+	latest     map[string]time.Time
 }
 
 func (m *counters) lock() {
@@ -23,6 +24,7 @@ func (m *counters) lock() {
 	if m.values == nil {
 		m.values = map[string]float64{}
 		m.generation = map[string]uint64{}
+		m.latest = map[string]time.Time{}
 	}
 }
 
@@ -40,7 +42,7 @@ func (m *counters) add(k, name string, v float64) {
 	}
 	m.record(k, v, true)
 }
-func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Time) {
+func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Time, current bool) {
 	kind := "completed"
 	if err != nil {
 		kind = "failed"
@@ -52,14 +54,20 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	m.lock()
 	defer m.mu.Unlock()
 	m.values[fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind)]++
+	if !current {
+		return
+	}
 	m.values["safe_backup_last_duration_seconds"+label] = time.Since(begin).Seconds()
-	if err == nil {
+	// A delayed receipt counts as an attempt, but may predate a newer
+	// success even within the same exported Unix second.
+	if err == nil && !s.Completed.Before(m.latest[label]) {
 		m.generation[source]++
 		m.successLocked(label, s)
 	}
 }
 
 func (m *counters) successLocked(label string, s repo.Snapshot) {
+	m.latest[label] = s.Completed
 	m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(s.Completed.Unix())
 	m.values["safe_backup_last_logical_bytes"+label] = float64(s.LogicalSize())
 	m.values["safe_backup_last_uploaded_bytes"+label] = float64(s.Uploaded)
@@ -90,7 +98,34 @@ func (a *App) Metrics() http.Handler {
 	})
 }
 
-func (m *counters) history(source string, rows []repo.Snapshot, held int) {
+// Receiver routes cannot change on reload. For local sources, compare both
+// possible destinations while holding the configuration lock.
+func metricRoute(c *config.Config, name string, source config.Source) bool {
+	current, ok := c.Sources[name]
+	return ok && current.To == source.To && current.Parent == source.Parent || peerName.MatchString(name)
+}
+
+// Keep process counters, but invalidate old gauges and any reads in flight.
+func (m *counters) forgetRoute(source string) {
+	m.lock()
+	defer m.mu.Unlock()
+	m.generation[source]++
+	label := fmt.Sprintf("{source=%q}", source)
+	delete(m.latest, label)
+	for _, key := range []string{"safe_snapshots", "safe_holds", "safe_backup_last_duration_seconds",
+		"safe_backup_last_success_timestamp_seconds"} {
+		delete(m.values, key+label)
+	}
+	m.clearSizesLocked(label)
+}
+
+func (a *App) metricHistory(source string, route config.Source, rows []repo.Snapshot, held int) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !metricRoute(a.cfg, source, route) {
+		return
+	}
+	m := &a.metrics
 	m.lock()
 	defer m.mu.Unlock()
 	m.generation[source]++
@@ -105,29 +140,63 @@ func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) 
 		m.successLocked(label, rows[0])
 		return
 	}
+	delete(m.latest, label)
 	m.values["safe_backup_last_success_timestamp_seconds"+label] = 0
+	m.clearSizesLocked(label)
+}
+
+// A sender has no local receipts. Its manual checkpoint carries only the
+// timestamp. Retain sizes if we already observed the corresponding receipt.
+func (a *App) manualParentMetric(name string, source config.Source, completed time.Time) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if source.Parent == "" || !metricRoute(a.cfg, name, source) {
+		return
+	}
+	m := &a.metrics
+	m.lock()
+	defer m.mu.Unlock()
+	label := fmt.Sprintf("{source=%q}", name)
+	if completed.After(m.latest[label]) {
+		m.latest[label] = completed
+		m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(completed.Unix())
+		m.clearSizesLocked(label)
+	}
+}
+
+func (m *counters) clearSizesLocked(label string) {
 	delete(m.values, "safe_backup_last_logical_bytes"+label)
 	delete(m.values, "safe_backup_last_uploaded_bytes"+label)
 	delete(m.values, "safe_backup_last_reused_bytes"+label)
 }
 
 func (a *App) refresh(ctx context.Context, c *config.Config) {
-	for name, v := range c.Sources {
-		r, e := a.repository(ctx, c, v.To, nil)
-		if e != nil {
-			continue
+	for name := range c.Sources {
+		a.refreshSource(ctx, c, name)
+	}
+	for _, receiver := range c.Receive {
+		for _, remote := range receiver.Allow {
+			a.refreshSource(ctx, c, strings.Replace(remote, "/", ".", 1))
 		}
-		a.refreshSource(ctx, c, r, name)
 	}
 }
 
-func (a *App) refreshSource(ctx context.Context, c *config.Config, r *repo.Repo, name string) {
+func (a *App) refreshSource(ctx context.Context, c *config.Config, name string) {
+	// Only accepted senders with a matching saved policy have a local history.
+	source, ok := lookupSource(c, name)
+	if !ok || source.To == "" {
+		return
+	}
+	r, e := a.repository(ctx, c, source.To, nil)
+	if e != nil {
+		return
+	}
+
 	// Never hold a metrics or writer lock over the background read. A run,
 	// review or newer refresh for this source supersedes its result.
 	// A previous plan can reach this source after a reload moved it.
-	store := c.Sources[name].To
 	a.mu.RLock()
-	if a.cfg.Sources[name].To != store {
+	if !metricRoute(a.cfg, name, source) {
 		a.mu.RUnlock()
 		return
 	}
@@ -146,7 +215,7 @@ func (a *App) refreshSource(ctx context.Context, c *config.Config, r *repo.Repo,
 	defer a.mu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if generation == m.generation[name] && a.cfg.Sources[name].To == store {
+	if generation == m.generation[name] && metricRoute(a.cfg, name, source) {
 		m.historyLocked(name, rows, len(held))
 	}
 }

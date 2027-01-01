@@ -227,6 +227,43 @@ func readCursor(c *config.Config, path string, full bool) (verification, os.File
 	return v, info, nil
 }
 
+func repositoryHoldPath(c *config.Config, name string) string {
+	return filepath.Join(c.Runtime.State, repositoryScope(c.Stores[name].S3)+".failed")
+}
+
+// A store can be renamed before even opening the repository. Keep a hold
+// beside its lock, independent of the named journal and page directory.
+// An empty, exclusive marker needs no staging file or scratch reservation.
+func holdRepository(c *config.Config, path string) (bool, error) {
+	if err := checkJournalPath(c, path); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0400)
+	if os.IsExist(err) {
+		return true, checkRepositoryHold(path)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return false, err
+	}
+	dir, err := os.Open(c.Runtime.State)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	return false, dir.Sync()
+}
+
+func checkRepositoryHold(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode() != 0400 || info.Size() != 0 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return errors.New("invalid repository verification hold")
+	}
+	return nil
+}
+
 // Only touch a previously validated cursor under the exclusive store lock.
 // No file data is rewritten and no additional directory entry is required.
 func holdCursor(path string, previous os.FileInfo) error {

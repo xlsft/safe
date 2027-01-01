@@ -14,7 +14,8 @@ import (
 	"github.com/xlsft/safe/internal/network"
 )
 
-func TestNetworkCommands(t *testing.T) {
+func setupNetworkCommands(t *testing.T) (string, network.Reply) {
+	t.Helper()
 	d := setupS3(t)
 	t.Setenv("SAFE_HOME", d+"/client")
 	t.Setenv("SAFE_CLIENT_IDENTITY", d+"/device-key")
@@ -37,16 +38,16 @@ sources:
 `, d)
 	must(t, os.WriteFile("child.yaml", []byte(child), 0600))
 	old := slog.Default()
-	defer slog.SetDefault(old)
+	t.Cleanup(func() { slog.SetDefault(old) })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 2)
 	count := 0
-	defer func() {
+	t.Cleanup(func() {
 		cancel()
 		for range count {
 			must(t, <-done)
 		}
-	}()
+	})
 	for _, path := range []string{"parent.yaml", "child.yaml"} {
 		count++
 		go func() { done <- run(ctx, []string{"serve", "-c", path}, io.Discard) }()
@@ -73,13 +74,18 @@ sources:
 	stdin(t, string(ticket))
 	invoke(t, "network", "join", "-c", "child.yaml", "--pin", vault.Device)
 	invoke(t, "nodes")
+	return d, r
+}
+
+func TestNetworkCommands(t *testing.T) {
+	d, r := setupNetworkCommands(t)
 	invoke(t, "run", "tree", "-c", "child.yaml")
 	invoke(t, "status", "web/tree")
 	invoke(t, "snapshots", "web/tree")
 	invoke(t, "download", "web/tree@latest", "--all", "--into", "snapshot.tar")
 	rejected(t, "download", "web/tree@latest", "--all", "--into", "snapshot.tar")
 	rejected(t, "download", "web/tree@latest", "--path", "/missing", "--into", "partial")
-	if _, e = os.Stat("partial"); !os.IsNotExist(e) {
+	if _, e := os.Stat("partial"); !os.IsNotExist(e) {
 		t.Fatal("partial download retained")
 	}
 	rejected(t, "restore", "web/tree@latest", "--into", "arbitrary")

@@ -13,9 +13,10 @@ import (
 // only payload reads during transmission, excluding checksum passes and framing.
 type upload struct {
 	io.ReadSeeker
-	store   *Store
-	sending io.Reader
-	err     error
+	store    *Store
+	sending  io.Reader
+	attempts int
+	err      error
 }
 
 func (u *upload) limit(o *s3.Options) {
@@ -27,6 +28,7 @@ func (u *upload) BeforeTransmit(ctx context.Context, _ *smithyhttp.InterceptorCo
 	if err := u.store.Charge(ctx, 0); err != nil {
 		return err
 	}
+	u.attempts++
 	u.sending = transport.Throttled{Ctx: ctx, R: u.ReadSeeker, Wait: func(ctx context.Context, n int) error {
 		u.err = u.store.Charge(ctx, n)
 		return u.err

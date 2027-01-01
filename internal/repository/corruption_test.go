@@ -72,7 +72,7 @@ func TestCaptureFailures(t *testing.T) {
 	stop()
 	failed(t, r.Begin(canceled, "s", "server", "root", Nonce()).Add(Entry{}, nil))
 	failed(t, newWriter().Add(Entry{Size: 5}, strings.NewReader("short"[:3])))
-	failed(t, newWriter().Add(Entry{Path: make([]byte, maxMeta/2)}, nil))
+	failed(t, newWriter().Add(Entry{Path: make([]byte, MaxEntryMetadata*3/4)}, nil))
 	r.Storage = brokenStore{m, "head", "blocks"}
 	failed(t, newWriter().Add(Entry{Size: 1}, strings.NewReader("x")))
 	r.Storage = brokenStore{m, "create", "manifests"}

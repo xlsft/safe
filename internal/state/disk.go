@@ -114,7 +114,18 @@ func protected(paths []string, st os.FileInfo) bool {
 	}
 	return false
 }
+
 func Lock(dir, name string, exclusive bool) (func(), error) {
+	f, err := LockFile(dir, name, exclusive)
+	if err != nil {
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// LockFile returns the locked file for callers that must pass it to a child.
+// Close releases the lock only after the last inherited descriptor is gone.
+func LockFile(dir, name string, exclusive bool) (*os.File, error) {
 	if e := os.MkdirAll(dir, 0700); e != nil {
 		return nil, e
 	}
@@ -133,7 +144,7 @@ func Lock(dir, name string, exclusive bool) (func(), error) {
 		}
 		return nil, fmt.Errorf("lock %s: %w", name, e)
 	}
-	return func() { f.Close() }, nil
+	return f, nil
 }
 
 // ErrBusy identifies contention on a nonblocking job lock.

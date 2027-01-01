@@ -187,26 +187,22 @@ func (h *hub) step(ctx context.Context, c *Client) error {
 			job.Pending = append(job.Pending, job.command)
 		}
 		job.command = command{Source: reply.Path, ID: reply.ID}
-		if cfg.Sources[job.Source].Parent == "" {
-			job.Result = "failed"
-		} else {
-			// Count transport and worker waits against the lease without clock sync.
-			run := context.WithValue(ctx, commandKey{}, func(q engine.Offer) error {
-				job.Offer = &q
-				return save()
-			})
-			if reply.Lease > 0 {
-				var stop context.CancelFunc
-				run, stop = context.WithDeadline(run, started.Add(reply.Lease))
-				defer stop()
-			}
-			_, e = h.app.RunOccurrence(run, job.Source, job.ID)
-			if run.Err() != nil || errors.Is(e, state.ErrBusy) || errors.Is(e, engine.ErrUnconfirmed) {
-				return nil
-			}
-			if errors.Is(e, engine.ErrParentOffline) {
-				return e
-			}
+		// Count transport and worker waits against the lease without clock sync.
+		run := context.WithValue(ctx, commandKey{}, func(q engine.Offer) error {
+			job.Offer = &q
+			return save()
+		})
+		if reply.Lease > 0 {
+			var stop context.CancelFunc
+			run, stop = context.WithDeadline(run, started.Add(reply.Lease))
+			defer stop()
+		}
+		e = engine.RunCommand(run, h.app, job.Source, job.ID)
+		if run.Err() != nil || errors.Is(e, state.ErrBusy) || errors.Is(e, engine.ErrUnconfirmed) {
+			return nil
+		}
+		if errors.Is(e, engine.ErrParentOffline) {
+			return e
 		}
 	}
 	if job.Result == "" {
@@ -324,10 +320,7 @@ func (h *hub) serve(ctx context.Context) error {
 func Serve(ctx context.Context, a *engine.App) error {
 	c := a.Config()
 	s := share.New(a)
-	ready := make(chan struct{})
-	jobs := []func(context.Context) error{func(ctx context.Context) error {
-		return engine.ServeWithReady(ctx, a, ready)
-	}}
+	var jobs []func(context.Context) error
 	if c.Share != nil {
 		jobs = append(jobs, s.Serve)
 	}
@@ -343,25 +336,27 @@ func Serve(ctx context.Context, a *engine.App) error {
 		}
 		jobs = append(jobs, h.serve)
 		if c.Node.Network != "" {
-			jobs = append(jobs, func(ctx context.Context) error {
-				select {
-				case <-ready:
-					return h.watch(ctx)
-				case <-ctx.Done():
-					return nil
-				}
-			})
+			jobs = append(jobs, h.watch)
 		}
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, len(jobs))
+	// A listener failure cancels the worker. Finish startup cleanup before
+	// any listener can fail or accept requests for this coordinator.
+	ready := make(chan struct{})
+	done := make(chan error, len(jobs)+1)
+	go func() { done <- engine.ServeWithReady(child, a, ready) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ready:
+	}
 	for _, job := range jobs {
 		go func() { done <- job(child) }()
 	}
 	first := <-done
 	cancel()
-	for i := 1; i < len(jobs); i++ {
+	for range jobs {
 		first = errors.Join(first, <-done)
 	}
 	return first

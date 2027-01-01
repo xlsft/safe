@@ -315,7 +315,8 @@ func TestInterruptedWalk(t *testing.T) {
 	if !errors.Is(e, os.ErrNotExist) {
 		t.Fatal(e)
 	}
-	e = writeEntry(io.Discard, repo.Entry{Attrs: map[string][]byte{"huge": make([]byte, 4<<20)}}, nil)
+	large := repo.Attributes{"huge": make([]byte, repo.MaxEntryMetadata*3/4)}
+	e = writeEntry(io.Discard, repo.Entry{Attrs: large}, nil)
 	bad(t, e)
 }
 

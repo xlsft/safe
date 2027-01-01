@@ -85,6 +85,8 @@ Safe preserves extended attribute names and values byte for byte. Upgrade sender
 
 Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata. Restore entries with Linux POSIX ACLs on Linux and entries with native macOS ACLs on macOS. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 
+Capture supports up to 5 MiB of extended attribute names, separators and values per inode. Encoded entry metadata must fit in 7 MiB. This includes macOS resource forks. For metadata larger than 4 MiB, upgrade both ends of SSH and network transfers to v0.4.2 or later. Safe stops the capture on overflow.
+
 ### Capture hooks
 
 Only `sources.<name>.server.hooks` accepts `before` and `after`. Supply one or both. Each is one nonempty list of strings, starting with an absolute executable path followed by literal arguments. Use an operator-managed script for multiple steps. Safe provides no shell expansion or implicit privilege escalation. Treat configurations and includes as executable, trusted input.
@@ -99,6 +101,8 @@ server:
 ```
 
 The operator installs these example programs. The proposed runner requires `--allow-hooks` or the embedded equivalent to enable them. SSH hooks run as the SSH user on the source host. Local hooks run in Safe's own process environment, including its container boundary. A read-only host mount grants no host command execution. Hooks receive a minimal environment without repository or cloud secrets.
+
+Local hooks inherit a lock on file descriptor 3. Keep that descriptor open through the foreground command and its children. This lets a replacement worker detect an unfinished hook after the previous worker exits unexpectedly. Once the process exits, retry cleanup before resuming capture.
 
 Keep local hooks in the foreground and in the process group Safe creates for them. On cancellation Safe terminates the group and waits for it to exit before starting `after`. If a process remains, Safe keeps the cleanup journal. Check the service and the reported process group before retrying `safe cleanup`. A detached process or a remote command can outlive cancellation.
 
@@ -125,6 +129,8 @@ Only an S3 source accepts `include` and `exclude`. Each is an optional nonempty 
 A source needs list and read permissions. Use separate credentials for the destination. Reject a destination that overlaps any source on the same S3 service, even across different profiles. Resolve endpoints and verify separation before writing. For example, a whole-bucket source overlaps every prefix in that bucket.
 
 Each snapshot records the current keys and bytes under the prefix. Safe preserves user metadata, `Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires` and `x-amz-website-redirect-location` for both single and multipart restores. Older snapshots can restore only the headers they recorded.
+
+Safe stores ordinary S3 headers and user metadata as JSON objects. A map with non-UTF-8 bytes uses an array of base64 name and value pairs. Upgrade senders, receivers and restore tools together before taking such snapshots. Older readers cannot decode the new representation. An upgrade cannot recover bytes lost before capture.
 
 Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into an empty prefix outside all configured archives and S3 source selections. Safe compares bucket names and literal prefixes across profiles. A prefix excluded from every source in that bucket is eligible.
 

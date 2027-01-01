@@ -15,8 +15,8 @@ import (
 	"github.com/xlsft/safe/internal/engine"
 )
 
-func TestS3RescanNewStream(t *testing.T) {
-	vault, client, cfg, _ := commandPair(t)
+func rescanSource(t *testing.T, cfg *config.Config, mode string) *atomic.Int32 {
+	t.Helper()
 	endpoint, err := url.Parse(os.Getenv("SAFE_TEST_S3"))
 	must(t, err)
 	store := httputil.NewSingleHostReverseProxy(endpoint)
@@ -31,23 +31,37 @@ func TestS3RescanNewStream(t *testing.T) {
 			fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>file</Key></Contents></ListBucketResult>")
 			return
 		}
+		if mode == "denied" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if mode == "missing" && scans.Load() == 1 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		w.Header().Set("ETag", `"original"`)
 		w.Header().Set("Content-Length", "3")
 		if r.Method == "GET" {
-			if scans.Load() == 1 {
+			if mode == "exhausted" || scans.Load() == 1 {
 				fmt.Fprint(w, "x")
 				return
 			}
 			fmt.Fprint(w, "abc")
 		}
 	}))
-	defer src.Close()
+	t.Cleanup(src.Close)
 	t.Setenv("AWS_ENDPOINT_URL_S3", src.URL)
 	s := cfg.Sources["system"]
 	s.Server = nil
 	s.S3 = &config.S3{Profile: "default", Bucket: "fixture"}
 	s.Limits.Retries = new(1)
 	cfg.Sources["system"] = s
+	return &scans
+}
+
+func TestS3RescanNewStream(t *testing.T) {
+	vault, client, cfg, _ := commandPair(t)
+	scans := rescanSource(t, cfg, "truncated")
 	app, err := engine.Open(t.Context(), cfg, engine.Options{Forward: client.Forward})
 	must(t, err)
 	defer app.Close()

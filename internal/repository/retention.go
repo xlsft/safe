@@ -245,9 +245,15 @@ func (r *Repo) CollectVerified(ctx context.Context, live []Snapshot, grace time.
 			checked = true
 		}
 		for k := range candidates {
-			// An earlier attempt may have stopped partway through this batch.
 			if e := r.Storage.Head(ctx, k); errors.Is(e, ErrMissing) {
-				continue
+				// An interrupted batch may have deleted this block. Confirm
+				// absence before a false 404 can permanently skip it.
+				if _, err := r.get(ctx, k, maxBlock+1); errors.Is(err, ErrMissing) {
+					continue
+				} else if err != nil {
+					return err
+				}
+				return fmt.Errorf("HEAD and GET disagree for retired block %s, retry pruning", k)
 			} else if e != nil {
 				return e
 			}

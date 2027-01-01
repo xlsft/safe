@@ -60,6 +60,11 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 		}
 	}
 	a.mu.Lock()
+	for name, source := range a.cfg.Sources {
+		if !metricRoute(next, name, source) {
+			a.metrics.forgetRoute(name)
+		}
+	}
 	a.cfg = next
 	a.mu.Unlock()
 	return nil
@@ -196,7 +201,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					return e
 				}
 				ticks[k] = t
-				resuming[k] = !t.Due.IsZero()
+				resuming[k] = !t.Due.IsZero() && !t.BeforeCapture
 				delete(reviewAt, k)
 				// Older journals only recorded the first missed occurrence.
 				// Only use its receipt if no later interval was also missed.
@@ -214,14 +219,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				if e = t.Save(c); e != nil {
 					return e
 				}
-			}
-			// Recheck the specific candidate before its deadline and after
-			// external review. Never let a probe postpone the next backup.
-			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
-				if !active && !reviewAt[k].After(now) {
-					ready = append(ready, t)
+				// Another process may have published the recovery. Rebuild
+				// local history without delaying admission of other jobs.
+				plan, name := c, strings.TrimPrefix(k, "run-")
+				if plan.Sources[name].To != "" {
+					wg.Go(func() { a.refreshSource(ctx, plan, name) })
 				}
-				continue
 			}
 			// A crash can leave Due behind after publication. Let the Run
 			// lookup resolve it before testing the deadline.
@@ -241,13 +244,31 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					t.Alert, t.Missed = true, later.Next
 					expired = true
 				}
-			} else if !active && !reconciling && t.ReviewRun == "" {
+			} else if !reconciling && t.ReviewRun != "" && (!active || t.Due.IsZero()) {
+				// The old candidate may have been approved during an outage,
+				// but it cannot satisfy the next occurrence. Only a capture
+				// of that occurrence can still have a timely reply in flight.
+				later := *t
+				later.Missed = t.Next
+				if a.expire(c, &later, now) {
+					later.LastAttempt, later.ReviewRun = "", ""
+					*t, expired = later, true
+				}
+			} else if !active && !reconciling {
 				expired = a.expire(c, t, now)
 			}
 			if expired {
 				if e = t.Save(c); e != nil {
 					return e
 				}
+			}
+			// Recheck the specific candidate before its deadline and after
+			// external review. Never let a probe postpone the next backup.
+			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
+				if !active && !reviewAt[k].After(now) {
+					ready = append(ready, t)
+				}
+				continue
 			}
 			if t.Next.After(now) || active {
 				continue
@@ -300,6 +321,13 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			review := t.Due.IsZero()
 			if review {
 				id = t.ReviewRun
+			}
+			// A crash during this retry may leave a published receipt.
+			if t.BeforeCapture {
+				t.BeforeCapture = false
+				if e = t.Save(c); e != nil {
+					return e
+				}
 			}
 			running[k] = use
 			queued--
@@ -372,22 +400,27 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				}
 				continue
 			}
-			if errors.Is(res.err, local.ErrBusy) {
-				// Another process, stream or export holds a lock. Retry admission
-				// on a later beat with the same durable Due, before any hooks.
-				retryAt[res.k] = time.Now().Add(time.Second)
-				continue
-			}
-			// Preserve the journaled occurrence and original schedule anchor
-			// while the receiver is unreachable. Never retry hooks in this loop.
-			if errors.Is(res.err, ErrParentOffline) {
-				retryAt[res.k] = time.Now().Add(30 * time.Second)
+			if errors.Is(res.err, local.ErrBusy) || errors.Is(res.err, ErrParentOffline) {
+				// Preserve the original deadline across restarts. A failed
+				// admission cannot rule out publication by an earlier process.
+				if !resuming[res.k] && !t.Unconfirmed && strings.HasPrefix(res.k, "run-") {
+					t.BeforeCapture = true
+					if e = t.Save(c); e != nil {
+						return e
+					}
+				}
+				delay := time.Second
+				if errors.Is(res.err, ErrParentOffline) {
+					delay = 30 * time.Second
+				}
+				retryAt[res.k] = time.Now().Add(delay)
 				continue
 			}
 			anchor := time.Now().In(loc)
-			if (resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
+			if (res.err == nil || resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() &&
+				!res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
 				// Coalesce only intervals that were already due at publication.
-				// If the next one elapsed during downtime it needs a new Run.
+				// A delayed reply or downtime can span the next occurrence.
 				anchor = res.snap.Completed.In(loc)
 				if anchor.Before(t.Due) {
 					anchor = t.Due.In(loc)

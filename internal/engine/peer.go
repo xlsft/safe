@@ -13,6 +13,8 @@ import (
 	"github.com/xlsft/safe/internal/transport"
 	"github.com/xlsft/safe/internal/transport/s3client"
 	"io"
+	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -23,6 +25,7 @@ import (
 // Offer carries only the selection fingerprint and retention settings.
 // Paths, login details and hook commands never leave the sender's plan.
 type Offer struct {
+	MayRetry                                     bool `json:"-"` // Local retry budget, never part of the saved route.
 	Probe                                        bool
 	Source, Target, Run, Kind, Selection, Prefix string
 	Tags                                         int
@@ -34,10 +37,13 @@ type Capture func(server.Sink) error
 // ErrParentOffline is only returned before capture and hooks start.
 var ErrParentOffline = errors.New("parent unavailable")
 
+// ErrRescan marks a partial stream discarded for another attempt of the same run.
+var ErrRescan = errors.New("sender restarting S3 scan")
+
 type Forward func(context.Context, Offer, Capture) (repo.Snapshot, error)
 
 func offer(name, run string, s config.Source) Offer {
-	q := Offer{Source: name, Target: s.Parent, Run: run, Kind: "server", Selection: selection(s), Tags: s.Tags, Guard: s.Guard, Keep: s.Keep}
+	q := Offer{Source: name, Target: s.Parent, Run: run, Kind: "server", Selection: selection(s), Tags: s.Tags, Guard: s.Guard, Keep: maps.Clone(s.Keep)}
 	if s.S3 != nil {
 		q.Kind = "s3"
 		q.Prefix = s.S3.Prefix
@@ -65,17 +71,18 @@ func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s
 		return a.capture(ctx, c, name, s, func(v repo.Entry, r io.Reader) error { return add(v, transport.Throttled{Ctx: ctx, R: r, Wait: wait}) })
 	}
 	var snap repo.Snapshot
-	attempt := func() error {
+	attempt := func(mayRetry bool) error {
 		var err error
 		captured = false
+		q.MayRetry = mayRetry
 		snap, err = a.opts.Forward(ctx, q, send)
 		return err
 	}
 	var err error
 	if s.S3 != nil {
-		err = bucket.RetryScan(ctx, *s.Limits.Retries, attempt)
+		err = bucket.RetryStream(ctx, *s.Limits.Retries, attempt)
 	} else {
-		err = attempt()
+		err = attempt(false)
 	}
 	// An early receipt for this Run already reached a terminal state.
 	return snap, !captured && snap.Run == run && snap.ID != "", err
@@ -139,10 +146,16 @@ func (a *App) Receive(ctx context.Context, node, owner string, q Offer, capture 
 		// A read must never create or replace the source's policy.
 		raw, err := secret.File(path, true)
 		var saved policy
-		if err != nil || json.Unmarshal(raw, &saved) != nil || !reflect.DeepEqual(saved, p) {
+		unbound := os.IsNotExist(err)
+		// Only deterministic schedule IDs can refer to a missed admission on
+		// a previous route. A manual nonce still requires a recorded binding.
+		if unbound && len(q.Run) != 64 {
+			return repo.Snapshot{}, ErrUnconfirmed
+		}
+		if !unbound && (err != nil || json.Unmarshal(raw, &saved) != nil || !reflect.DeepEqual(saved, p)) {
 			return repo.Snapshot{}, errors.New("receiver policy or node identity changed")
 		}
-		return a.lookupReceipt(ctx, c, name, q.Run, p.source(c))
+		return a.lookupReceipt(ctx, c, name, q.Run, p.source(c), unbound)
 	}
 	b, _ := json.Marshal(p)
 	if err := state.Write(c, path, b, true); err != nil {
@@ -162,4 +175,15 @@ func (a *App) RunOccurrence(ctx context.Context, name, id string) (repo.Snapshot
 		return repo.Snapshot{}, errors.New("invalid occurrence")
 	}
 	return a.run(ctx, name, id)
+}
+
+// RunCommand admits a polled command only to a parent route. A reload may
+// withdraw that route during the poll, but cannot redirect an admitted run.
+func RunCommand(ctx context.Context, a *App, name, id string) error {
+	c := a.activeConfig()
+	if c.Sources[name].Parent == "" || !runID.MatchString(id) {
+		return errors.New("invalid network command")
+	}
+	_, err := a.executePlan(ctx, c, name, id, nil)
+	return err
 }

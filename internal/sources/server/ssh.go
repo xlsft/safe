@@ -72,7 +72,7 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 			}
 			return nil
 		}
-		if n > 4<<20 {
+		if n > repo.MaxEntryMetadata {
 			return repo.ErrCorrupt
 		}
 		b := make([]byte, n)
@@ -94,10 +94,11 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 }
 
 type Access struct {
-	Server  config.Server
-	Resolve secret.Resolver
-	Dir     string
-	Private []os.FileInfo // Local-only exclusions, including hard links.
+	Server   config.Server
+	Resolve  secret.Resolver
+	Dir      string
+	Private  []os.FileInfo // Local-only exclusions, including hard links.
+	HookLock *os.File
 }
 
 func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume func(io.Reader) error) error {
@@ -202,6 +203,11 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	if a.Server.Local {
 		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
+		// Inherit the lock before exec so a crash of the coordinator cannot
+		// expose a running hook to concurrent cleanup, even before Wait.
+		if a.HookLock != nil {
+			cmd.ExtraFiles = []*os.File{a.HookLock}
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
 		if err := cmd.Start(); err != nil {
@@ -261,8 +267,8 @@ func WriteEntry(out io.Writer, v repo.Entry, r io.Reader) error {
 	if e != nil {
 		return e
 	}
-	if len(b) > 4<<20 {
-		return errors.New("metadata too large")
+	if len(b) > repo.MaxEntryMetadata {
+		return fmt.Errorf("metadata for %q exceeds %d bytes", v.Path, repo.MaxEntryMetadata)
 	}
 	if e = binary.Write(out, binary.BigEndian, uint32(len(b))); e != nil {
 		return e

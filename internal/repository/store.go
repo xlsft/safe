@@ -45,6 +45,9 @@ type keys struct {
 	Recipients []string
 }
 type Repo struct {
+	// Journal and Retry belong to one publication under the source lock.
+	Journal        func([]byte) (func(), error)
+	Retry          *Publication
 	Storage        Storage
 	Config         config.Store
 	ID             string
@@ -251,6 +254,9 @@ func (r *Repo) putObject(ctx context.Context, key string, b []byte, receipt bool
 		previous, readErr := r.get(ctx, key, int64(len(b)))
 		if readErr == nil && bytes.Equal(previous, b) {
 			return nil
+		}
+		if receipt && errors.Is(readErr, ErrMissing) && !refused(e) {
+			return errors.Join(ErrUnconfirmed, e)
 		}
 		if receipt && readErr != nil && !errors.Is(readErr, ErrMissing) {
 			return errors.Join(ErrUnconfirmed, e, readErr)

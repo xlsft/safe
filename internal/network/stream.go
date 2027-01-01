@@ -14,14 +14,25 @@ import (
 
 	"github.com/xlsft/safe/internal/engine"
 	repo "github.com/xlsft/safe/internal/repository"
+	"github.com/xlsft/safe/internal/sources/bucket"
 	"github.com/xlsft/safe/internal/sources/server"
 	"github.com/xlsft/safe/internal/state"
 )
 
-func (c *Client) request(ctx context.Context, q Request, body io.Reader) (*http.Response, error) {
-	r, e := http.NewRequestWithContext(ctx, "POST", c.URL+"/v1", body)
+const rescanTrailer = "X-Safe-Rescan"
+
+type uploadStream struct {
+	io.ReadCloser
+	trailer http.Header
+}
+
+func (c *Client) request(ctx context.Context, q Request, body *uploadStream) (*http.Response, error) {
+	r, e := http.NewRequestWithContext(ctx, "POST", c.URL+"/v1", nil)
 	if e != nil {
 		return nil, e
+	}
+	if body != nil {
+		r.Body, r.Trailer = body.ReadCloser, body.trailer
 	}
 	r.Header.Set("X-Safe", encode(q))
 	return c.http.Do(r)
@@ -57,14 +68,21 @@ func (c *Client) Do(ctx context.Context, q Request, dst io.Writer) (Reply, error
 		return Reply{}, e
 	}
 	defer res.Body.Close()
+	var out Reply
 	if res.StatusCode == 200 && res.Header.Get("Content-Type") == "application/x-tar" {
 		if q.Action != "read" || dst == nil || res.ContentLength <= 0 {
 			return Reply{}, denied
 		}
+		if header := res.Header.Get("X-Safe-Omitted"); header != "" {
+			var counts engine.Omissions
+			if decode(header, &counts) != nil || counts.Hardlinks < 0 || counts.Symlinks < 0 || counts.Special < 0 {
+				return Reply{}, denied
+			}
+			out.Omitted = &counts
+		}
 		_, e = io.CopyN(dst, res.Body, res.ContentLength)
-		return Reply{}, e
+		return out, e
 	}
-	var out Reply
 	e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&out)
 	return check(out, e)
 }
@@ -81,7 +99,11 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 	} else if save != nil {
 		action = "command"
 	}
-	res, e := c.request(ctx, Request{Action: action, Offer: &q}, in)
+	body := &uploadStream{ReadCloser: in}
+	if q.MayRetry {
+		body.trailer = http.Header{rescanTrailer: nil}
+	}
+	res, e := c.request(ctx, Request{Action: action, Offer: &q}, body)
 	if e != nil {
 		return repo.Snapshot{}, errors.Join(engine.ErrParentOffline, e)
 	}
@@ -106,10 +128,20 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 		if e == nil {
 			e = binary.Write(out, binary.BigEndian, uint32(0))
 		}
-		out.CloseWithError(e)
 		if e != nil {
+			// An incomplete SAFE1 stream cannot publish. A trailer can signal
+			// a rescan even halfway through an object, without changing framing.
+			if q.MayRetry && bucket.Interrupted(e) && ctx.Err() == nil {
+				body.trailer.Set(rescanTrailer, "1")
+				out.Close()
+				// Wait for the receiver to release the previous attempt's locks.
+				_ = dec.Decode(&reply)
+			} else {
+				out.CloseWithError(e)
+			}
 			return repo.Snapshot{}, e
 		}
+		out.Close()
 		reply = Reply{}
 		if e = dec.Decode(&reply); e != nil {
 			// The receiver may already have published this occurrence.
@@ -127,7 +159,7 @@ func (c *Client) Forward(ctx context.Context, q engine.Offer, send engine.Captur
 	return *reply.Snapshot, e
 }
 
-func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, command bool, w http.ResponseWriter, body io.ReadCloser) (Reply, error) {
+func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, command bool, w http.ResponseWriter, body uploadStream) (Reply, error) {
 	slots := h.slots[q.Target]
 	if slots == nil {
 		return Reply{}, denied
@@ -159,7 +191,7 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, c
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			return err
 		}
-		return server.Receive(body, q.Kind == "s3", func(v repo.Entry, r io.Reader) error {
+		err := server.Receive(body, q.Kind == "s3", func(v repo.Entry, r io.Reader) error {
 			if q.Kind == "s3" {
 				if v.Kind != "object" || !strings.HasPrefix(string(v.Path), q.Prefix) {
 					return repo.ErrCorrupt
@@ -169,6 +201,10 @@ func (h *hub) upload(ctx context.Context, id string, m Member, q engine.Offer, c
 			}
 			return add(v, r)
 		})
+		if q.Kind == "s3" && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && body.trailer.Get(rescanTrailer) == "1" {
+			return engine.ErrRescan
+		}
+		return err
 	})
 	if errors.Is(e, engine.ErrUnconfirmed) {
 		return Reply{Error: "unconfirmed"}, nil

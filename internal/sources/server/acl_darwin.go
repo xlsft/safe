@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"os"
 	"syscall"
 	"unsafe"
 
+	repo "github.com/xlsft/safe/internal/repository"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,16 +34,11 @@ func validACL(acl []byte) bool {
 		len(acl) == aclHeader+int(binary.LittleEndian.Uint32(acl))*aceSize
 }
 
-func readDarwinACL(path string) ([]byte, error) {
-	p, err := unix.BytePtrFromString(path)
-	if err != nil {
-		return nil, err
-	}
+func fileACL(f *os.File) ([]byte, error) {
 	attrs := securityAttrs()
 	var buf [4 + refSize + fileSecPrefix + maxACL]byte
-	// x/sys exposes Setattrlist but lacks a getattrlist wrapper.
-	_, _, errno := syscall.Syscall6(unix.SYS_GETATTRLIST, uintptr(unsafe.Pointer(p)),
-		uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), unix.FSOPT_NOFOLLOW, 0)
+	_, _, errno := syscall.Syscall6(unix.SYS_FGETATTRLIST, f.Fd(),
+		uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
 	if errno != 0 {
 		return nil, errno
 	}
@@ -68,11 +65,12 @@ func decodeDarwinACL(buf []byte) ([]byte, error) {
 	return bytes.Clone(sec[fileSecPrefix:]), nil
 }
 
-func restoreDarwinACL(path string, acl []byte) error {
+func restoreACL(f *os.File, v repo.Entry) error {
+	acl := v.DarwinACL
 	want := acl
 	if len(acl) == 0 {
 		// A new child can inherit permissions from the restore destination.
-		current, err := readDarwinACL(path)
+		current, err := fileACL(f)
 		if err != nil || len(current) == 0 {
 			return err
 		}
@@ -87,10 +85,12 @@ func restoreDarwinACL(path string, acl []byte) error {
 	binary.LittleEndian.PutUint32(buf[refSize:], fileSecMagic)
 	copy(buf[refSize+fileSecPrefix:], acl)
 	attrs := securityAttrs()
-	if err := unix.Setattrlist(path, &attrs, buf, unix.FSOPT_NOFOLLOW); err != nil {
-		return err
+	_, _, errno := syscall.Syscall6(unix.SYS_FSETATTRLIST, f.Fd(),
+		uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
+	if errno != 0 {
+		return errno
 	}
-	got, err := readDarwinACL(path)
+	got, err := fileACL(f)
 	if err != nil {
 		return err
 	}

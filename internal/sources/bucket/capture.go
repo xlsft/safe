@@ -51,21 +51,14 @@ func Capture(ctx context.Context, c *s3client.Client, add func(repo.Entry, io.Re
 		if *o.ContentLength != aws.ToInt64(v.ContentLength) {
 			return interrupted{errors.New("source changed during capture")}
 		}
-		headers := map[string]string{}
-		for key, p := range map[string]*string{
-			"type": o.ContentType, "disposition": o.ContentDisposition,
-			"encoding": o.ContentEncoding, "language": o.ContentLanguage,
-			"cache": o.CacheControl, "expires": o.ExpiresString,
-			"redirect": o.WebsiteRedirectLocation,
-		} {
-			if p != nil {
-				headers[key] = *p
-			}
+		headers, metadata, e := objectHeaders(o)
+		if e != nil {
+			return e
 		}
 		body := &objectBody{r: o.Body, left: *o.ContentLength}
 		entry := repo.Entry{
 			Kind: "object", Path: []byte(k), Size: *o.ContentLength,
-			Version: aws.ToString(o.VersionId), Headers: headers, Metadata: o.Metadata,
+			Version: aws.ToString(o.VersionId), Headers: headers, Metadata: metadata,
 			Modified: aws.ToTime(o.LastModified).UnixNano(),
 		}
 		e = add(entry, transport.Throttled{Ctx: ctx, R: body, Wait: c.Wait})

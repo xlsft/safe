@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/schedule"
 	"github.com/xlsft/safe/internal/secret"
 	"github.com/xlsft/safe/internal/state"
@@ -26,8 +29,44 @@ func manualPath(c *config.Config, name string) string {
 	return filepath.Join(c.Runtime.State, "manual", fmt.Sprintf("%s-%x.time", name, sha256.Sum256(route)))
 }
 
+// A command can be reconciled after a route change or a newer manual run.
+func recordCommandProbe(c *config.Config, name, target string, snap repo.Snapshot) error {
+	if target == "" || c.Sources[name].Parent != target || snap.Reason != "" {
+		return nil
+	}
+	release, err := state.Lock(c.Runtime.State, "run-"+name, true)
+	if errors.Is(err, state.ErrBusy) {
+		// Leave the command journal pending for another read-only probe.
+		return ErrUnconfirmed
+	}
+	if err != nil {
+		slog.Warn("could not record command for alert recovery", "source", name)
+		return nil
+	}
+	defer release()
+	recordManual(c, name, snap.Completed)
+	return nil
+}
+
 func recordManual(c *config.Config, name string, completed time.Time) {
+	if c.Sources[name].Parent != "" {
+		data, err := secret.File(manualPath(c, name), true)
+		var previous time.Time
+		if err == nil && previous.UnmarshalText(data) == nil &&
+			!previous.After(time.Now()) && previous.After(completed) {
+			return
+		}
+	}
+	recordManualReceipt(c, name, completed, completed)
+}
+
+// A reviewed backup covers intervals through the original hold, but the
+// deadline is judged at approval. Ordinary checkpoints remain one timestamp.
+func recordManualReceipt(c *config.Config, name string, completed, covered time.Time) {
 	data, err := completed.UTC().MarshalText()
+	if err == nil && !covered.Equal(completed) {
+		data, err = covered.UTC().AppendText(append(data, '\n'))
+	}
 	if err == nil {
 		err = state.Write(c, manualPath(c, name), data, false)
 	}
@@ -39,24 +78,39 @@ func recordManual(c *config.Config, name string, completed time.Time) {
 
 func (a *App) recoverManual(c *config.Config, t *schedule.Tick) bool {
 	name, ok := strings.CutPrefix(t.Key, "run-")
-	if !ok || !t.Alert && t.Missed.IsZero() {
+	// Check the first eligible interval before opening an incident, even
+	// when no scheduled attempt has reported a failure yet.
+	if !ok || t.AlertDue().After(time.Now()) {
 		return false
 	}
 	data, err := secret.File(manualPath(c, name), true)
+	stamp, hold, reviewed := bytes.Cut(data, []byte("\n"))
 	var completed time.Time
-	if err != nil || completed.UnmarshalText(data) != nil ||
-		completed.After(time.Now()) || completed.Before(t.AlertDue()) {
+	if err != nil || completed.UnmarshalText(stamp) != nil || completed.After(time.Now()) {
+		return false
+	}
+	covered := completed
+	if reviewed && (covered.UnmarshalText(hold) != nil || covered.After(completed)) {
+		return false
+	}
+	if covered.Before(t.AlertDue()) {
 		return false
 	}
 	// Pending admissions and receipt probes still need their original Run ID.
 	// Only move the alert deadline past the intervals covered by this backup.
 	next := *t
-	if !completed.Before(t.Next) {
+	if reviewed && t.AlertDue().Before(t.Next) {
+		// Missed can predate several failed attempts. Reject a candidate
+		// whose next uncovered interval has already been attempted.
+		next.Next = t.AlertDue()
+	}
+	if !covered.Before(next.Next) {
 		loc, _ := time.LoadLocation(c.Runtime.Timezone)
-		if next.Advance(c.Sources[name].Schedule, completed.In(loc)) != nil {
+		if next.Advance(c.Sources[name].Schedule, covered.In(loc)) != nil || next.Next.Before(t.Next) {
 			return false
 		}
 	}
+	a.manualParentMetric(name, c.Sources[name], completed)
 	a.recoverTick(c, t, completed)
 	t.ReviewRun = ""
 	t.AlertFrom = next.Next

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -35,6 +36,12 @@ func retryAfter(value string) time.Duration {
 }
 
 func Post(ctx context.Context, endpoint, token string, data any) error {
+	return PostWithRetryAfter(ctx, endpoint, token, data, nil)
+}
+
+// PostWithRetryAfter lets an integration read a provider-specific cooldown
+// from a bounded 429 response. A shorter hint never overrides Retry-After.
+func PostWithRetryAfter(ctx context.Context, endpoint, token string, data any, hint func([]byte) time.Duration) error {
 	u, e := url.Parse(endpoint)
 	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return errors.New("invalid integration endpoint")
@@ -63,7 +70,14 @@ func Post(ctx context.Context, endpoint, token string, data any) error {
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return &Rejection{RetryAfter: retryAfter(res.Header.Get("Retry-After"))}
+		delay := retryAfter(res.Header.Get("Retry-After"))
+		if res.StatusCode == http.StatusTooManyRequests && hint != nil {
+			const limit = 16 << 10
+			if b, err := io.ReadAll(io.LimitReader(res.Body, limit+1)); err == nil && len(b) <= limit {
+				delay = max(delay, hint(b))
+			}
+		}
+		return &Rejection{RetryAfter: delay}
 	}
 	return nil
 }

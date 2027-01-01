@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +26,17 @@ func validURL(s string) bool {
 func validRetries(n *int) bool {
 	return n != nil && *n >= 0 && *n <= 10
 }
+
+func validTimeout(s string) bool {
+	d, err := time.ParseDuration(s)
+	return err == nil && d > 0
+}
+
+func validServerPath(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p && !strings.ContainsAny(p, "*?[]\x00")
+}
+
+var deletionPercent = regexp.MustCompile(`^([0-9]|[1-9][0-9]|100)%$`)
 
 func (c *Config) Validate() error {
 	routes := map[string]bool{}
@@ -84,8 +96,8 @@ func (c *Config) Validate() error {
 	if !validRetries(c.Limits.Retries) {
 		return fmt.Errorf("limits.retries: expected a count from 0 to 10")
 	}
-	if _, e := time.ParseDuration(c.Limits.Timeout); e != nil {
-		return fmt.Errorf("limits.timeout: invalid duration")
+	if !validTimeout(c.Limits.Timeout) {
+		return fmt.Errorf("limits.timeout: expected a positive duration")
 	}
 	if c.Share != nil {
 		if !validURL(c.Share.URL) {
@@ -124,6 +136,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("stores.%s.repository.block: unsupported block size", k)
 		}
 		if st.Verify != nil {
+			if st.Verify.Parts < 1 || st.Verify.Parts > 256 {
+				return fmt.Errorf("stores.%s.verify.parts: expected a count from 1 to 256", k)
+			}
 			if _, e := st.Verify.Schedule.Next(now); e != nil {
 				return fmt.Errorf("stores.%s.verify.schedule: %w", k, e)
 			}
@@ -163,21 +178,39 @@ func (c *Config) Validate() error {
 		if !validRetries(s.Limits.Retries) {
 			return f("limits.retries", "expected a count from 0 to 10")
 		}
-		if _, e := time.ParseDuration(s.Limits.Timeout); e != nil || Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
-			return f("limits", "invalid duration or size")
+		if !validTimeout(s.Limits.Timeout) {
+			return f("limits.timeout", "expected a positive duration")
+		}
+		if Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
+			return f("limits", "invalid size")
+		}
+		if v := s.Guard.MaxDeletion; v != "" && !deletionPercent.MatchString(v) {
+			return f("guard.max_deletion", "expected a percentage from 0% to 100%")
 		}
 		if s.Server != nil {
 			if s.S3 != nil {
 				return f("s3", "cannot combine server and s3 inputs")
 			}
 			v := s.Server
+			if v.Local {
+				if v.Host != "" || v.User != "" || v.Port != 0 || v.Identity != (Secret{}) {
+					return f("server", "cannot combine local access and SSH settings")
+				}
+			} else if v.Host == "" {
+				return f("server.host", "required for SSH access")
+			} else if v.User != "" && strings.Contains(v.Host, "@") {
+				return f("server.user", "login already specified in host")
+			}
 			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
-				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {
+				if !validServerPath(p) {
 					return f("server", "invalid path "+p)
 				}
 			}
+			if slices.Contains(v.Exclude, "/") {
+				return f("server.exclude", "cannot exclude the entire tree")
+			}
 			for _, p := range v.Mounts {
-				if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") || !Selected(p, v.Include, v.Exclude, true) {
+				if !validServerPath(p) || !Selected(p, v.Include, v.Exclude, true) {
 					return f("server.mounts", "expected a selected absolute path")
 				}
 			}

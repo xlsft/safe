@@ -249,15 +249,25 @@ func (f netFlags) execute(ctx context.Context, out io.Writer, cmd string, arg fu
 		}
 	}
 	if q.Action == "read" {
-		file, e := os.OpenFile(into, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		// Fail fast for existing paths. The create-only link at commit also
+		// protects a file published by another process during the download.
+		if _, e := os.Lstat(into); e == nil {
+			return &os.PathError{Op: "open", Path: into, Err: os.ErrExist}
+		} else if !os.IsNotExist(e) {
+			return e
+		}
+		file, e := os.CreateTemp(filepath.Dir(into), ".safe-")
 		if e != nil {
 			return e
 		}
-		_, e = c.Do(ctx, q, file)
-		if e = errors.Join(e, file.Close()); e != nil {
-			os.Remove(into)
+		reply, e := c.Do(ctx, q, file)
+		if e != nil {
+			return errors.Join(e, file.Close(), os.Remove(file.Name()))
 		}
-		return e
+		if e = secret.CommitTemp(file, into, nil, true); e != nil || reply.Omitted == nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(reply)
 	}
 	reply, e := c.Do(ctx, q, nil)
 	if e != nil {

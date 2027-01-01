@@ -57,6 +57,10 @@ func (c *Store) Create(ctx context.Context, k string, b []byte) error {
 	_, e := c.API.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: &c.Config.Bucket, Key: c.Key(k), Body: body, IfNoneMatch: aws.String("*"),
 	}, body.limit)
+	// A final refusal cannot rule out an earlier attempt still in flight.
+	if e != nil && body.attempts > 1 && (strings.Contains(k, "/commits/") || strings.Contains(k, "/holds/") || strings.Contains(k, "/rejected/")) {
+		return errors.Join(repo.ErrUnconfirmed, status(e))
+	}
 	return status(e)
 }
 func (c *Store) Delete(ctx context.Context, k string) error {
