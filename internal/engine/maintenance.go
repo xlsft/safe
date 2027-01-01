@@ -69,12 +69,15 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	}()
 	// Revoke approval before touching the cursor. A transient read error
 	// can leave the old success intact, and it may be unsafe to chmod it.
+	hold := repositoryHoldPath(c, name)
+	heldBefore, holdErr := holdRepository(c, hold)
 	const pending = "pending"
 	marker := verificationBase(path) + ".failed"
 	markerID, markerErr := verificationFallback(c, path, marker)
 	if markerErr == nil && markerID == "" {
 		markerErr = local.Write(c, marker, []byte(`{"ID":"`+pending+`"}`), true)
 	}
+	markerErr = errors.Join(markerErr, holdErr)
 	state, previous, e := readCursor(c, path, parts == 1)
 	if e != nil {
 		return errors.Join(e, markerErr)
@@ -118,6 +121,7 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		return e
 	}
+	failed = failed || heldBefore
 	if err := os.Remove(marker); err != nil {
 		return err
 	}
@@ -174,6 +178,14 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	if e = state.save(c, path); e != nil {
 		return e
 	}
+	if !state.Failed {
+		if err := checkRepositoryHold(hold); err != nil {
+			return err
+		}
+		if err := os.Remove(hold); err != nil {
+			return err
+		}
+	}
 	if active != "" && active != state.Generation {
 		// The new cursor is durable. Retry cleanup on the next invocation
 		// if old pages cannot be removed now.
@@ -208,6 +220,10 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 		}
 		if _, err := os.Lstat(verificationBase(path) + ".failed"); !os.IsNotExist(err) {
 			return nil, errors.New("resolve verification failure before pruning")
+		}
+		hold := repositoryHoldPath(c, name)
+		if _, err := os.Lstat(hold); !os.IsNotExist(err) {
+			return nil, errors.New("resolve repository verification failure before pruning")
 		}
 		store.S3.Credentials = maintenance
 		clone := *c
