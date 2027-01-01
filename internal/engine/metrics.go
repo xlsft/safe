@@ -113,10 +113,10 @@ func (m *counters) forgetRoute(source string) {
 	label := fmt.Sprintf("{source=%q}", source)
 	delete(m.latest, label)
 	for _, key := range []string{"safe_snapshots", "safe_holds", "safe_backup_last_duration_seconds",
-		"safe_backup_last_success_timestamp_seconds", "safe_backup_last_logical_bytes",
-		"safe_backup_last_uploaded_bytes", "safe_backup_last_reused_bytes"} {
+		"safe_backup_last_success_timestamp_seconds"} {
 		delete(m.values, key+label)
 	}
+	m.clearSizesLocked(label)
 }
 
 func (a *App) metricHistory(source string, route config.Source, rows []repo.Snapshot, held int) {
@@ -142,6 +142,29 @@ func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) 
 	}
 	delete(m.latest, label)
 	m.values["safe_backup_last_success_timestamp_seconds"+label] = 0
+	m.clearSizesLocked(label)
+}
+
+// A sender has no local receipts. Its manual checkpoint carries only the
+// timestamp. Retain sizes if we already observed the corresponding receipt.
+func (a *App) manualParentMetric(name string, source config.Source, completed time.Time) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if source.Parent == "" || !metricRoute(a.cfg, name, source) {
+		return
+	}
+	m := &a.metrics
+	m.lock()
+	defer m.mu.Unlock()
+	label := fmt.Sprintf("{source=%q}", name)
+	if completed.After(m.latest[label]) {
+		m.latest[label] = completed
+		m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(completed.Unix())
+		m.clearSizesLocked(label)
+	}
+}
+
+func (m *counters) clearSizesLocked(label string) {
 	delete(m.values, "safe_backup_last_logical_bytes"+label)
 	delete(m.values, "safe_backup_last_uploaded_bytes"+label)
 	delete(m.values, "safe_backup_last_reused_bytes"+label)

@@ -81,6 +81,7 @@ func (a *App) recoverManual(c *config.Config, t *schedule.Tick) bool {
 			return false
 		}
 	}
+	a.manualParentMetric(name, c.Sources[name], completed)
 	a.recoverTick(c, t, completed)
 	t.ReviewRun = ""
 	t.AlertFrom = next.Next
