@@ -85,6 +85,8 @@ Safe preserves extended attribute names and values byte for byte. Upgrade sender
 
 Timestamp precision depends on the destination. Safe does not archive access, creation or status-change times. Restore fails if it cannot apply recorded metadata. Restore entries with Linux POSIX ACLs on Linux and entries with native macOS ACLs on macOS. Check the destination account and group mappings before granting access. Older snapshots without recorded macOS ACLs cannot recover those rules.
 
+Capture supports up to 5 MiB of extended attribute names, separators and values per inode. Encoded entry metadata must fit in 7 MiB. This includes macOS resource forks. For metadata larger than 4 MiB, upgrade both ends of SSH and network transfers to v0.4.2 or later. Safe stops the capture on overflow.
+
 ### Capture hooks
 
 Only `sources.<name>.server.hooks` accepts `before` and `after`. Supply one or both. Each is one nonempty list of strings, starting with an absolute executable path followed by literal arguments. Use an operator-managed script for multiple steps. Safe provides no shell expansion or implicit privilege escalation. Treat configurations and includes as executable, trusted input.
