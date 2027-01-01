@@ -86,10 +86,23 @@ func (seen KeySet) Add(key string) error {
 	return nil
 }
 
+// ProbeList validates a single listing page under the configured prefix.
+func (c *Client) ProbeList(ctx context.Context) error {
+	return c.list(ctx, "", true, nil)
+}
+
 func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.Time) error) error {
-	p := s3.NewListObjectsV2Paginator(c.API, &s3.ListObjectsV2Input{
+	return c.list(ctx, prefix, false, fn)
+}
+
+func (c *Client) list(ctx context.Context, prefix string, probe bool, fn func(string, time.Time) error) error {
+	input := &s3.ListObjectsV2Input{
 		Bucket: &c.Config.Bucket, Prefix: c.Key(prefix), EncodingType: types.EncodingTypeUrl,
-	})
+	}
+	if probe {
+		input.MaxKeys = aws.Int32(1)
+	}
+	p := s3.NewListObjectsV2Paginator(c.API, input)
 	tokens := make(map[string]bool)
 	keys := make(KeySet)
 	var requested string
@@ -142,6 +155,9 @@ func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.T
 			if e = keys.Add(key); e != nil {
 				return e
 			}
+		}
+		if probe {
+			return nil
 		}
 		for _, o := range v.Contents {
 			if e = fn(strings.TrimPrefix(*o.Key, c.Config.Prefix), aws.ToTime(o.LastModified)); e != nil {
