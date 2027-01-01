@@ -142,7 +142,10 @@ func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration
 	if len(held) > 0 {
 		return errors.New("unresolved holds")
 	}
-	listed, e := r.History(ctx, "", false)
+	commits := make(map[string]bool)
+	listed, e := r.ObserveHistory(ctx, "", false, func(s Snapshot) {
+		commits[s.ID] = true
+	})
 	if e != nil {
 		return e
 	}
@@ -152,6 +155,7 @@ func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration
 		return ErrInventoryChanged
 	}
 	for _, s := range live {
+		delete(commits, s.ID)
 		if e = r.Check(ctx, s, 0, 0); e != nil {
 			return e
 		}
@@ -172,6 +176,10 @@ func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration
 		if e != nil {
 			return e
 		}
+		if !commits[string(id)] {
+			return ErrInventoryChanged
+		}
+		delete(commits, string(id))
 		done := strings.Replace(k, "/retired/", "/collected/", 1)
 		if previous, e := r.get(ctx, done, 256); e == nil {
 			if string(previous) != string(id) {
@@ -199,6 +207,11 @@ func (r *Repo) Collect(ctx context.Context, live []Snapshot, grace time.Duration
 	})
 	if e != nil {
 		return e
+	}
+	// HEAD hid these commits from live history, but LIST did not supply
+	// their retirement times. Their blocks may still be within grace.
+	if len(commits) != 0 {
+		return ErrInventoryChanged
 	}
 	checked := false
 	candidates := map[string]bool{}
