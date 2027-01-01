@@ -306,8 +306,8 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			use := scheduledStore(c, t.Key)
-			if t.Route.Store != "" || t.Route.Parent != "" {
-				use.name = t.Route.Store
+			if dest := t.Destination(); dest.Store != "" || dest.Parent != "" {
+				use.name = dest.Store
 			}
 			if waiting[use.name] || use.conflicts(running) {
 				waiting[use.name] = true

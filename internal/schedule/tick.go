@@ -41,6 +41,7 @@ type Tick struct {
 	Unconfirmed       bool        `json:",omitempty"`
 	LastAttempt       string      `json:",omitempty"`
 	ReviewRun         string      `json:",omitempty"`
+	ReviewRoute       destination `json:",omitzero"`
 }
 
 // AlertDue skips occurrences already covered by a manual backup, even
@@ -60,18 +61,35 @@ func (t Tick) ID() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(t.Key+t.Revision+t.Due.UTC().String())))
 }
 
+// Destination selects the receipt's route for a review, even if a later
+// occurrence has already used a different destination.
+func (t Tick) Destination() destination {
+	if t.Due.IsZero() {
+		return t.ReviewRoute
+	}
+	return t.Route
+}
+
 // Source returns the original destination with current access settings.
 // A removed or repointed destination cannot establish a missing receipt.
 func (t Tick) Source(c *config.Config) (config.Source, bool) {
 	s := c.Sources[strings.TrimPrefix(t.Key, "run-")]
-	if t.Route == (destination{}) {
+	dest := t.Destination()
+	if dest == (destination{}) {
 		return s, true // Journals written before routing was recorded.
 	}
-	s.To, s.Parent = t.Route.Store, t.Route.Parent
-	return s, t.Route == route(c, s)
+	s.To, s.Parent = dest.Store, dest.Parent
+	return s, dest == route(c, s)
 }
 
 func (t *Tick) Save(c *config.Config) error {
+	if t.ReviewRun == "" {
+		t.ReviewRoute = destination{}
+	} else if t.Due.IsZero() && t.Route != (destination{}) {
+		// Transfer the completed occurrence's route before releasing it.
+		// A reload may already have redirected the source.
+		t.ReviewRoute = t.Route
+	}
 	if t.Due.IsZero() {
 		t.Route = destination{}
 	} else if name, ok := strings.CutPrefix(t.Key, "run-"); ok && t.Route == (destination{}) {
@@ -152,6 +170,7 @@ func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, 
 		next.Alert, next.Missed = true, t.AlertDue()
 		// Run IDs depend on the revision that created the candidate.
 		next.LastAttempt, next.ReviewRun = t.LastAttempt, t.ReviewRun
+		next.ReviewRoute = t.ReviewRoute
 	}
 	if s.Cron != "" {
 		// A new schedule has no covered minutes, even during a clock change.
