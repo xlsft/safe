@@ -48,9 +48,10 @@ func loadMounts(root, table string) (map[string]bool, error) {
 	for sc.Scan() {
 		seen = true
 		a, b, ok := strings.Cut(sc.Text(), " - ")
-		fields := strings.Fields(a)
-		rest := strings.Fields(b)
-		if !ok || len(fields) < 6 || len(rest) == 0 {
+		// mountinfo escapes ASCII spaces in paths but preserves Unicode whitespace.
+		fields := strings.Split(a, " ")
+		fsType, _, _ := strings.Cut(b, " ")
+		if !ok || len(fields) < 6 || fsType == "" {
 			return nil, errors.New("invalid mountinfo")
 		}
 		p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(fields[4])
@@ -65,9 +66,9 @@ func loadMounts(root, table string) (map[string]bool, error) {
 		if !config.Inside(p, root) {
 			continue
 		}
-		switch rest[0] {
+		switch fsType {
 		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "bcachefs":
-			if fields[3] == "/" || rest[0] == "btrfs" {
+			if fields[3] == "/" || fsType == "btrfs" {
 				out[p] = false
 				continue
 			}
