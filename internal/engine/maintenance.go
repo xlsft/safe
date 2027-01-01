@@ -69,10 +69,11 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 	}()
 	// Revoke approval before touching the cursor. A transient read error
 	// can leave the old success intact, and it may be unsafe to chmod it.
+	const pending = "pending"
 	marker := verificationBase(path) + ".failed"
-	hasMarker, markerErr := verificationFallback(c, path, marker)
-	if markerErr == nil && !hasMarker {
-		markerErr = local.Write(c, marker, []byte(`{"ID":"pending"}`), true)
+	markerID, markerErr := verificationFallback(c, path, marker)
+	if markerErr == nil && markerID == "" {
+		markerErr = local.Write(c, marker, []byte(`{"ID":"`+pending+`"}`), true)
 	}
 	state, previous, e := readCursor(c, path, parts == 1)
 	if e != nil {
@@ -92,7 +93,15 @@ func (a *App) verify(ctx context.Context, name string, full bool, timeout time.D
 		}
 		return markerErr
 	}
-	state.Failed = state.Failed || hasMarker
+	// Before v0.3.2 the marker was the previous cursor. Carry its binding
+	// into the replacement before removing the only surviving copy.
+	if markerID != "" && markerID != pending {
+		if state.ID != "" && state.ID != markerID {
+			return errors.New("conflicting verification repository IDs")
+		}
+		state.ID = markerID
+	}
+	state.Failed = state.Failed || markerID != ""
 	failed = state.Failed
 	// A full check never resumes inline rows. Do not re-encode an older
 	// inventory merely to set the failure flag: it may exceed today's budget.

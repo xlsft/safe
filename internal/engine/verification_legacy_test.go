@@ -35,13 +35,7 @@ func TestOversizedVerificationPreservesRepositoryBinding(t *testing.T) {
 	}
 	must(t, os.WriteFile(path, legacy, 0600))
 
-	other := f.plan(t, func(plan string) string {
-		return strings.Replace(plan, "backup/", "other/", 1)
-	})
-	app, err := Open(ctx, other, Options{})
-	must(t, err)
-	defer app.Close()
-	must(t, app.Init(ctx, "archive"))
+	app := openAlternateArchive(t, f)
 	for range 2 {
 		reject(t, app.Verify(ctx, "archive", true))
 	}
@@ -86,4 +80,53 @@ func TestOversizedVerificationRequiresReadableBinding(t *testing.T) {
 	write(`{"ID":"other"}`)
 	_, err = legacyCursorID(path, info)
 	reject(t, err)
+}
+
+func openAlternateArchive(t *testing.T, f *archive) *App {
+	t.Helper()
+	ctx := t.Context()
+	other := f.plan(t, func(plan string) string {
+		return strings.Replace(plan, "backup/", "other/", 1)
+	})
+	app, err := Open(ctx, other, Options{})
+	must(t, err)
+	t.Cleanup(func() { app.Close() })
+	must(t, app.Init(ctx, "archive"))
+	return app
+}
+
+func TestLegacyVerificationMarkerBindsRepository(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	must(t, f.Verify(ctx, "archive", true))
+	path := c.Runtime.State + "/verify-archive.json"
+	// Before v0.3.2 a failed write could leave only the renamed cursor.
+	must(t, os.Rename(path, verificationBase(path)+".failed"))
+	app := openAlternateArchive(t, f)
+	for range 2 {
+		reject(t, app.Verify(ctx, "archive", true))
+	}
+	must(t, f.Verify(ctx, "archive", true))
+}
+
+func TestVerificationReconcilesFailureMarker(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	path := c.Runtime.State + "/verify-archive.json"
+	marker := verificationBase(path) + ".failed"
+	must(t, prepareVerification(path))
+	// The current marker carries no repository binding of its own.
+	pending := []byte(`{"ID":"pending"}`)
+	must(t, os.WriteFile(marker, pending, 0600))
+	must(t, f.Verify(ctx, "archive", true))
+	must(t, os.WriteFile(marker, pending, 0600))
+	must(t, f.Verify(ctx, "archive", true))
+
+	// If both files survived a crash, their bindings must agree.
+	cursor, err := os.ReadFile(path)
+	must(t, err)
+	must(t, os.WriteFile(marker, []byte(`{"ID":"`+repo.Nonce()+`"}`), 0600))
+	reject(t, f.Verify(ctx, "archive", true))
+	must(t, os.WriteFile(marker, cursor, 0600))
+	must(t, f.Verify(ctx, "archive", true))
 }

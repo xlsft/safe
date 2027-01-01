@@ -357,23 +357,23 @@ func (v verification) eachPage(path string, check func([]repo.Snapshot) error) e
 }
 
 // A crash can leave both the failed cursor and its replacement.
-func verificationFallback(c *config.Config, path, marker string) (bool, error) {
+func verificationFallback(c *config.Config, path, marker string) (string, error) {
 	if err := prepareVerification(path); err != nil {
-		return false, err
+		return "", err
 	}
 	if err := checkJournalPath(c, marker); err != nil {
-		return false, err
+		return "", err
 	}
 	b, err := secret.File(marker, true)
 	if os.IsNotExist(err) {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	var old verification
 	if json.Unmarshal(b, &old) != nil || old.ID == "" {
-		return false, errors.New("invalid verification fallback")
+		return "", errors.New("invalid verification fallback")
 	}
-	return true, nil
+	return old.ID, nil
 }
