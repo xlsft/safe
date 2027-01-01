@@ -133,6 +133,9 @@ var cronItem = regexp.MustCompile(`^(\*|[0-9]+(-[0-9]+)?)(/[0-9]+)?$`)
 
 func (s Schedule) Next(t time.Time) (time.Time, error) {
 	if s.Every != "" {
+		if s.Cron != "" {
+			return t, fmt.Errorf("cannot combine cron and every")
+		}
 		d, err := time.ParseDuration(s.Every)
 		if err == nil && d <= 0 {
 			return t, fmt.Errorf("interval must be positive")

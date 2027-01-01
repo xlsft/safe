@@ -127,3 +127,27 @@ func TestSetupDeletion(t *testing.T) {
 		must(t, a.Reload(t.Context(), withGuard(value)))
 	}
 }
+
+func TestSetupCronAndEvery(t *testing.T) {
+	a := setupReloadApp(t)
+	for _, schedule := range []config.Schedule{
+		{Cron: "0 2 * * *", Every: "1m"},
+		{},
+	} {
+		next := a.Config()
+		src := next.Sources["web"]
+		src.Schedule = schedule
+		next.Sources["web"] = src
+		rejectSetupEdit(t, a, next, "sources.web.schedule")
+
+		next = a.Config()
+		next.Stores["archive"].Verify.Schedule = schedule
+		rejectSetupEdit(t, a, next, "stores.archive.verify.schedule")
+	}
+	next := a.Config()
+	src := next.Sources["web"]
+	src.Schedule = config.Schedule{Every: "1m"}
+	next.Sources["web"] = src
+	next.Stores["archive"].Verify.Schedule = config.Schedule{Every: "1h"}
+	must(t, a.Reload(t.Context(), next))
+}
