@@ -118,19 +118,31 @@ func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) 
 }
 
 func (a *App) refresh(ctx context.Context, c *config.Config) {
-	for name, v := range c.Sources {
-		r, e := a.repository(ctx, c, v.To, nil)
-		if e != nil {
-			continue
+	for name := range c.Sources {
+		a.refreshSource(ctx, c, name)
+	}
+	for _, receiver := range c.Receive {
+		for _, remote := range receiver.Allow {
+			a.refreshSource(ctx, c, strings.Replace(remote, "/", ".", 1))
 		}
-		a.refreshSource(ctx, c, r, name)
 	}
 }
 
-func (a *App) refreshSource(ctx context.Context, c *config.Config, r *repo.Repo, name string) {
+func (a *App) refreshSource(ctx context.Context, c *config.Config, name string) {
+	// Only accepted senders with a matching saved policy have a local history.
+	source, ok := lookupSource(c, name)
+	if !ok || source.To == "" {
+		return
+	}
+	r, e := a.repository(ctx, c, source.To, nil)
+	if e != nil {
+		return
+	}
+
 	// Never hold a metrics or writer lock over the background read. A run,
 	// review or newer refresh for this source supersedes its result.
 	// A previous plan can reach this source after a reload moved it.
+	// Receiver routes are immutable until restart.
 	store := c.Sources[name].To
 	a.mu.RLock()
 	if a.cfg.Sources[name].To != store {
