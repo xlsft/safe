@@ -277,9 +277,12 @@ func (a *App) Snapshots(ctx context.Context, store string, held bool) ([]repo.Sn
 	if e != nil {
 		return nil, e
 	}
-	rows, e := r.History(ctx, "", held)
+	rows, holds, _, e := readCheckedHistory(ctx, c, r, "")
 	if e != nil {
 		return nil, e
+	}
+	if held {
+		rows = holds
 	}
 	counts := map[string]int{}
 	for i, v := range rows {
@@ -322,7 +325,11 @@ func (a *App) Lookup(ctx context.Context, store, ref string) (*repo.Repo, repo.S
 	if src == "" || len(ref) == 64 {
 		s, e = r.ResolveID(ctx, src, ref)
 	} else {
-		s, e = r.Resolve(ctx, src, ref, tags)
+		rows, _, _, err := readCheckedHistory(ctx, c, r, src)
+		if err != nil {
+			return r, s, err
+		}
+		s, e = r.ResolveFrom(ctx, rows, ref, tags)
 	}
 	return r, s, e
 }

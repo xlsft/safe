@@ -111,6 +111,11 @@ func (r *Repo) Resolve(ctx context.Context, source, key string, tags int) (Snaps
 	if e != nil {
 		return Snapshot{}, e
 	}
+	return r.ResolveFrom(ctx, rows, key, tags)
+}
+
+// ResolveFrom selects from one source's checked, ordered commits without a second LIST.
+func (r *Repo) ResolveFrom(ctx context.Context, rows []Snapshot, key string, tags int) (Snapshot, error) {
 	for i, s := range rows {
 		if key == s.ID || key == "latest" && i == 0 || s.Tag != "" && key == s.Tag && (tags == 0 || i < tags) {
 			return s, r.ValidateRoot(ctx, s)
