@@ -143,7 +143,13 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		parts = append(parts, types.CompletedPart{ETag: p.ETag, PartNumber: &pn})
 		left -= n
 	}
-	_, e = c.API.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}, IfNoneMatch: in.IfNoneMatch})
-	done = e == nil
-	return e
+	result, e := c.API.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}, IfNoneMatch: in.IfNoneMatch})
+	if e != nil {
+		return e
+	}
+	if strings.TrimSpace(aws.ToString(result.ETag)) == "" {
+		return errors.New("S3 multipart completion missing ETag")
+	}
+	done = true
+	return nil
 }
