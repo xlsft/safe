@@ -29,11 +29,11 @@ type Entry struct {
 	Mode     uint32
 	UID, GID int
 	Modified int64
-	Link     []byte            `json:",omitempty"`
-	Attrs    Attributes        `json:",omitempty"`
-	Headers  map[string]string `json:",omitempty"`
-	Metadata map[string]string `json:",omitempty"`
-	Version  string            `json:",omitempty"`
+	Link     []byte       `json:",omitempty"`
+	Attrs    Attributes   `json:",omitempty"`
+	Headers  HeaderValues `json:",omitempty"`
+	Metadata HeaderValues `json:",omitempty"`
+	Version  string       `json:",omitempty"`
 
 	// Only the root entry carries selected Linux mount boundaries.
 	Mounts [][]byte `json:",omitempty"`
