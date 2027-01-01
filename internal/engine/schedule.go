@@ -100,17 +100,18 @@ func (a *App) Serve(parent context.Context) error {
 // ServeWithReady closes ready after startup recovery, before the first
 // scheduling pass. On startup failure only the return value is signaled.
 func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error {
-	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(a.life, cancel)
-	defer stop()
-	var wg sync.WaitGroup
-	defer func() { cancel(); wg.Wait() }()
 	c := a.activeConfig()
 	unlock, e := local.Lock(c.Runtime.State, "scheduler", true)
 	if e != nil {
 		return e
 	}
 	defer unlock()
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(a.life, cancel)
+	defer stop()
+	// Hold the scheduler lock until workers finish their independent cleanup.
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
 	// Finishing a previous run must not depend on the free space needed
 	// to admit new jobs or on starting the metrics listener.
 	for name := range c.Sources {
