@@ -39,3 +39,13 @@ func TestIncludeGlobDirectoryErrors(t *testing.T) {
 		t.Fatalf("expected lookup error for groups/db, got %v", err)
 	}
 }
+
+func TestMissingGlobDirectoryDiagnostic(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "safe.yaml")
+	if err := os.WriteFile(file, []byte("include: ['absent/*.yaml']"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(file); err == nil || !strings.Contains(err.Error(), "unmatched include absent/*.yaml") {
+		t.Fatalf("missing include diagnostic: %v", err)
+	}
+}

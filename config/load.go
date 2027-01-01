@@ -296,6 +296,9 @@ func (l *loader) read(file string, root bool) error {
 			pat := x.(string)
 			tree := &includeFS{FS: os.DirFS(dir)}
 			names, e := fs.Glob(tree, filepath.ToSlash(filepath.Clean(pat)))
+			if len(names) == 0 && errors.Is(tree.err, fs.ErrNotExist) {
+				return fmt.Errorf("%s: unmatched include %s: %w", file, pat, tree.err)
+			}
 			if tree.err != nil {
 				return fmt.Errorf("%s: include %s: %w", file, pat, tree.err)
 			}
