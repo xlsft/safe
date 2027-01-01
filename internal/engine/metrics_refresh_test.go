@@ -46,3 +46,16 @@ func TestMetricsDelayedRefresh(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+func TestMetricsIgnoreIncompleteHistory(t *testing.T) {
+	f := newArchive(t)
+	ctx, c := t.Context(), f.Config()
+	latest, err := f.Run(ctx, "web")
+	must(t, err)
+	r, err := f.repository(ctx, c, "archive", nil)
+	must(t, err)
+	restore := removeReceipt(t, r, latest, "commits")
+	defer restore()
+	f.refresh(ctx, c)
+	checkSuccessGauges(t, f.App, latest)
+}

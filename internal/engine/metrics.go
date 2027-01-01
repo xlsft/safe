@@ -117,11 +117,11 @@ func (a *App) refresh(ctx context.Context, c *config.Config) {
 		if e != nil {
 			continue
 		}
-		a.refreshSource(ctx, r, name)
+		a.refreshSource(ctx, c, r, name)
 	}
 }
 
-func (a *App) refreshSource(ctx context.Context, r *repo.Repo, name string) {
+func (a *App) refreshSource(ctx context.Context, c *config.Config, r *repo.Repo, name string) {
 	// Never hold a metrics or writer lock over the background read. A run,
 	// review or newer refresh for this source supersedes its result.
 	m := &a.metrics
@@ -130,11 +130,7 @@ func (a *App) refreshSource(ctx context.Context, r *repo.Repo, name string) {
 	generation := m.generation[name]
 	m.mu.Unlock()
 
-	rows, e := r.History(ctx, name, false)
-	if e != nil {
-		return
-	}
-	held, e := r.History(ctx, name, true)
+	rows, held, _, e := readCheckedHistory(ctx, c, r, name)
 	if e != nil {
 		return
 	}
