@@ -190,7 +190,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 		for k, s := range jobs {
 			t := ticks[k]
 			_, active := running[k]
-			if t == nil || !active && !t.Matches(s, c.Runtime.Timezone) {
+			if t == nil || !active && !t.Unconfirmed && !t.Matches(s, c.Runtime.Timezone) {
 				t, e = schedule.Load(c, k, s, now)
 				if e != nil {
 					return e
@@ -289,6 +289,9 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			use := scheduledStore(c, t.Key)
+			if t.Route.Store != "" || t.Route.Parent != "" {
+				use.name = t.Route.Store
+			}
 			if waiting[use.name] || use.conflicts(running) {
 				waiting[use.name] = true
 				continue
@@ -300,17 +303,23 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			}
 			running[k] = use
 			queued--
-			c := c
+			c := c.Clone()
+			source, available := t.Source(c)
 			wg.Go(func() {
 				var err error
 				var snap repo.Snapshot
 				if name, ok := strings.CutPrefix(k, "run-"); ok {
-					if review {
-						snap, err = a.Probe(ctx, name, id)
-					} else if unconfirmed {
-						snap, err = a.ResolveOccurrence(ctx, name, id)
-					} else {
-						snap, err = a.run(ctx, name, id)
+					current := c.Sources[name]
+					switch {
+					case !available:
+						err = ErrUnconfirmed
+					case unconfirmed:
+						snap, err = a.resolveOccurrence(ctx, c, name, id, source)
+					case review || source.To != current.To || source.Parent != current.Parent:
+						// Never start a capture with an obsolete destination.
+						snap, err = a.probe(ctx, c, name, id, source)
+					default:
+						snap, err = a.executePlan(ctx, c, name, id, nil)
 					}
 				} else {
 					timeout, _ := time.ParseDuration(c.Limits.Timeout)

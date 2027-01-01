@@ -15,8 +15,11 @@ import (
 // has no receipt. A failed read is not evidence that publication failed.
 func (a *App) Probe(ctx context.Context, name, run string) (repo.Snapshot, error) {
 	c := a.Config()
-	s, ok := c.Sources[name]
-	if !ok || !runID.MatchString(run) {
+	return a.probe(ctx, c, name, run, c.Sources[name])
+}
+
+func (a *App) probe(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
+	if _, ok := c.Sources[name]; !ok || !runID.MatchString(run) {
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	snap, err := a.lookupReceipt(ctx, c, name, run, s)
@@ -39,10 +42,15 @@ func probeResult(run string, snap repo.Snapshot, err error) (repo.Snapshot, erro
 // ResolveOccurrence reports the first terminal outcome after ErrUnconfirmed.
 // Ordinary replays and review checks use Probe, which never emits events.
 func (a *App) ResolveOccurrence(ctx context.Context, name, run string) (repo.Snapshot, error) {
+	c := a.Config()
+	return a.resolveOccurrence(ctx, c, name, run, c.Sources[name])
+}
+
+func (a *App) resolveOccurrence(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
 	start := time.Now()
-	snap, err := a.Probe(ctx, name, run)
+	snap, err := a.probe(ctx, c, name, run, s)
 	if !errors.Is(err, ErrUnconfirmed) {
-		a.terminal(ctx, name, a.Config().Sources[name].To, run, snap, err, start)
+		a.terminal(ctx, name, s.To, run, snap, err, start)
 	}
 	return snap, err
 }

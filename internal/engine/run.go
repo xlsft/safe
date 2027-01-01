@@ -119,7 +119,10 @@ func (a *App) acquireWorker(ctx context.Context) error {
 }
 
 func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap repo.Snapshot, err error) {
-	c := a.Config()
+	return a.executePlan(ctx, a.Config(), name, run, in)
+}
+
+func (a *App) executePlan(ctx context.Context, c *config.Config, name, run string, in *incoming) (snap repo.Snapshot, err error) {
 	s, ok := c.Sources[name]
 	if in != nil {
 		s, ok = in.policy.source(c), true

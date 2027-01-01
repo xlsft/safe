@@ -16,14 +16,30 @@ import (
 	local "github.com/xlsft/safe/internal/state"
 )
 
+// Keep only routing metadata, never credentials, with a pending occurrence.
+type destination struct {
+	Store, Parent, Location string
+}
+
+func route(c *config.Config, s config.Source) destination {
+	st := c.Stores[s.To].S3
+	address := []string{st.Profile, st.Bucket, st.Prefix}
+	if s.Parent != "" && c.Node != nil {
+		address = []string{c.Node.Network, c.Node.Parent, c.Node.Name}
+	}
+	raw, _ := json.Marshal(address)
+	return destination{s.To, s.Parent, fmt.Sprintf("%x", sha256.Sum256(raw))}
+}
+
 type Tick struct {
 	Key, Revision     string
 	Next, Due, Missed time.Time
 	Alert             bool
-	AlertFrom         time.Time `json:",omitzero"`
-	Unconfirmed       bool      `json:",omitempty"`
-	LastAttempt       string    `json:",omitempty"`
-	ReviewRun         string    `json:",omitempty"`
+	Route             destination `json:",omitzero"`
+	AlertFrom         time.Time   `json:",omitzero"`
+	Unconfirmed       bool        `json:",omitempty"`
+	LastAttempt       string      `json:",omitempty"`
+	ReviewRun         string      `json:",omitempty"`
 }
 
 // AlertDue skips occurrences already covered by a manual backup, even
@@ -42,7 +58,24 @@ func (t Tick) AlertDue() time.Time {
 func (t Tick) ID() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(t.Key+t.Revision+t.Due.UTC().String())))
 }
-func (t Tick) Save(c *config.Config) error {
+
+// Source returns the original destination with current access settings.
+// A removed or repointed destination cannot establish a missing receipt.
+func (t Tick) Source(c *config.Config) (config.Source, bool) {
+	s := c.Sources[strings.TrimPrefix(t.Key, "run-")]
+	if t.Route == (destination{}) {
+		return s, true // Journals written before routing was recorded.
+	}
+	s.To, s.Parent = t.Route.Store, t.Route.Parent
+	return s, t.Route == route(c, s)
+}
+
+func (t *Tick) Save(c *config.Config) error {
+	if t.Due.IsZero() {
+		t.Route = destination{}
+	} else if name, ok := strings.CutPrefix(t.Key, "run-"); ok && t.Route == (destination{}) {
+		t.Route = route(c, c.Sources[name])
+	}
 	b, e := json.Marshal(t)
 	if e != nil {
 		return e
@@ -96,7 +129,7 @@ func Load(c *config.Config, k string, s config.Schedule, now time.Time) (*Tick, 
 		if json.Unmarshal(b, &t) != nil || t.Key != k {
 			return nil, errors.New("bad scheduler journal")
 		}
-		if t.Matches(s, c.Runtime.Timezone) {
+		if t.Unconfirmed || t.Matches(s, c.Runtime.Timezone) {
 			return &t, nil
 		}
 	} else if !os.IsNotExist(e) {
