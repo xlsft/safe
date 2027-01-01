@@ -94,6 +94,9 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	if unbound {
+		if _, err := os.Lstat(publicationPath(c, r, name)); !os.IsNotExist(err) {
+			return repo.Snapshot{}, ErrUnconfirmed
+		}
 		// The parent may have been offline before the first admission.
 		// Only confirm absence on an empty source. Never expose receipts
 		// or update checkpoints if a previous binding was lost.
