@@ -193,6 +193,45 @@ func (a Access) Capture(ctx context.Context, sink Sink) error {
 		return receiveTree(r, v.Mounts, sink)
 	})
 }
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func (a Access) runSSH(ctx context.Context, command string) error {
+	return a.ssh(ctx, command, nil, func(rd io.Reader) error {
+		_, err := io.Copy(io.Discard, rd)
+		return err
+	})
+}
+
+// ProbeHooks checks both executable paths before preparation can change the host.
+func (a Access) ProbeHooks(ctx context.Context) error {
+	var checks []string
+	for _, args := range [][]string{a.Server.Hooks.Before, a.Server.Hooks.After} {
+		if len(args) == 0 {
+			continue
+		}
+		if !filepath.IsAbs(args[0]) {
+			return errors.New("hook requires absolute path")
+		}
+		if a.Server.Local {
+			if _, err := exec.LookPath(args[0]); err != nil {
+				return fmt.Errorf("local hook preflight: %w", err)
+			}
+			continue
+		}
+		path := shellQuote(args[0])
+		checks = append(checks, "test -f "+path, "test -x "+path)
+	}
+	if len(checks) > 0 {
+		if err := a.runSSH(ctx, strings.Join(checks, " && ")); err != nil {
+			return fmt.Errorf("SSH hook preflight: %w", err)
+		}
+	}
+	return nil
+}
+
 func (a Access) Hook(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return nil
@@ -227,9 +266,9 @@ func (a Access) Hook(ctx context.Context, args []string) error {
 	}
 	var quoted []string
 	for _, s := range args {
-		quoted = append(quoted, "'"+strings.ReplaceAll(s, "'", "'\\''")+"'")
+		quoted = append(quoted, shellQuote(s))
 	}
-	return a.ssh(ctx, strings.Join(quoted, " "), nil, func(rd io.Reader) error { _, e := io.Copy(io.Discard, rd); return e })
+	return a.runSSH(ctx, strings.Join(quoted, " "))
 }
 
 // PendingHook prevents cleanup from racing a local hook's remaining children.
