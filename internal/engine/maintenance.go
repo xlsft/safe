@@ -221,10 +221,10 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if apply && r.ID != st.ID {
 		return nil, errors.New("repository changed since verification")
 	}
-	var rows []repo.Snapshot
+	var rows, held []repo.Snapshot
 	var pins receiptPins
 	if apply {
-		rows, _, pins, e = checkedHistory(ctx, c, r, "")
+		rows, held, pins, e = checkedHistory(ctx, c, r, "")
 	} else {
 		rows, _, _, e = readCheckedHistory(ctx, c, r, "")
 	}
@@ -252,7 +252,8 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if !apply {
 		return expired, nil
 	}
-	if st.Inventory != inventory(rows, nil) {
+	// A later LIST may omit a hold already seen in the checked history.
+	if len(held) != 0 || st.Inventory != inventory(rows, nil) {
 		return nil, errors.New("inventory changed or unresolved holds remain, verify again before pruning")
 	}
 	live, e := r.Retire(ctx, rows, expired)
