@@ -59,3 +59,35 @@ func TestReloadExclusiveSourceInput(t *testing.T) {
 		t.Fatal("valid switch to S3 did not take effect")
 	}
 }
+
+func TestReloadPositiveScheduleIntervals(t *testing.T) {
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Recovery = nil
+	a, err := Open(t.Context(), c, Options{AllowHooks: true})
+	must(t, err)
+	defer a.Close()
+
+	for _, every := range []string{"0m", "-1h", "invalid"} {
+		next := a.Config()
+		web := next.Sources["web"]
+		web.Schedule = config.Schedule{Every: every}
+		next.Sources["web"] = web
+		err = a.Reload(t.Context(), next)
+		if err == nil || !strings.Contains(err.Error(), "sources.web.schedule") {
+			t.Errorf("source interval %q: %v", every, err)
+		}
+
+		next = a.Config()
+		next.Stores["archive"].Verify.Schedule = config.Schedule{Every: every}
+		err = a.Reload(t.Context(), next)
+		if err == nil || !strings.Contains(err.Error(), "stores.archive.verify.schedule") {
+			t.Errorf("verification interval %q: %v", every, err)
+		}
+	}
+	active := a.Config()
+	if active.Sources["web"].Schedule != c.Sources["web"].Schedule ||
+		active.Stores["archive"].Verify.Schedule != c.Stores["archive"].Verify.Schedule {
+		t.Fatal("invalid interval replaced an active schedule")
+	}
+}
