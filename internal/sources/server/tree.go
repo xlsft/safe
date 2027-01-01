@@ -94,6 +94,13 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 	if e != nil || n == 0 {
 		return nil, e
 	}
+	// Check the raw list and cumulative values before allocation. A resource
+	// fork can be much larger than a metadata frame, even before base64.
+	const maxAttrs = 5 << 20
+	if n < 0 || n > maxAttrs {
+		return nil, fmt.Errorf("attribute list for %q exceeds %d bytes", path, maxAttrs)
+	}
+	remaining := maxAttrs - n
 	b := make([]byte, n)
 	n, e = list(path, b)
 	if e != nil {
@@ -103,7 +110,7 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 		return nil, fmt.Errorf("attribute list changed during capture: %q", path)
 	}
 	out := map[string][]byte{}
-	for _, name := range strings.Split(string(b), "\x00") {
+	for name := range strings.SplitSeq(string(b), "\x00") {
 		if name == "" {
 			continue
 		}
@@ -111,6 +118,10 @@ func readAttrs(path string, list func(string, []byte) (int, error), get func(str
 		if e != nil {
 			return nil, e
 		}
+		if size < 0 || size > remaining {
+			return nil, fmt.Errorf("attributes for %q exceed %d bytes at %q", path, maxAttrs, name)
+		}
+		remaining -= size
 		val := make([]byte, size)
 		n, e = get(path, name, val)
 		if e != nil {

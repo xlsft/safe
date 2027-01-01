@@ -72,7 +72,7 @@ func Receive(in io.Reader, objects bool, sink Sink) error {
 			}
 			return nil
 		}
-		if n > 4<<20 {
+		if n > repo.MaxEntryMetadata {
 			return repo.ErrCorrupt
 		}
 		b := make([]byte, n)
@@ -261,8 +261,8 @@ func WriteEntry(out io.Writer, v repo.Entry, r io.Reader) error {
 	if e != nil {
 		return e
 	}
-	if len(b) > 4<<20 {
-		return errors.New("metadata too large")
+	if len(b) > repo.MaxEntryMetadata {
+		return fmt.Errorf("metadata for %q exceeds %d bytes", v.Path, repo.MaxEntryMetadata)
 	}
 	if e = binary.Write(out, binary.BigEndian, uint32(len(b))); e != nil {
 		return e

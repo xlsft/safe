@@ -16,6 +16,11 @@ import (
 	"github.com/xlsft/safe/config"
 )
 
+// MaxEntryMetadata bounds one JSON entry on the wire and in the manifest.
+// Large entries get their own page. Leave room for the item and page wrappers
+// without increasing the v1 page size.
+const MaxEntryMetadata = 7 << 20
+
 // Paths are raw bytes to preserve non-UTF8 Linux names. Keys from S3 are opaque.
 type Entry struct {
 	Path     []byte
@@ -93,8 +98,9 @@ func (w *Writer) add(i Item) error {
 	if e != nil {
 		return e
 	}
-	if len(raw) > maxMeta/2 {
-		return errors.New("entry metadata exceeds limit")
+	// The stream carries the entry without the manifest item wrapper.
+	if len(raw) > MaxEntryMetadata+len(`{"Entry":}`) {
+		return fmt.Errorf("entry metadata exceeds %d bytes", MaxEntryMetadata)
 	}
 	if w.size > 0 && w.size+len(raw) > 512<<10 {
 		if e = w.flush(Nonce()); e != nil {
@@ -113,7 +119,7 @@ func (w *Writer) Add(entry Entry, reader io.Reader) error {
 		return errors.New("invalid entry or closed writer")
 	}
 	if e := w.add(Item{Entry: &entry}); e != nil {
-		return e
+		return fmt.Errorf("add %.4096q: %w", entry.Path, e)
 	}
 	if entry.Kind == "hardlink" {
 		// Keep one fixed-size key per distinct target, regardless of path
