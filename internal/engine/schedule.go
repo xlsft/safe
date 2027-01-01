@@ -385,9 +385,10 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				continue
 			}
 			anchor := time.Now().In(loc)
-			if (resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
+			if (res.err == nil || resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() &&
+				!res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
 				// Coalesce only intervals that were already due at publication.
-				// If the next one elapsed during downtime it needs a new Run.
+				// A delayed reply or downtime can span the next occurrence.
 				anchor = res.snap.Completed.In(loc)
 				if anchor.Before(t.Due) {
 					anchor = t.Due.In(loc)
