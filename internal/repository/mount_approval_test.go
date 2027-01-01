@@ -87,3 +87,15 @@ func TestLostMountWithoutRootEntry(t *testing.T) {
 		}
 	}
 }
+
+func TestRequiredMountsUseHeldTree(t *testing.T) {
+	ctx := t.Context()
+	r, m := fresh(t)
+	s := mountCandidate(t, r, "root", true, true)
+	must(t, r.RequireMounts(ctx, s, []string{"/vol"}))
+	failed(t, r.RequireMounts(ctx, s, []string{"/vol", "/other"}))
+	r.Storage = brokenStore{m, "get", s.First}
+	if err := r.RequireMounts(ctx, s, []string{"/vol"}); err != outage {
+		t.Fatalf("expected manifest error, got %v", err)
+	}
+}

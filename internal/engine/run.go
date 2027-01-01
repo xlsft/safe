@@ -434,6 +434,11 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
+		if approve && s.Server != nil && len(s.Server.Mounts) > 0 {
+			if err := r.RequireMounts(ctx, hold, s.Server.Mounts); err != nil {
+				return nil, err
+			}
+		}
 		a.mu.RLock()
 		if a.cfg != c {
 			a.mu.RUnlock()
