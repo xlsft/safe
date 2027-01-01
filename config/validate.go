@@ -171,6 +171,15 @@ func (c *Config) Validate() error {
 				return f("s3", "cannot combine server and s3 inputs")
 			}
 			v := s.Server
+			if v.Local {
+				if v.Host != "" || v.User != "" || v.Port != 0 || v.Identity != (Secret{}) {
+					return f("server", "cannot combine local access and SSH settings")
+				}
+			} else if v.Host == "" {
+				return f("server.host", "required for SSH access")
+			} else if v.User != "" && strings.Contains(v.Host, "@") {
+				return f("server.user", "login already specified in host")
+			}
 			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
 				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {
 					return f("server", "invalid path "+p)

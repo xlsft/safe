@@ -1,0 +1,51 @@
+package engine
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/xlsft/safe/config"
+)
+
+func setupReloadApp(t *testing.T) *App {
+	t.Helper()
+	c, err := config.Load("../../examples/fleet/safe.yaml")
+	must(t, err)
+	c.Recovery = nil // Permit edits to the loaded plan without exporting stale YAML.
+	a, err := Open(t.Context(), c, Options{AllowHooks: true})
+	must(t, err)
+	t.Cleanup(func() { a.Close() })
+	return a
+}
+
+func rejectSetupEdit(t *testing.T, a *App, next *config.Config, path string) {
+	t.Helper()
+	before := a.Config()
+	if err := a.Reload(t.Context(), next); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected reload error for %s, got %v", path, err)
+	}
+	if !reflect.DeepEqual(before, a.Config()) {
+		t.Fatal("failed reload changed the active plan")
+	}
+}
+
+func TestSetupLocalHost(t *testing.T) {
+	a := setupReloadApp(t)
+	for _, server := range []config.Server{
+		{Local: true, Host: "backup"},
+		{Local: true, User: "root"},
+		{Local: true, Port: 2222},
+		{Local: true, Identity: config.Secret{Key: "ssh"}},
+		{},
+		{Host: "root@backup", User: "root"},
+	} {
+		next := a.Config()
+		server.Root = "/"
+		*next.Sources["web"].Server = server
+		rejectSetupEdit(t, a, next, "sources.web.server")
+	}
+	next := a.Config()
+	*next.Sources["web"].Server = config.Server{Root: "/", Host: "db_alias", User: "backup"}
+	must(t, a.Reload(t.Context(), next))
+}
