@@ -147,6 +147,16 @@ func validTreePath(name string) bool {
 	return filepath.IsLocal(name) && filepath.Clean(name) == name && !strings.ContainsRune(name, 0)
 }
 
+// A trailing slash makes the kernel require a directory during lookup.
+// OpenRoot alone opens the final component before checking its type, so a
+// FIFO can block indefinitely even if the context is canceled.
+func openSourceRoot(path string) (*os.Root, error) {
+	if path != "" && !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	return os.OpenRoot(path)
+}
+
 func Capture(ctx context.Context, v config.Server, sink Sink) error {
 	return captureTree(ctx, v, sink, mounts)
 }
@@ -155,7 +165,7 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
-	root, e := os.OpenRoot(abs)
+	root, e := openSourceRoot(abs)
 	if e != nil {
 		return e
 	}

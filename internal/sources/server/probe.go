@@ -16,7 +16,7 @@ import (
 // without walking subtrees, reading file contents or running hooks.
 func (a Access) ProbeLocal(ctx context.Context) error {
 	v := a.Server
-	root, err := os.OpenRoot(v.Root)
+	root, err := openSourceRoot(v.Root)
 	if err != nil {
 		return err
 	}
