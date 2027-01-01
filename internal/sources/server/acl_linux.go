@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	repo "github.com/xlsft/safe/internal/repository"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,9 +31,9 @@ func clearInheritedACL(path string) error {
 
 // An access ACL can itself remove owner write access, and chmod changes
 // its mask. Install it after the ordinary attributes and final mode.
-func restoreAccessACL(path string, attrs map[string][]byte) error {
-	if acl, ok := attrs[accessACL]; ok {
-		return unix.Lsetxattr(path, accessACL, acl, 0)
+func restoreACL(f *os.File, v repo.Entry) error {
+	if acl, ok := v.Attrs[accessACL]; ok {
+		return unix.Fsetxattr(int(f.Fd()), accessACL, acl, 0)
 	}
 	return nil
 }

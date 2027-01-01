@@ -332,18 +332,27 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 	var stack []repo.Entry
 	meta := func(v repo.Entry) error {
 		name := string(v.Path)
+		// Open beneath the restore root while the new inode is still private.
+		// Even a child that fits in PATH_MAX may exceed it under a longer root.
+		var f *os.File
+		if runtime.GOOS == "darwin" || len(v.Attrs) != 0 {
+			var err error
+			f, err = openMetadata(r, name, v.Kind == "symlink")
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+		}
 		if e := r.Lchown(name, v.UID, v.GID); e != nil {
 			return e
 		}
 		// Ordinary attributes need write access. Apply them while the new
 		// inode is private and writable, before restoring a read-only mode.
-		path := filepath.Join(dest, name)
-
 		for k, b := range v.Attrs {
 			if runtime.GOOS == "linux" && k == accessACL {
 				continue
 			}
-			if e := unix.Lsetxattr(path, k, b, 0); e != nil {
+			if e := setFileAttr(f, v.Kind == "symlink", k, b); e != nil {
 				return e
 			}
 		}
@@ -377,10 +386,10 @@ func Restore(ctx context.Context, dest string, each func(Sink) error) error {
 				return err
 			}
 		}
-		if err := restoreDarwinACL(path, v.DarwinACL); err != nil {
+		if err := restoreACL(f, v); err != nil {
 			return fmt.Errorf("restore ACL %q: %w", name, err)
 		}
-		return restoreAccessACL(path, v.Attrs)
+		return nil
 	}
 	pop := func() error { n := len(stack) - 1; v := stack[n]; stack = stack[:n]; return meta(v) }
 	e = each(func(v repo.Entry, rd io.Reader) error {
@@ -510,15 +519,16 @@ func writeFile(f *os.File, r io.Reader, size int64) error {
 	return f.Truncate(size)
 }
 
+func openMetadata(root *os.Root, rel string, link bool) (*os.File, error) {
+	if link {
+		return openSymlink(root, rel)
+	}
+	return root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+}
+
 // A file can be renamed or removed between traversal and open.
 func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, sink Sink) error {
-	var f *os.File
-	var e error
-	if info.Mode()&os.ModeSymlink != 0 {
-		f, e = openSymlink(root, rel)
-	} else {
-		f, e = root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	}
+	f, e := openMetadata(root, rel, info.Mode()&os.ModeSymlink != 0)
 	if e != nil {
 		return e
 	}

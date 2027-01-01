@@ -3,8 +3,6 @@ package server
 import (
 	"os"
 	"path/filepath"
-	"syscall"
-	"unsafe"
 
 	repo "github.com/xlsft/safe/internal/repository"
 	"golang.org/x/sys/unix"
@@ -30,13 +28,10 @@ func captureMetadata(f *os.File, ent *repo.Entry) error {
 	if err != nil {
 		return err
 	}
-	attrs := securityAttrs()
-	var buf [4 + refSize + fileSecPrefix + maxACL]byte
-	_, _, errno := syscall.Syscall6(unix.SYS_FGETATTRLIST, f.Fd(),
-		uintptr(unsafe.Pointer(&attrs)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
-	if errno != 0 {
-		return errno
-	}
-	ent.DarwinACL, err = decodeDarwinACL(buf[:])
+	ent.DarwinACL, err = fileACL(f)
 	return err
+}
+
+func setFileAttr(f *os.File, _ bool, key string, b []byte) error {
+	return unix.Fsetxattr(int(f.Fd()), key, b, 0)
 }

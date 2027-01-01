@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,5 +57,8 @@ func TestRestoreDoesNotInheritPOSIXACL(t *testing.T) {
 func TestACLRestoreRejectsUnavailableDestination(t *testing.T) {
 	path := t.TempDir() + "/gone"
 	bad(t, clearInheritedACL(path))
-	bad(t, restoreAccessACL(path, map[string][]byte{accessACL: {2, 0, 0, 0}}))
+	f, err := os.Create(path)
+	ok(t, err)
+	ok(t, f.Close())
+	bad(t, restoreACL(f, repo.Entry{Attrs: repo.Attributes{accessACL: {2, 0, 0, 0}}}))
 }

@@ -6,7 +6,19 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+
+	repo "github.com/xlsft/safe/internal/repository"
+	"golang.org/x/sys/unix"
 )
+
+func readDarwinACL(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, unix.O_SYMLINK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return fileACL(f)
+}
 
 func TestDarwinACL(t *testing.T) {
 	src, parent := t.TempDir(), t.TempDir()
@@ -43,7 +55,11 @@ func TestDarwinACL(t *testing.T) {
 	bad(t, err)
 	rules, err := readDarwinACL(src + "/file")
 	ok(t, err)
-	bad(t, restoreDarwinACL(src+"/missing", rules))
+	f, err := os.Open(src + "/file")
+	ok(t, err)
+	ok(t, f.Close())
+	bad(t, restoreACL(f, repo.Entry{DarwinACL: rules}))
+	bad(t, restoreACL(f, repo.Entry{}))
 }
 
 func TestRejectMalformedDarwinSecurityAttributes(t *testing.T) {

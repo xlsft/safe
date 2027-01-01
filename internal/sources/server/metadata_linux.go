@@ -24,3 +24,11 @@ func captureMetadata(f *os.File, ent *repo.Entry) error {
 	}
 	return err
 }
+
+func setFileAttr(f *os.File, link bool, key string, b []byte) error {
+	if link {
+		// As for capture, O_PATH requires the proc magic link.
+		return unix.Setxattr(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), key, b, 0)
+	}
+	return unix.Fsetxattr(int(f.Fd()), key, b, 0)
+}
