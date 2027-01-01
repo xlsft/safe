@@ -92,6 +92,7 @@ func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.T
 	})
 	tokens := make(map[string]bool)
 	keys := make(KeySet)
+	var requested string
 	for p.HasMorePages() {
 		v, e := p.NextPage(ctx)
 		if e != nil {
@@ -106,12 +107,18 @@ func (c *Client) Walk(ctx context.Context, prefix string, fn func(string, time.T
 		if len(v.CommonPrefixes) != 0 || v.KeyCount != nil && int(*v.KeyCount) != len(v.Contents) {
 			return errors.New("inconsistent S3 listing: unexpected prefixes or key count")
 		}
+		// Some providers omit the echo. When present it must match the
+		// opaque token sent by the paginator, even with URL-encoded keys.
+		if v.ContinuationToken != nil && *v.ContinuationToken != requested {
+			return errors.New("inconsistent S3 listing: unexpected continuation token")
+		}
 		token := aws.ToString(v.NextContinuationToken)
 		if aws.ToBool(v.IsTruncated) {
 			if token == "" || tokens[token] {
 				return errors.New("incomplete S3 listing: missing or repeated continuation token")
 			}
 			tokens[token] = true
+			requested = token
 		} else if token != "" {
 			return errors.New("inconsistent S3 listing: continuation token on final page")
 		}
