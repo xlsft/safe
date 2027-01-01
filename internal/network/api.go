@@ -287,6 +287,18 @@ func (h *hub) operate(ctx context.Context, id string, m Member, q Request, w htt
 				return out, e
 			}
 			defer x.Close()
+			// A stalled client can block Write even after membership is revoked.
+			// Finish the callback before net/http reuses the response writer.
+			done := make(chan struct{})
+			stop := context.AfterFunc(ctx, func() {
+				defer close(done)
+				http.NewResponseController(w).SetWriteDeadline(time.Now())
+			})
+			defer func() {
+				if !stop() {
+					<-done
+				}
+			}()
 			w.Header().Set("Content-Length", fmt.Sprint(x.Size))
 			w.Header().Set("Content-Type", "application/x-tar")
 			w.WriteHeader(200)
