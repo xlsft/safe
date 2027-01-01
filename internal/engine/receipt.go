@@ -50,6 +50,10 @@ func (a *App) ResolveOccurrence(ctx context.Context, name, run string) (repo.Sna
 func (a *App) resolveOccurrence(ctx context.Context, c *config.Config, name, run string, s config.Source) (repo.Snapshot, error) {
 	start := time.Now()
 	snap, err := a.probe(ctx, c, name, run, s)
+	if err == nil && ctx.Value(commandResultKey{}) != nil {
+		// Legacy command journals did not persist the original offer.
+		err = recordCommandProbe(c, name, s.Parent, snap)
+	}
 	if !errors.Is(err, ErrUnconfirmed) {
 		a.terminal(ctx, name, s, run, snap, err, start)
 	}
@@ -160,6 +164,9 @@ func ResolveCommand(ctx context.Context, a *App, q Offer) error {
 	snap, err := a.opts.Forward(ctx, q, nil)
 	<-a.available
 	snap, err = probeResult(q.Run, snap, err)
+	if err == nil {
+		err = recordCommandProbe(a.activeConfig(), q.Source, q.Target, snap)
+	}
 	if !errors.Is(err, ErrUnconfirmed) {
 		a.terminal(ctx, q.Source, config.Source{Parent: q.Target}, q.Run, snap, err, start)
 	}

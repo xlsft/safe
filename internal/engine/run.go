@@ -167,7 +167,8 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		}
 		defer release()
 		snap, replayed, err = a.forward(ctx, c, name, run, s)
-		if manual && err == nil && snap.Run == run && snap.Reason == "" {
+		// The watcher supplies a durable ID even for a manual request.
+		if (manual || ctx.Value(commandResultKey{}) != nil) && err == nil && snap.Run == run && snap.Reason == "" {
 			recordManual(c, name, snap.Completed)
 		}
 		return snap, err

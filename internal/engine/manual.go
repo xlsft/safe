@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xlsft/safe/config"
+	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/schedule"
 	"github.com/xlsft/safe/internal/secret"
 	"github.com/xlsft/safe/internal/state"
@@ -27,7 +29,34 @@ func manualPath(c *config.Config, name string) string {
 	return filepath.Join(c.Runtime.State, "manual", fmt.Sprintf("%s-%x.time", name, sha256.Sum256(route)))
 }
 
+// A command can be reconciled after a route change or a newer manual run.
+func recordCommandProbe(c *config.Config, name, target string, snap repo.Snapshot) error {
+	if target == "" || c.Sources[name].Parent != target || snap.Reason != "" {
+		return nil
+	}
+	release, err := state.Lock(c.Runtime.State, "run-"+name, true)
+	if errors.Is(err, state.ErrBusy) {
+		// Leave the command journal pending for another read-only probe.
+		return ErrUnconfirmed
+	}
+	if err != nil {
+		slog.Warn("could not record command for alert recovery", "source", name)
+		return nil
+	}
+	defer release()
+	recordManual(c, name, snap.Completed)
+	return nil
+}
+
 func recordManual(c *config.Config, name string, completed time.Time) {
+	if c.Sources[name].Parent != "" {
+		data, err := secret.File(manualPath(c, name), true)
+		var previous time.Time
+		if err == nil && previous.UnmarshalText(data) == nil &&
+			!previous.After(time.Now()) && previous.After(completed) {
+			return
+		}
+	}
 	recordManualReceipt(c, name, completed, completed)
 }
 
