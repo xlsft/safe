@@ -65,6 +65,8 @@ Safe treats `host: backup@dev.example.org` and `{host: dev.example.org, user: ba
 
 **Upgrading from v0.2.0.** Snapshots created with a separate `user` field omitted the login from their selection fingerprint. Expect a one-time hold on the next capture for these sources. Verify the remote account and selected files before approving the snapshot. Existing `user@host` fingerprints stay unchanged.
 
+`safe plan` checks an explicit `server.identity` locally without opening an SSH connection. For SSH sources with hooks, allow the remote shell to check the configured executables with `test -f` and `test -x` before running either hook. Resolve pending cleanup with the original source and hook settings before replacing or removing a source.
+
 Use SSH configuration for identity files, agent and jump hosts. Require a trusted host key. The SSH identity must be able to read the selected tree and its metadata. Do not escalate privileges implicitly.
 
 Copy local filesystems under the root, including separate boot and data partitions. Skip virtual filesystems, volatile mounts, remote mounts and container overlay views. Report skipped mounts and avoid bind mount loops. Never follow symlinks outside the tree. Reject `..` segments and exclusion of the entire root. A read error fails the source.
