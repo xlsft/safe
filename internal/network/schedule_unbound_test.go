@@ -107,7 +107,7 @@ func TestUnboundProbeRequiresEmptySource(t *testing.T) {
 	// Lost receiver state cannot authorize reads or establish absence.
 	policy := filepath.Join(vault.app.Config().Runtime.State, "received", "web.system.json")
 	must(t, os.Remove(policy))
-	for _, run := range []string{published.Run, repo.Nonce()} {
+	for _, run := range []string{published.Run, repo.Nonce(), repo.Nonce() + repo.Nonce()} {
 		snap, err := sender.Probe(t.Context(), "system", run)
 		if !errors.Is(err, engine.ErrUnconfirmed) || errors.Is(err, repo.ErrMissing) || snap.ID != "" {
 			t.Fatal("unbound source with existing history", snap, err)

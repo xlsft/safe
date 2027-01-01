@@ -147,6 +147,11 @@ func (a *App) Receive(ctx context.Context, node, owner string, q Offer, capture 
 		raw, err := secret.File(path, true)
 		var saved policy
 		unbound := os.IsNotExist(err)
+		// Only deterministic schedule IDs can refer to a missed admission on
+		// a previous route. A manual nonce still requires a recorded binding.
+		if unbound && len(q.Run) != 64 {
+			return repo.Snapshot{}, ErrUnconfirmed
+		}
 		if !unbound && (err != nil || json.Unmarshal(raw, &saved) != nil || !reflect.DeepEqual(saved, p)) {
 			return repo.Snapshot{}, errors.New("receiver policy or node identity changed")
 		}
