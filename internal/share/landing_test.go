@@ -23,23 +23,51 @@ func TestLandingReferrerPolicy(t *testing.T) {
 		t.Fatalf("landing page: %d %v", page.Code, page.Header())
 	}
 
-	for _, origin := range []string{"", "null", "https://other.example.org"} {
-		checkLandingClaim(t, h, origin, http.StatusForbidden)
+	checkLandingClaim(t, h, http.StatusForbidden)
+	for _, origin := range []string{"null", "https://other.example.org"} {
+		checkLandingClaim(t, h, http.StatusForbidden, origin)
 	}
-	checkLandingClaim(t, h, s.App.Config().Share.URL, http.StatusSeeOther)
+	checkLandingClaim(t, h, http.StatusSeeOther, s.App.Config().Share.URL)
 }
 
-func checkLandingClaim(t *testing.T, h http.Handler, origin string, want int) {
+func TestLandingBrowserOrigin(t *testing.T) {
+	const configured = "https://Download.Example.ORG:8443"
+	const browser = "https://download.example.org:8443"
+	h := landingService(t, configured).Public()
+	for _, origin := range []string{
+		"http://download.example.org:8443",
+		"https://download.example.org",
+		"https://download.example.org:8444",
+		"https://other.example.org:8443",
+		browser + "/",
+	} {
+		checkLandingClaim(t, h, http.StatusForbidden, origin)
+	}
+	checkLandingClaim(t, h, http.StatusForbidden, configured, "https://other.example.org")
+	checkLandingClaim(t, h, http.StatusSeeOther, browser)
+
+	// Existing clients can still send the exact configured origin.
+	checkLandingClaim(t, landingService(t, configured).Public(), http.StatusSeeOther, configured)
+	for _, tc := range []struct{ configured, origin string }{
+		{"https://Download.Example.ORG", "https://download.example.org"},
+		{"https://Download.Example.ORG:443", "https://download.example.org"},
+		{"https://Download.Example.ORG:08443", browser},
+	} {
+		checkLandingClaim(t, landingService(t, tc.configured).Public(), http.StatusSeeOther, tc.origin)
+	}
+}
+
+func checkLandingClaim(t *testing.T, h http.Handler, want int, origins ...string) {
 	t.Helper()
 	r := httptest.NewRequest("POST", "/claim", strings.NewReader("token=A&code=secretA"))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if origin != "" {
-		r.Header.Set("Origin", origin)
+	for _, origin := range origins {
+		r.Header.Add("Origin", origin)
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != want || w.Header().Get("Referrer-Policy") != "no-referrer" {
-		t.Fatalf("origin %q: status %d, policy %q", origin, w.Code, w.Header().Get("Referrer-Policy"))
+		t.Fatalf("origin %q: status %d, policy %q", origins, w.Code, w.Header().Get("Referrer-Policy"))
 	}
 }
 
@@ -68,7 +96,7 @@ func TestLandingChrome(t *testing.T) {
 	}
 	server := httptest.NewUnstartedServer(nil)
 	defer server.Close()
-	base := "https://" + server.Listener.Addr().String()
+	base := "https://" + strings.Replace(server.Listener.Addr().String(), "127.0.0.1", "LOCALHOST", 1)
 	h := landingService(t, base).Public()
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := httptest.NewRecorder()
@@ -95,7 +123,7 @@ func TestLandingChrome(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, chrome, "--headless", "--user-data-dir="+t.TempDir(),
 		"--disable-background-networking", "--disable-sync", "--no-first-run",
-		"--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+		"--disable-component-update", "--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
 		"--ignore-certificate-errors", "--dump-dom", base+"/#A")
 	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "claim complete") {
 		t.Fatalf("Chrome form submission: %v\n%s", err, out)

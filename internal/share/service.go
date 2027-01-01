@@ -237,9 +237,25 @@ func claimClient(r *http.Request) string {
 	return host
 }
 
+// Browsers lowercase the host, serialize the port in decimal and omit HTTPS
+// port 443. Normalize only the configured origin, never the request header.
+func browserOrigin(origin string) string {
+	origin = strings.ToLower(origin)
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(origin, "https://"))
+	if err != nil {
+		return origin
+	}
+	origin = strings.TrimSuffix(origin, ":"+port)
+	if port = strings.TrimLeft(port, "0"); port != "443" {
+		origin += ":" + port
+	}
+	return origin
+}
+
 func (s *Service) claim(w http.ResponseWriter, r *http.Request) {
 	p := s.App.Config().Share
-	if p == nil || r.Header.Get("Origin") != p.URL {
+	origins := r.Header.Values("Origin")
+	if p == nil || len(origins) != 1 || (origins[0] != p.URL && origins[0] != browserOrigin(p.URL)) {
 		deny(w)
 		return
 	}
