@@ -130,6 +130,8 @@ A source needs list and read permissions. Use separate credentials for the desti
 
 Each snapshot records the current keys and bytes under the prefix. Safe preserves user metadata, `Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `Expires` and `x-amz-website-redirect-location` for both single and multipart restores. Older snapshots can restore only the headers they recorded.
 
+Safe stores ordinary S3 headers and user metadata as JSON objects. A map with non-UTF-8 bytes uses an array of base64 name and value pairs. Upgrade senders, receivers and restore tools together before taking such snapshots. Older readers cannot decode the new representation. An upgrade cannot recover bytes lost before capture.
+
 Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into an empty prefix outside all configured archives and S3 source selections. Safe compares bucket names and literal prefixes across profiles. A prefix excluded from every source in that bucket is eligible.
 
 On a changed object or an interrupted GET, Safe can restart the whole S3 capture within the retry and timeout limits. For restores, allow `s3:GetObject` at the destination. Safe reads each object back and compares its size and SHA-256 against the restored stream. Budget for this additional read. A failed check leaves the written objects in place for inspection. Choose a new empty prefix for another attempt.
