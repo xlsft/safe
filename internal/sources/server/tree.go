@@ -483,7 +483,7 @@ func writeFile(f *os.File, r io.Reader, size int64) error {
 
 // A file can be renamed or removed between traversal and open.
 func captureFile(root *os.Root, rel string, info os.FileInfo, ent repo.Entry, sink Sink) error {
-	f, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, e := root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if e != nil {
 		return e
 	}
