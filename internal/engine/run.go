@@ -448,7 +448,9 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	if e != nil {
 		return e
 	}
+	var heldAt time.Time
 	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
+		heldAt = hold.Completed
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
 			return nil, errors.New("source configuration changed since hold")
 		}
@@ -469,6 +471,11 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 	}
 	if approve {
 		pins.observe(decision)
+		// Scheduled IDs are 64 hex digits and have their own review probe.
+		// Only local manual nonces belong to this scheduler's checkpoint.
+		if _, local := c.Sources[source]; local && len(decision.Run) == 32 {
+			recordManualReceipt(c, source, decision.Completed, heldAt)
+		}
 		rows = append([]repo.Snapshot{decision}, rows...)
 	} else {
 		pins.reject(decision)

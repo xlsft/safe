@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"log/slog"
@@ -27,7 +28,16 @@ func manualPath(c *config.Config, name string) string {
 }
 
 func recordManual(c *config.Config, name string, completed time.Time) {
+	recordManualReceipt(c, name, completed, completed)
+}
+
+// A reviewed backup covers intervals through the original hold, but the
+// deadline is judged at approval. Ordinary checkpoints remain one timestamp.
+func recordManualReceipt(c *config.Config, name string, completed, covered time.Time) {
 	data, err := completed.UTC().MarshalText()
+	if err == nil && !covered.Equal(completed) {
+		data, err = covered.UTC().AppendText(append(data, '\n'))
+	}
 	if err == nil {
 		err = state.Write(c, manualPath(c, name), data, false)
 	}
@@ -45,17 +55,29 @@ func (a *App) recoverManual(c *config.Config, t *schedule.Tick) bool {
 		return false
 	}
 	data, err := secret.File(manualPath(c, name), true)
+	stamp, hold, reviewed := bytes.Cut(data, []byte("\n"))
 	var completed time.Time
-	if err != nil || completed.UnmarshalText(data) != nil ||
-		completed.After(time.Now()) || completed.Before(t.AlertDue()) {
+	if err != nil || completed.UnmarshalText(stamp) != nil || completed.After(time.Now()) {
+		return false
+	}
+	covered := completed
+	if reviewed && (covered.UnmarshalText(hold) != nil || covered.After(completed)) {
+		return false
+	}
+	if covered.Before(t.AlertDue()) {
 		return false
 	}
 	// Pending admissions and receipt probes still need their original Run ID.
 	// Only move the alert deadline past the intervals covered by this backup.
 	next := *t
-	if !completed.Before(t.Next) {
+	if reviewed && t.AlertDue().Before(t.Next) {
+		// Missed can predate several failed attempts. Reject a candidate
+		// whose next uncovered interval has already been attempted.
+		next.Next = t.AlertDue()
+	}
+	if !covered.Before(next.Next) {
 		loc, _ := time.LoadLocation(c.Runtime.Timezone)
-		if next.Advance(c.Sources[name].Schedule, completed.In(loc)) != nil {
+		if next.Advance(c.Sources[name].Schedule, covered.In(loc)) != nil || next.Next.Before(t.Next) {
 			return false
 		}
 	}
