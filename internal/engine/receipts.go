@@ -51,6 +51,7 @@ type receiptPins struct {
 	base    string
 	sources map[string]*receiptScan
 	commits map[string]bool
+	holds   map[string]bool
 }
 
 func (p receiptPins) path(source string) string {
@@ -153,6 +154,7 @@ func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, sou
 		base:    filepath.Join(c.Runtime.State, fmt.Sprintf("receipts-%x-", sha256.Sum256([]byte(r.ID)))),
 		sources: make(map[string]*receiptScan),
 		commits: make(map[string]bool),
+		holds:   make(map[string]bool),
 	}
 	if err = pins.load(c, source); err != nil {
 		return
@@ -163,7 +165,10 @@ func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, sou
 	}); err != nil {
 		return
 	}
-	if held, err = r.ObserveHolds(ctx, source, pins.observe, func(s repo.Snapshot, state string) error {
+	if held, err = r.ObserveHolds(ctx, source, func(s repo.Snapshot) {
+		pins.holds[s.ID] = true
+		pins.observe(s)
+	}, func(s repo.Snapshot, state string) error {
 		if state == "commits" && !pins.commits[s.ID] {
 			return fmt.Errorf("approval missing from inventory for %q: %w", s.Source, repo.ErrCorrupt)
 		}

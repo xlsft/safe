@@ -166,7 +166,7 @@ func (a *App) execute(ctx context.Context, name, run string, in *incoming) (snap
 	if e != nil {
 		return snap, e
 	}
-	previous, e := r.Outcome(ctx, name, run)
+	previous, e := pins.outcome(ctx, c, r, name, run)
 	if !errors.Is(e, repo.ErrMissing) {
 		replayed = previous.ID != ""
 		if e == nil && previous.Reason != "" {

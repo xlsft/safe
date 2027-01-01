@@ -76,12 +76,31 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 		// A missing store descriptor must not be interpreted as a missing run.
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
-	snap, err := r.Outcome(ctx, name, run)
+	rows, held, pins, err := checkedHistory(ctx, c, r, name)
+	if err != nil {
+		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, err)
+	}
+	snap, err := pins.outcome(ctx, c, r, name, run)
 	if err == nil && snap.Reason != "" {
 		return snap, ErrHeld
 	}
 	if err == nil || errors.Is(err, repo.ErrRejected) || errors.Is(err, repo.ErrRetired) {
-		a.refreshSource(ctx, r, name)
+		a.metrics.history(name, rows, len(held))
 	}
 	return snap, err
+}
+
+// A direct GET may see a publication that LIST still omits. Preserve the
+// authenticated receipt, but wait for consistent history before confirming it.
+func (p receiptPins) outcome(ctx context.Context, c *config.Config, r *repo.Repo, name, run string) (repo.Snapshot, error) {
+	s, err := r.Outcome(ctx, name, run)
+	seen := p.commits
+	if s.Reason != "" {
+		seen = p.holds
+	}
+	if s.ID != "" && !seen[s.ID] {
+		p.observe(s)
+		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, p.save(c))
+	}
+	return s, err
 }
