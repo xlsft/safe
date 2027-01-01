@@ -263,6 +263,10 @@ func (r *Repo) ReviewGuarded(ctx context.Context, approved, rows []Snapshot, id 
 			if baseline != s.Baseline {
 				return Snapshot{}, errors.New("approval baseline changed")
 			}
+			// Older versions could hold an incomplete tree before checking mounts.
+			if e := r.checkMountBaseline(ctx, s, approved); e != nil {
+				return Snapshot{}, e
+			}
 			if e := r.CheckMany(ctx, check, 0, 1); e != nil {
 				return Snapshot{}, e
 			}
@@ -299,6 +303,9 @@ func (r *Repo) Guard(ctx context.Context, s Snapshot, c config.Source) (string, 
 
 // GuardAgainst uses the exact baseline checked before capture.
 func (r *Repo) GuardAgainst(ctx context.Context, s Snapshot, c config.Source, rows []Snapshot) (string, error) {
+	if err := r.checkMountBaseline(ctx, s, rows); err != nil {
+		return "", err
+	}
 	if s.Count == 0 {
 		return "empty", nil
 	}
@@ -323,11 +330,6 @@ func (r *Repo) GuardAgainst(ctx context.Context, s Snapshot, c config.Source, ro
 	prev := rows[0]
 	if prev.Selection != s.Selection {
 		return "selection_changed", nil
-	}
-	if s.Kind == "server" && prev.Kind == "server" {
-		if err := r.requirePreviousMounts(ctx, prev, s); err != nil {
-			return "", err
-		}
 	}
 	if c.Guard.MaxDeletion == "" || prev.Count == 0 {
 		return "", nil
