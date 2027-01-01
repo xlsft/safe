@@ -13,14 +13,16 @@ import (
 )
 
 type counters struct {
-	mu     sync.Mutex
-	values map[string]float64
+	mu         sync.Mutex
+	values     map[string]float64
+	generation map[string]uint64
 }
 
 func (m *counters) lock() {
 	m.mu.Lock()
 	if m.values == nil {
 		m.values = map[string]float64{}
+		m.generation = map[string]uint64{}
 	}
 }
 
@@ -52,6 +54,7 @@ func (m *counters) run(source string, s repo.Snapshot, err error, begin time.Tim
 	m.values[fmt.Sprintf("safe_backup_runs_total{source=%q,result=%q}", source, kind)]++
 	m.values["safe_backup_last_duration_seconds"+label] = time.Since(begin).Seconds()
 	if err == nil {
+		m.generation[source]++
 		m.successLocked(label, s)
 	}
 }
@@ -88,9 +91,14 @@ func (a *App) Metrics() http.Handler {
 }
 
 func (m *counters) history(source string, rows []repo.Snapshot, held int) {
-	label := fmt.Sprintf("{source=%q}", source)
 	m.lock()
 	defer m.mu.Unlock()
+	m.generation[source]++
+	m.historyLocked(source, rows, held)
+}
+
+func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) {
+	label := fmt.Sprintf("{source=%q}", source)
 	m.values["safe_snapshots"+label] = float64(len(rows))
 	m.values["safe_holds"+label] = float64(held)
 	if len(rows) > 0 {
@@ -114,12 +122,25 @@ func (a *App) refresh(ctx context.Context, c *config.Config) {
 }
 
 func (a *App) refreshSource(ctx context.Context, r *repo.Repo, name string) {
+	// Never hold a metrics or writer lock over the background read. A run,
+	// review or newer refresh for this source supersedes its result.
+	m := &a.metrics
+	m.lock()
+	m.generation[name]++
+	generation := m.generation[name]
+	m.mu.Unlock()
+
 	rows, e := r.History(ctx, name, false)
 	if e != nil {
 		return
 	}
 	held, e := r.History(ctx, name, true)
-	if e == nil {
-		a.metrics.history(name, rows, len(held))
+	if e != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if generation == m.generation[name] {
+		m.historyLocked(name, rows, len(held))
 	}
 }
