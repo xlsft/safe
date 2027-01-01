@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -313,7 +314,8 @@ func (a *App) deliveryLoop(ctx context.Context, name string, drain bool) {
 			if drain {
 				return
 			}
-			wait = delay
+			// Spread simultaneous retries even at the cap. Provider deadlines are floors.
+			wait = delay*3/4 + rand.N(delay/4)
 			if rejection, ok := errors.AsType[*webhook.Rejection](e); ok {
 				wait = max(wait, rejection.RetryAfter)
 			}

@@ -165,19 +165,20 @@ func TestWebhookRetryAfter(t *testing.T) {
 			status int
 			header string
 			wait   time.Duration
+			jitter bool
 		}{
-			{429, "30", 30 * time.Second},
-			{503, start.Add(7 * time.Minute).Format(http.TimeFormat), 6*time.Minute + 30*time.Second},
-			{429, "1", 4 * time.Second},
-			{429, "0", 8 * time.Second},
-			{429, start.Format(http.TimeFormat), 16 * time.Second},
-			{429, "invalid", 32 * time.Second},
-			{429, "10000000000", 64 * time.Second},
+			{429, "30", 30 * time.Second, false},
+			{503, start.Add(7 * time.Minute).Format(http.TimeFormat), 6*time.Minute + 30*time.Second, false},
+			{429, "1", 4 * time.Second, true},
+			{429, "0", 8 * time.Second, true},
+			{429, start.Format(http.TimeFormat), 16 * time.Second, true},
+			{429, "invalid", 32 * time.Second, true},
+			{429, "10000000000", 64 * time.Second, true},
 		}
-		next := start
+		earliest, latest := start, start
 		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
-			if now := time.Now(); !now.Equal(next) {
-				t.Errorf("retried after %v, want %v", now.Sub(start), next.Sub(start))
+			if now := time.Now(); now.Before(earliest) || now.After(latest) {
+				t.Errorf("retried after %v, want [%v,%v]", now.Sub(start), earliest.Sub(start), latest.Sub(start))
 			}
 			if len(steps) == 0 {
 				cancel()
@@ -185,7 +186,12 @@ func TestWebhookRetryAfter(t *testing.T) {
 			}
 			step := steps[0]
 			steps = steps[1:]
-			next = next.Add(step.wait)
+			latest = time.Now().Add(step.wait)
+			earliest = latest
+			if step.jitter {
+				earliest = latest.Add(-step.wait / 4)
+				latest = latest.Add(-time.Nanosecond)
+			}
 			return &http.Response{StatusCode: step.status, Header: http.Header{"Retry-After": {step.header}}, Body: http.NoBody}, nil
 		})
 		a.deliver(ctx, "audit")
