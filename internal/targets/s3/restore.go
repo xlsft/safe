@@ -89,7 +89,9 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 			return repo.ErrCorrupt
 		}
 		expected.Write(b)
-		in.Body = bytes.NewReader(b)
+		body := &upload{ReadSeeker: bytes.NewReader(b), store: c}
+		in.Body = body
+		opts = append(opts, body.limit)
 		_, e = c.API.PutObject(ctx, in, opts...)
 		if e != nil {
 			return e
@@ -151,7 +153,10 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 			body = replay
 		}
 		pn := int32(len(parts) + 1)
-		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: body})
+		partBody := &upload{ReadSeeker: body, store: c}
+		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: partBody,
+		}, partBody.limit)
 		if e != nil {
 			return e
 		}

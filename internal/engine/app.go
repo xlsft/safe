@@ -379,6 +379,7 @@ func (a *App) Restore(ctx context.Context, store, ref, dest string) error {
 	if e = b.Walk(ctx, "", func(string, time.Time) error { return errors.New("destination is not empty") }); e != nil {
 		return e
 	}
+	b.Wait = a.wait(nil)
 	return b.RestoreSnapshot(ctx, s.Prefix, func(visit func(repo.Entry, io.Reader) error) error {
 		return r.Each(ctx, s, visit)
 	})
