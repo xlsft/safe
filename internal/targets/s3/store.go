@@ -53,10 +53,10 @@ func (c *Store) Get(ctx context.Context, k string, limit int64) ([]byte, error) 
 	return secret.Read(transport.Throttled{Ctx: ctx, R: v.Body, Wait: c.Wait}, limit)
 }
 func (c *Store) Create(ctx context.Context, k string, b []byte) error {
-	if e := c.Charge(ctx, len(b)); e != nil {
-		return e
-	}
-	_, e := c.API.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.Config.Bucket, Key: c.Key(k), Body: bytes.NewReader(b), IfNoneMatch: aws.String("*")})
+	body := &upload{ReadSeeker: bytes.NewReader(b), store: c}
+	_, e := c.API.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: &c.Config.Bucket, Key: c.Key(k), Body: body, IfNoneMatch: aws.String("*"),
+	}, body.limit)
 	return status(e)
 }
 func (c *Store) Delete(ctx context.Context, k string) error {
