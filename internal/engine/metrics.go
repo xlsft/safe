@@ -148,6 +148,12 @@ func (m *counters) historyLocked(source string, rows []repo.Snapshot, held int) 
 // A sender has no local receipts. Its manual checkpoint carries only the
 // timestamp. Retain sizes if we already observed the corresponding receipt.
 func (a *App) manualParentMetric(name string, source config.Source, completed time.Time) {
+	a.parentMetric(name, source, completed, nil)
+}
+
+// A successful review probe supplies the receipt without another attempt.
+// It can also fill in sizes missing from a checkpoint for the same instant.
+func (a *App) parentMetric(name string, source config.Source, completed time.Time, snap *repo.Snapshot) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if source.Parent == "" || !metricRoute(a.cfg, name, source) {
@@ -157,7 +163,9 @@ func (a *App) manualParentMetric(name string, source config.Source, completed ti
 	m.lock()
 	defer m.mu.Unlock()
 	label := fmt.Sprintf("{source=%q}", name)
-	if completed.After(m.latest[label]) {
+	if snap != nil && !completed.Before(m.latest[label]) {
+		m.successLocked(label, *snap)
+	} else if completed.After(m.latest[label]) {
 		m.latest[label] = completed
 		m.values["safe_backup_last_success_timestamp_seconds"+label] = float64(completed.Unix())
 		m.clearSizesLocked(label)

@@ -24,7 +24,11 @@ func (a *App) probe(ctx context.Context, c *config.Config, name, run string, s c
 		return repo.Snapshot{}, ErrUnconfirmed
 	}
 	snap, err := a.lookupReceipt(ctx, c, name, run, s, false)
-	return probeResult(run, snap, err)
+	snap, err = probeResult(run, snap, err)
+	if err == nil && s.Parent != "" && snap.Reason == "" && ctx.Value(commandResultKey{}) == nil {
+		a.parentMetric(name, s, snap.Completed, &snap)
+	}
+	return snap, err
 }
 
 func probeResult(run string, snap repo.Snapshot, err error) (repo.Snapshot, error) {
