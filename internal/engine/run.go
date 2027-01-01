@@ -191,6 +191,29 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 	if e != nil {
 		return snap, e
 	}
+	pending, e := pendingPublication(ctx, c, r, name, rows, held)
+	if e != nil {
+		return snap, e
+	}
+	if pending != nil {
+		if pending.Review {
+			return snap, ErrUnconfirmed
+		}
+		r.Retry = pending
+		_, e = r.Commit(ctx, pending.Snapshot, pending.Reason)
+		if e != nil {
+			// Failure now cannot disprove an earlier PUT.
+			return snap, fmt.Errorf("%w: %v", ErrUnconfirmed, e)
+		}
+		r.Retry = nil
+		rows, held, pins, e = checkedRunHistory(ctx, c, r, name, run)
+		if e != nil || !slices.Contains(rows, pending.Snapshot) && !slices.Contains(held, pending.Snapshot) {
+			return snap, ErrUnconfirmed
+		}
+		if e = os.Remove(publicationPath(c, r, name)); e != nil {
+			return snap, fmt.Errorf("%w: %v", ErrUnconfirmed, e)
+		}
+	}
 	previous, e := pins.outcome(ctx, c, r, name, run)
 	if !errors.Is(e, repo.ErrMissing) {
 		replayed = previous.ID != ""
@@ -466,6 +489,16 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		return e
 	}
 	var heldAt time.Time
+	candidate, e := pendingPublication(ctx, c, r, source, rows, held)
+	if e != nil {
+		return e
+	}
+	if candidate != nil {
+		if !candidate.Review || candidate.ID != id || candidate.Reject == approve {
+			return ErrUnconfirmed
+		}
+		r.Retry = candidate
+	}
 	decision, e := r.ReviewGuarded(ctx, rows, held, id, approve, func(hold repo.Snapshot) (func(), error) {
 		heldAt = hold.Completed
 		if approve && !strings.Contains(source, ".") && hold.Selection != selection(s) {
@@ -483,6 +516,12 @@ func (a *App) Review(ctx context.Context, source, id string, approve bool) error
 		}
 		return a.mu.RUnlock, nil
 	})
+	if candidate != nil {
+		if e != nil {
+			return fmt.Errorf("%w: %v", ErrUnconfirmed, e)
+		}
+		_ = os.Remove(publicationPath(c, r, source))
+	}
 	if e != nil {
 		return e
 	}

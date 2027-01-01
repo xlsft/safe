@@ -240,6 +240,9 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	var rows, held []repo.Snapshot
 	var pins receiptPins
 	if apply {
+		if e = checkPublications(c, r); e != nil {
+			return nil, e
+		}
 		rows, held, pins, e = checkedHistory(ctx, c, r, "")
 	} else {
 		rows, _, _, e = readCheckedHistory(ctx, c, r, "")

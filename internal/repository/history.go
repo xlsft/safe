@@ -199,11 +199,11 @@ func (r *Repo) Commit(ctx context.Context, s Snapshot, reason string) (Snapshot,
 	if e := r.CheckMany(ctx, []Snapshot{s}, 0, 1); e != nil {
 		return s, e
 	}
-	return r.publish(ctx, s, reason)
+	return r.publish(ctx, s, reason, false)
 }
 
 // publish writes a receipt only after the caller has verified the payload.
-func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot, error) {
+func (r *Repo) publish(ctx context.Context, s Snapshot, reason string, review bool) (Snapshot, error) {
 	kind := "commits"
 	if reason != "" {
 		kind = "holds"
@@ -231,7 +231,7 @@ func (r *Repo) publish(ctx context.Context, s Snapshot, reason string) (Snapshot
 	if e != nil {
 		return s, e
 	}
-	return s, r.putObject(ctx, r.record(s, kind), b, true)
+	return s, r.putReceipt(ctx, Publication{Snapshot: s, Review: review}, kind, b)
 }
 func (r *Repo) Review(ctx context.Context, source, id string, approve bool) error {
 	rows, e := r.History(ctx, source, true)
@@ -279,10 +279,13 @@ func (r *Repo) ReviewGuarded(ctx context.Context, approved, rows []Snapshot, id 
 			defer release()
 		}
 		if !approve {
-			return s, r.putObject(ctx, r.record(s, "rejected"), []byte(s.ID), true)
+			return s, r.putReceipt(ctx, Publication{Snapshot: s, Review: true, Reject: true}, "rejected", []byte(s.ID))
 		}
 		s.Completed = time.Time{} // Approval publishes a new receipt for the same root.
-		return r.publish(ctx, s, "")
+		if r.Retry != nil {
+			s.Completed = r.Retry.Completed
+		}
+		return r.publish(ctx, s, "", true)
 	}
 	return Snapshot{}, ErrMissing
 }

@@ -92,6 +92,9 @@ func (a *App) lookupReceipt(ctx context.Context, c *config.Config, name, run str
 	if err != nil {
 		return repo.Snapshot{}, errors.Join(ErrUnconfirmed, err)
 	}
+	if pending, e := pendingPublication(ctx, c, r, name, rows, held); e != nil || pending != nil {
+		return repo.Snapshot{}, ErrUnconfirmed
+	}
 	snap, err := pins.outcome(ctx, c, r, name, run)
 	if err == nil && snap.Reason != "" {
 		return snap, ErrHeld
