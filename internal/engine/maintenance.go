@@ -216,7 +216,7 @@ func (a *App) Prune(ctx context.Context, name string, maintenance config.Secret,
 	if apply {
 		rows, _, _, e = checkedHistory(ctx, c, r, "")
 	} else {
-		rows, e = r.History(ctx, "", false)
+		rows, _, _, e = readCheckedHistory(ctx, c, r, "")
 	}
 	if e != nil {
 		return nil, e
