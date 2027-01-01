@@ -26,6 +26,11 @@ func validRetries(n *int) bool {
 	return n != nil && *n >= 0 && *n <= 10
 }
 
+func validTimeout(s string) bool {
+	d, err := time.ParseDuration(s)
+	return err == nil && d > 0
+}
+
 func (c *Config) Validate() error {
 	routes := map[string]bool{}
 	if n := c.Node; n != nil {
@@ -84,8 +89,8 @@ func (c *Config) Validate() error {
 	if !validRetries(c.Limits.Retries) {
 		return fmt.Errorf("limits.retries: expected a count from 0 to 10")
 	}
-	if _, e := time.ParseDuration(c.Limits.Timeout); e != nil {
-		return fmt.Errorf("limits.timeout: invalid duration")
+	if !validTimeout(c.Limits.Timeout) {
+		return fmt.Errorf("limits.timeout: expected a positive duration")
 	}
 	if c.Share != nil {
 		if !validURL(c.Share.URL) {
@@ -163,8 +168,11 @@ func (c *Config) Validate() error {
 		if !validRetries(s.Limits.Retries) {
 			return f("limits.retries", "expected a count from 0 to 10")
 		}
-		if _, e := time.ParseDuration(s.Limits.Timeout); e != nil || Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
-			return f("limits", "invalid duration or size")
+		if !validTimeout(s.Limits.Timeout) {
+			return f("limits.timeout", "expected a positive duration")
+		}
+		if Bytes(s.Limits.Bandwidth) < 0 || Bytes(s.Guard.MinSize) < 0 {
+			return f("limits", "invalid size")
 		}
 		if s.Server != nil {
 			if s.S3 != nil {

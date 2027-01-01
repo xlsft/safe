@@ -49,3 +49,28 @@ func TestSetupLocalHost(t *testing.T) {
 	*next.Sources["web"].Server = config.Server{Root: "/", Host: "db_alias", User: "backup"}
 	must(t, a.Reload(t.Context(), next))
 }
+
+func TestSetupZeroTimeout(t *testing.T) {
+	a := setupReloadApp(t)
+	for _, timeout := range []string{"0m", "-1h", "invalid"} {
+		next := a.Config()
+		src := next.Sources["web"]
+		src.Limits.Timeout = timeout
+		next.Sources["web"] = src
+		rejectSetupEdit(t, a, next, "sources.web.limits.timeout")
+
+		next = a.Config()
+		next.Limits.Timeout = timeout
+		rejectSetupEdit(t, a, next, "limits.timeout")
+	}
+	next := a.Config()
+	next.Limits.Timeout = "1h"
+	src := next.Sources["web"]
+	src.Limits.Timeout = ""
+	next.Sources["web"] = src
+	next.Defaults()
+	must(t, a.Reload(t.Context(), next))
+	if got := a.Config().Sources["web"].Limits.Timeout; got != "1h" {
+		t.Fatalf("unexpected inherited timeout %q", got)
+	}
+}
