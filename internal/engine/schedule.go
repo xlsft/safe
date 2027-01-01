@@ -226,14 +226,6 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					wg.Go(func() { a.refreshSource(ctx, plan, name) })
 				}
 			}
-			// Recheck the specific candidate before its deadline and after
-			// external review. Never let a probe postpone the next backup.
-			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
-				if !active && !reviewAt[k].After(now) {
-					ready = append(ready, t)
-				}
-				continue
-			}
 			// A crash can leave Due behind after publication. Let the Run
 			// lookup resolve it before testing the deadline.
 			// While a backup runs its final reply may arrive after the
@@ -252,13 +244,31 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 					t.Alert, t.Missed = true, later.Next
 					expired = true
 				}
-			} else if !active && !reconciling && t.ReviewRun == "" {
+			} else if !reconciling && t.ReviewRun != "" && (!active || t.Due.IsZero()) {
+				// The old candidate may have been approved during an outage,
+				// but it cannot satisfy the next occurrence. Only a capture
+				// of that occurrence can still have a timely reply in flight.
+				later := *t
+				later.Missed = t.Next
+				if a.expire(c, &later, now) {
+					later.LastAttempt, later.ReviewRun = "", ""
+					*t, expired = later, true
+				}
+			} else if !active && !reconciling {
 				expired = a.expire(c, t, now)
 			}
 			if expired {
 				if e = t.Save(c); e != nil {
 					return e
 				}
+			}
+			// Recheck the specific candidate before its deadline and after
+			// external review. Never let a probe postpone the next backup.
+			if t.ReviewRun != "" && t.Due.IsZero() && (t.Next.After(now) || !reviewAt[k].After(now)) {
+				if !active && !reviewAt[k].After(now) {
+					ready = append(ready, t)
+				}
+				continue
 			}
 			if t.Next.After(now) || active {
 				continue
