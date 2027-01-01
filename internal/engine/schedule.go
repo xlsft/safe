@@ -222,7 +222,24 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 			// lookup resolve it before testing the deadline.
 			// While a backup runs its final reply may arrive after the
 			// deadline. Judge the receipt's timestamp when that happens.
-			if !active && !resuming[k] && !t.Unconfirmed && t.ReviewRun == "" && a.expire(c, t, now) {
+			reconciling := resuming[k] || t.Unconfirmed
+			expired := false
+			if reconciling && !retryAt[k].IsZero() && !t.Alert {
+				// Once a lookup has failed, later intervals can still expire.
+				// Leave the original Due intact for the next receipt lookup.
+				later := *t
+				later.Missed = time.Time{}
+				if e = later.Advance(s, t.Due.In(loc)); e != nil {
+					return e
+				}
+				if a.expire(c, &later, now) {
+					t.Alert, t.Missed = true, later.Next
+					expired = true
+				}
+			} else if !active && !reconciling && t.ReviewRun == "" {
+				expired = a.expire(c, t, now)
+			}
+			if expired {
 				if e = t.Save(c); e != nil {
 					return e
 				}
@@ -375,7 +392,8 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				if t.Missed.IsZero() {
 					t.Missed = t.Due
 				}
-			} else {
+			} else if !res.snap.Completed.Before(t.Missed) {
+				// An older receipt cannot close a later missed interval.
 				a.recoverTick(c, t, res.snap.Completed)
 			}
 			delete(retryAt, res.k)

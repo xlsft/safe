@@ -83,3 +83,56 @@ func TestScheduleReviewFairness(t *testing.T) {
 		}
 	})
 }
+
+func TestScheduleLaterExpiryDuringReconciliation(t *testing.T) {
+	c := senderSchedule(t, "1m")
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var events []string
+		var captures, probes int
+		var first string
+		var online bool
+		a, err := Open(t.Context(), c, Options{
+			OnEvent: func(ev event.Event) { events = append(events, ev.Kind) },
+			Forward: func(_ context.Context, q Offer, _ Capture) (repo.Snapshot, error) {
+				if q.Probe {
+					probes++
+					if q.Run != first {
+						t.Errorf("probed another occurrence: %v", q)
+					}
+					if !online {
+						return repo.Snapshot{}, ErrParentOffline
+					}
+					return repo.Snapshot{Root: repo.Root{Run: q.Run}, Completed: start}, nil
+				}
+				captures++
+				if captures == 1 {
+					first = q.Run
+					return repo.Snapshot{}, ErrUnconfirmed
+				}
+				if q.Run == first {
+					t.Error("repeated the original capture")
+				}
+				return repo.Snapshot{Root: repo.Root{Run: q.Run}, Completed: time.Now()}, nil
+			},
+		})
+		must(t, err)
+		defer a.Close()
+		serveFor(t, a, 119*time.Second)
+		if len(events) > 0 {
+			t.Fatal("expired before the second deadline", events)
+		}
+		serveFor(t, a, 150*time.Second)
+		saved, err := schedule.Load(c, "run-system", c.Sources["system"].Schedule, time.Now())
+		must(t, err)
+		if !saved.Alert || !saved.Unconfirmed || !saved.Missed.Equal(start.Add(time.Minute)) ||
+			captures != 1 || probes < 2 || strings.Join(events, ",") != "expired" {
+			t.Fatal(saved, captures, probes, events)
+		}
+		online = true
+		serveFor(t, a, 3*time.Second)
+		if captures != 2 || strings.Join(events, ",") != "expired,completed,completed,recovered" {
+			t.Fatal(captures, events)
+		}
+	})
+}
