@@ -121,5 +121,5 @@ The final command checks the independently retained digest, decrypts the bundle,
 ## Current boundaries
 
 - A snapshot is a file tree or a scan of current S3 objects. It does not reinstall the OS, coordinate multiple sources atomically, preserve prior S3 versions or recreate bucket policies.
-- The payload path uses bounded blocks. Metadata for histories, directory listings and hard links uses memory proportional to the number of entries. Verification can revisit a shared block more than once. S3 restore currently supports objects up to 10,000 parts of 8 MiB each.
+- The payload path uses bounded blocks. Metadata for histories, directory listings and hard links uses memory proportional to the number of entries. Verification can revisit a shared block more than once. S3 restore uses up to 10,000 parts of up to 5 GiB each. Safe rounds the part size up to a multiple of 8 MiB. Check your provider’s object size limit before restoring large objects.
 - This release does not automate provider immutability, key rotation, trusted external checkpoints or disaster recovery access to the cloud account. Keep an independent copy.
