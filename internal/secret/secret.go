@@ -263,7 +263,19 @@ func sealEntries(m map[string][]byte, id *age.X25519Identity) ([]byte, error) {
 
 type Resolver func(config.Secret) ([]byte, error)
 
+// ResolverFor uses the supplied immutable keychain generation. File and
+// environment references remain live. Never return shared secret buffers.
+func (c Chain) ResolverFor(entries map[string][]byte) Resolver {
+	return func(s config.Secret) ([]byte, error) {
+		return c.resolve(s, entries)
+	}
+}
+
 func (c Chain) Resolve(s config.Secret) ([]byte, error) {
+	return c.resolve(s, nil)
+}
+
+func (c Chain) resolve(s config.Secret, entries map[string][]byte) ([]byte, error) {
 	var b []byte
 	var err error
 	switch {
@@ -271,6 +283,8 @@ func (c Chain) Resolve(s config.Secret) ([]byte, error) {
 		b, err = File(s.File, true)
 	case s.Env != "":
 		b = []byte(os.Getenv(s.Env))
+	case s.Key != "" && entries != nil:
+		b = bytes.Clone(entries[s.Key])
 	case s.Key != "":
 		var m map[string][]byte
 		m, err = c.Entries()

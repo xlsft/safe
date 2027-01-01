@@ -66,6 +66,7 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 		}
 	}
 	a.cfg = next
+	a.pinned = fresh.pinned
 	a.mu.Unlock()
 	return nil
 }

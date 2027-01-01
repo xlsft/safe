@@ -33,6 +33,7 @@ type App struct {
 	metrics   counters
 	mu        sync.RWMutex
 	cfg       *config.Config
+	pinned    secret.Resolver
 	opts      Options
 	available chan struct{}
 	global    *rate.Limiter
@@ -75,6 +76,11 @@ func (a *App) activeConfig() *config.Config {
 func (a *App) resolver(c *config.Config) secret.Resolver {
 	if a.opts.Resolve != nil {
 		return a.opts.Resolve
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.pinned != nil {
+		return a.pinned
 	}
 	return secret.From(c).Resolve
 }
@@ -120,11 +126,14 @@ func (a *App) wait(l *rate.Limiter) func(context.Context, int) error {
 	}
 }
 func (a *App) store(ctx context.Context, c *config.Config, name string, lim *rate.Limiter) (*s3target.Store, *age.X25519Identity, error) {
+	return a.storeWith(ctx, c, name, lim, a.resolver(c))
+}
+
+func (a *App) storeWith(ctx context.Context, c *config.Config, name string, lim *rate.Limiter, res secret.Resolver) (*s3target.Store, *age.X25519Identity, error) {
 	st, ok := c.Stores[name]
 	if !ok {
 		return nil, nil, fmt.Errorf("unknown store %q", name)
 	}
-	res := a.resolver(c)
 	raw, e := res(st.Repository.Identity)
 	if e != nil {
 		return nil, nil, e
@@ -159,7 +168,15 @@ func (a *App) repository(ctx context.Context, c *config.Config, name string, lim
 }
 func (a *App) Init(ctx context.Context, name string) error {
 	c := a.activeConfig()
-	b, id, e := a.store(ctx, c, name, nil)
+	keys := recoveryKeys{resolve: a.resolver(c)}
+	if c.Recovery != nil && c.Recovery.To == name {
+		var err error
+		keys, err = a.loadRecoveryKeys(c)
+		if err != nil {
+			return fmt.Errorf("prepare recovery before creating %q: %w", name, err)
+		}
+	}
+	b, id, e := a.storeWith(ctx, c, name, nil, keys.resolve)
 	if e != nil {
 		return e
 	}
@@ -176,7 +193,7 @@ func (a *App) Init(ctx context.Context, name string) error {
 		}
 		recipients = append(recipients, v)
 		if c.Recovery.To == name {
-			sealed, e = a.prepareRecovery(ctx, c, v, storeID)
+			sealed, e = a.prepareRecovery(ctx, c, v, storeID, keys)
 			if e != nil {
 				return fmt.Errorf("prepare recovery before creating %q: %w", name, e)
 			}
@@ -192,7 +209,40 @@ func (a *App) Init(ctx context.Context, name string) error {
 	if e != nil {
 		return fmt.Errorf("store %q created but readback failed; check store access before continuing: %w", name, e)
 	}
+	a.acceptKeys(c, keys)
 	return nil
+}
+
+// Validate stores, build the bundle and publish it from one keychain read.
+// A concurrent keychain put belongs to the next export.
+type recoveryKeys struct {
+	entries map[string][]byte
+	resolve secret.Resolver
+}
+
+func (a *App) loadRecoveryKeys(c *config.Config) (recoveryKeys, error) {
+	chain := secret.From(c)
+	keys := recoveryKeys{resolve: a.opts.Resolve}
+	if c.Recovery.Keychain {
+		var err error
+		keys.entries, err = chain.Entries()
+		if err != nil {
+			return recoveryKeys{}, err
+		}
+	}
+	if keys.resolve == nil {
+		keys.resolve = chain.ResolverFor(keys.entries)
+	}
+	return keys, nil
+}
+
+func (a *App) acceptKeys(c *config.Config, keys recoveryKeys) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// An export begun before Reload must not update a newer plan.
+	if a.cfg == c && keys.entries != nil {
+		a.pinned = keys.resolve
+	}
 }
 
 type Recovery struct {
@@ -212,33 +262,35 @@ func (a *App) ExportRecovery(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	sealed, e := a.prepareRecovery(ctx, c, target, "")
+	keys, e := a.loadRecoveryKeys(c)
 	if e != nil {
 		return "", e
 	}
-	client, e := s3target.New(ctx, c.Stores[v.To].S3, a.resolver(c))
+	sealed, e := a.prepareRecovery(ctx, c, target, "", keys)
 	if e != nil {
 		return "", e
 	}
-	return repo.PublishRecovery(ctx, client, sealed)
+	client, e := s3target.New(ctx, c.Stores[v.To].S3, keys.resolve)
+	if e != nil {
+		return "", e
+	}
+	key, e := repo.PublishRecovery(ctx, client, sealed)
+	if e == nil {
+		a.acceptKeys(c, keys)
+	}
+	return key, e
 }
 
 // During init the recovery target has no descriptor yet. The same fresh ID
 // and recipient are used for its envelope and this pre-sealed bundle.
-func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age.X25519Recipient, pendingID string) ([]byte, error) {
+func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age.X25519Recipient, pendingID string, keys recoveryKeys) ([]byte, error) {
 	plan, e := c.RecoveryYAML()
 	if e != nil {
 		return nil, e
 	}
-	bundle := Recovery{Plan: plan, Stores: map[string]string{}}
+	bundle := Recovery{Plan: plan, Stores: map[string]string{}, Entries: keys.entries}
 	if c.Node != nil {
 		bundle.Network, e = networkInventory(c)
-		if e != nil {
-			return nil, e
-		}
-	}
-	if c.Recovery.Keychain {
-		bundle.Entries, e = secret.From(c).Entries()
 		if e != nil {
 			return nil, e
 		}
@@ -248,7 +300,7 @@ func (a *App) prepareRecovery(ctx context.Context, c *config.Config, target *age
 			bundle.Stores[k] = pendingID
 			continue
 		}
-		client, id, e := a.store(ctx, c, k, nil)
+		client, id, e := a.storeWith(ctx, c, k, nil, keys.resolve)
 		if e != nil {
 			return nil, e
 		}
