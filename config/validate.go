@@ -118,6 +118,11 @@ func (c *Config) Validate() error {
 	}
 	now := time.Now()
 	for k, st := range c.Stores {
+		switch st.Repository.Block {
+		case "1MiB", "2MiB", "4MiB", "8MiB", "16MiB", "32MiB", "64MiB":
+		default:
+			return fmt.Errorf("stores.%s.repository.block: unsupported block size", k)
+		}
 		if st.Verify != nil {
 			if _, e := st.Verify.Schedule.Next(now); e != nil {
 				return fmt.Errorf("stores.%s.verify.schedule: %w", k, e)
