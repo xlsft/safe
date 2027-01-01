@@ -335,6 +335,12 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				retryAt[res.k] = time.Now().Add(time.Second)
 				continue
 			}
+			// Preserve the journaled occurrence and original schedule anchor
+			// while the receiver is unreachable. Never retry hooks in this loop.
+			if errors.Is(res.err, ErrParentOffline) {
+				retryAt[res.k] = time.Now().Add(30 * time.Second)
+				continue
+			}
 			anchor := time.Now().In(loc)
 			if (resuming[res.k] || t.Unconfirmed) && res.snap.Run == t.ID() && !res.snap.Completed.IsZero() && res.snap.Completed.Before(anchor) {
 				// Coalesce only intervals that were already due at publication.
@@ -359,12 +365,6 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 				}
 			} else {
 				a.recoverTick(c, t, res.snap.Completed)
-			}
-			// Preserve the journaled occurrence and original schedule anchor
-			// while the receiver is unreachable. Never retry hooks in this loop.
-			if errors.Is(res.err, ErrParentOffline) {
-				retryAt[res.k] = time.Now().Add(30 * time.Second)
-				continue
 			}
 			delete(retryAt, res.k)
 			if e = t.Advance(s, anchor); e != nil {
