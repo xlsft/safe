@@ -73,6 +73,11 @@ func (a *App) Plan(ctx context.Context, name string) (Plan, error) {
 		if err := access.ProbeLocal(ctx); err != nil {
 			return Plan{}, fmt.Errorf("source %q: %w", name, err)
 		}
+	} else if s.Server != nil {
+		access := server.Access{Server: *s.Server, Resolve: a.resolver(c)}
+		if err := access.ProbeIdentity(); err != nil {
+			return Plan{}, fmt.Errorf("source %q: %w", name, err)
+		}
 	}
 	if s.Parent != "" {
 		return Plan{Source: name, Store: "parent:" + s.Parent, Hooks: hooks(s)}, nil

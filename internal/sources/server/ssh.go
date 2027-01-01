@@ -101,6 +101,28 @@ type Access struct {
 	HookLock *os.File
 }
 
+// ProbeIdentity validates an explicit SSH key without starting a client or opening a socket.
+func (a Access) ProbeIdentity() error {
+	_, err := a.keyring()
+	return err
+}
+
+func (a Access) keyring() (agent.Agent, error) {
+	if a.Server.Identity == (config.Secret{}) {
+		return nil, nil
+	}
+	b, err := a.Resolve(a.Server.Identity)
+	if err != nil {
+		return nil, err
+	}
+	private, err := ssh.ParseRawPrivateKey(b)
+	if err != nil {
+		return nil, errors.New("invalid SSH identity")
+	}
+	ring := agent.NewKeyring()
+	return ring, ring.Add(agent.AddedKey{PrivateKey: private})
+}
+
 func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume func(io.Reader) error) error {
 	v := a.Server
 	args := []string{"-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=15", "-oUpdateHostKeys=no"}
@@ -111,19 +133,11 @@ func (a Access) ssh(ctx context.Context, cmd string, stdin io.Reader, consume fu
 		args = append(args, "-l", v.User)
 	}
 	proc := exec.CommandContext(ctx, "ssh")
-	if v.Identity != (config.Secret{}) {
-		b, e := a.Resolve(v.Identity)
-		if e != nil {
-			return e
-		}
-		private, e := ssh.ParseRawPrivateKey(b)
-		if e != nil {
-			return errors.New("invalid SSH identity")
-		}
-		keyring := agent.NewKeyring()
-		if e = keyring.Add(agent.AddedKey{PrivateKey: private}); e != nil {
-			return e
-		}
+	keyring, e := a.keyring()
+	if e != nil {
+		return e
+	}
+	if keyring != nil {
 		// Reserve space for MkdirTemp's random suffix and the socket name.
 		// Keep the socket in a private 0700 directory even for long state paths.
 		base := a.Dir
