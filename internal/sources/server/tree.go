@@ -297,8 +297,8 @@ func symlinkMode(mode os.FileMode) uint32 {
 }
 
 func Restore(ctx context.Context, dest string, each func(Sink) error) error {
-	if !filepath.IsAbs(dest) || filepath.Clean(dest) == "/" {
-		return errors.New("restore requires a fresh absolute directory")
+	if !filepath.IsAbs(dest) || dest == "/" || filepath.Clean(dest) != dest {
+		return errors.New("restore requires a fresh directory with a clean absolute path")
 	}
 	if e := makeRestoreRoot(dest); e != nil {
 		return e
