@@ -157,7 +157,7 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
-	boundaries := mountPaths(abs, v, skip)
+	boundaries, skipped := mountLayout(abs, v, skip)
 	if err := requireMounts(v.Mounts, boundaries); err != nil {
 		return err
 	}
@@ -256,7 +256,8 @@ func captureTree(ctx context.Context, v config.Server, sink Sink, inventory func
 	if e != nil {
 		return e
 	}
-	if !sameMounts(boundaries, mountPaths(abs, v, after)) {
+	next, nextSkipped := mountLayout(abs, v, after)
+	if !sameMounts(boundaries, next) || !sameMounts(skipped, nextSkipped) {
 		return errors.New("mount layout changed during capture")
 	}
 	for _, p := range v.Include {
