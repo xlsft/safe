@@ -261,6 +261,9 @@ func (a *App) executePlan(ctx context.Context, c *config.Config, name, run strin
 		w.SetPrefix(in.Prefix)
 		e = in.capture(add)
 	} else if s.S3 != nil {
+		if e := requireCleanupDone(c, name); e != nil {
+			return snap, e
+		}
 		src, err := s3client.New(ctx, *s.S3, a.resolver(c))
 		if err != nil {
 			return snap, err
@@ -351,6 +354,33 @@ type cleanupJournal struct {
 	Group int `json:",omitempty"`
 }
 
+func cleanupPath(c *config.Config, name string) string {
+	return filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
+}
+
+// Check under the run lock, including when a bucket replaces a server.
+// Receipt lookups for earlier runs can still complete without a capture.
+func requireCleanupDone(c *config.Config, name string) error {
+	if _, e := os.Stat(cleanupPath(c, name)); !os.IsNotExist(e) {
+		return errors.New("outstanding cleanup: run safe cleanup first")
+	}
+	return nil
+}
+
+func readCleanup(path string, v *config.Server) (cleanupJournal, error) {
+	var old cleanupJournal
+	data, e := secret.File(path, true)
+	if e != nil {
+		return old, e
+	}
+	if v == nil || json.Unmarshal(data, &old) != nil || old.Host != v.Host ||
+		old.Port != v.Port || old.Local != v.Local || old.User != v.User ||
+		!slices.Equal(old.Hooks.After, v.Hooks.After) {
+		return old, errors.New("cleanup configuration changed: manual review required")
+	}
+	return old, nil
+}
+
 func retainHookGroup(c *config.Config, path string, v config.Server, err error) error {
 	pending, ok := errors.AsType[*server.PendingHook](err)
 	if !ok {
@@ -375,9 +405,8 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 		return errHooksDisabled
 	}
 	access := server.Access{Source: name, Server: v, Resolve: a.resolver(c), Dir: c.Runtime.State}
-	journal := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
-	if _, e := os.Stat(journal); !os.IsNotExist(e) {
-		return errors.New("outstanding cleanup: run safe cleanup before capture")
+	if e := requireCleanupDone(c, name); e != nil {
+		return e
 	}
 	// The journal still covers replacement or removal after this check.
 	if err := access.ProbeHooks(ctx); err != nil {
@@ -391,6 +420,7 @@ func (a *App) capture(ctx context.Context, c *config.Config, name string, s conf
 		defer access.HookLock.Close()
 	}
 	if len(v.Hooks.After) > 0 {
+		journal := cleanupPath(c, name)
 		raw, _ := json.Marshal(v)
 		if e := local.Write(c, journal, raw, true); e != nil {
 			return e
@@ -433,17 +463,13 @@ func (a *App) Cleanup(ctx context.Context, name string) error {
 		return e
 	}
 	defer unlock()
-	path := filepath.Join(c.Runtime.State, "cleanup-"+name+".json")
-	data, e := secret.File(path, true)
+	path := cleanupPath(c, name)
+	old, e := readCleanup(path, s.Server)
 	if os.IsNotExist(e) {
 		return nil
 	}
 	if e != nil {
 		return e
-	}
-	var old cleanupJournal
-	if json.Unmarshal(data, &old) != nil || old.Host != s.Server.Host || old.Port != s.Server.Port || old.Local != s.Server.Local || old.User != s.Server.User || !slices.Equal(old.Hooks.After, s.Server.Hooks.After) {
-		return errors.New("cleanup configuration changed: manual review required")
 	}
 	access := server.Access{Server: *s.Server, Resolve: a.resolver(c), Dir: c.Runtime.State}
 	if old.Group != 0 && (old.Group < 2 || server.HookGroupActive(old.Group)) {

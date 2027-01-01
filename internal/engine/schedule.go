@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -41,6 +40,9 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 			return errors.New("store migration required")
 		}
 	}
+	if e := checkReloadCleanup(old, next); e != nil {
+		return e
+	}
 	if next.Recovery != nil {
 		if _, e = fresh.ExportRecovery(ctx); e != nil {
 			a.emit(event.Event{Kind: "recovery_failed"})
@@ -60,6 +62,11 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 		}
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	// A run may have left a journal while we were checking the stores.
+	if e := checkReloadCleanup(a.cfg, next); e != nil {
+		return e
+	}
 	for name, source := range a.cfg.Sources {
 		if !metricRoute(next, name, source) {
 			a.metrics.forgetRoute(name)
@@ -67,7 +74,23 @@ func (a *App) Reload(ctx context.Context, next *config.Config) error {
 	}
 	a.cfg = next
 	a.pinned = fresh.pinned
-	a.mu.Unlock()
+	return nil
+}
+
+func checkReloadCleanup(old, next *config.Config) error {
+	// Keep pending cleanup reachable even if a source is removed or replaced.
+	for name := range old.Sources {
+		if _, ok := next.Sources[name]; !ok {
+			if e := requireCleanupDone(next, name); e != nil {
+				return fmt.Errorf("cannot remove source %q: %w", name, e)
+			}
+		}
+	}
+	for name, source := range next.Sources {
+		if _, e := readCleanup(cleanupPath(next, name), source.Server); e != nil && !os.IsNotExist(e) {
+			return fmt.Errorf("reload source %q: %w", name, e)
+		}
+	}
 	return nil
 }
 
@@ -115,7 +138,7 @@ func ServeWithReady(parent context.Context, a *App, ready chan<- struct{}) error
 	// Finishing a previous run must not depend on the free space needed
 	// to admit new jobs or on starting the metrics listener.
 	for name := range c.Sources {
-		if _, e := os.Stat(filepath.Join(c.Runtime.State, "cleanup-"+name+".json")); e == nil {
+		if _, e := os.Stat(cleanupPath(c, name)); e == nil {
 			timeout, done := context.WithTimeout(ctx, 2*time.Minute)
 			e = a.Cleanup(timeout, name)
 			done()

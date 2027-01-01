@@ -61,6 +61,9 @@ func (a *App) forward(ctx context.Context, c *config.Config, name, run string, s
 	send := func(add server.Sink) error {
 		captured = true
 		if s.S3 != nil {
+			if e := requireCleanupDone(c, name); e != nil {
+				return e
+			}
 			b, e := s3client.New(ctx, *s.S3, a.resolver(c))
 			if e != nil {
 				return e
