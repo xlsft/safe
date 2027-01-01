@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -77,15 +78,23 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 	if expires := h("expires"); expires != nil {
 		opts = append(opts, s3.WithAPIOptions(smithyhttp.SetHeaderValue("Expires", *expires)))
 	}
+	expected := sha256.New()
 	const unit int64 = 8 << 20
 	if entry.Size <= unit {
 		b, e := secret.Read(reader, unit)
 		if e != nil {
 			return e
 		}
+		if int64(len(b)) != entry.Size {
+			return repo.ErrCorrupt
+		}
+		expected.Write(b)
 		in.Body = bytes.NewReader(b)
 		_, e = c.API.PutObject(ctx, in, opts...)
-		return e
+		if e != nil {
+			return e
+		}
+		return c.verifyRestored(ctx, k, entry.Size, expected.Sum(nil))
 	}
 	m, e := c.API.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: in.Bucket, Key: k, Metadata: in.Metadata,
@@ -122,6 +131,7 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 			if _, e = io.ReadFull(reader, buf[:n]); e != nil {
 				return e
 			}
+			expected.Write(buf[:n])
 			body = bytes.NewReader(buf[:n])
 		} else if stream, ok := reader.(interface {
 			NextPart(int64) (io.ReadSeeker, error)
@@ -135,10 +145,18 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		} else {
 			return errors.New("large S3 restore requires a replayable reader")
 		}
+		var replay *hashedPart
+		if buf == nil {
+			replay = &hashedPart{source: body, digest: expected}
+			body = replay
+		}
 		pn := int32(len(parts) + 1)
 		p, e := c.API.UploadPart(ctx, &s3.UploadPartInput{Bucket: in.Bucket, Key: k, UploadId: m.UploadId, PartNumber: &pn, Body: body})
 		if e != nil {
 			return e
+		}
+		if replay != nil && !replay.complete(n) {
+			return io.ErrUnexpectedEOF
 		}
 		parts = append(parts, types.CompletedPart{ETag: p.ETag, PartNumber: &pn})
 		left -= n
@@ -151,5 +169,5 @@ func (c *Store) Restore(ctx context.Context, entry repo.Entry, reader io.Reader,
 		return errors.New("S3 multipart completion missing ETag")
 	}
 	done = true
-	return nil
+	return c.verifyRestored(ctx, k, entry.Size, expected.Sum(nil))
 }
