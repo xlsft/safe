@@ -128,6 +128,8 @@ Each snapshot records the current keys and bytes under the prefix. Safe preserve
 
 Keep object keys verbatim. Do not copy prior version history, delete markers, incomplete multipart uploads, bucket policies or lifecycle rules. A later deletion or overwrite affects only future snapshots. Restore into an empty prefix outside all configured archives and S3 source selections. Safe compares bucket names and literal prefixes across profiles. A prefix excluded from every source in that bucket is eligible.
 
+On a changed object or an interrupted GET, Safe can restart the whole S3 capture within the retry and timeout limits. For restores, allow `s3:GetObject` at the destination. Safe reads each object back and compares its size and SHA-256 against the restored stream. Budget for this additional read. A failed check leaves the written objects in place for inspection. Choose a new empty prefix for another attempt.
+
 ## Repository settings
 
 Each `stores.<name>` requires an S3 connection and a `repository` block. An optional [verify](operations.md#verification) block schedules data reads per store. The connection supplies access to the bucket. The repository identity opens an encrypted key envelope independently of S3 authentication.
