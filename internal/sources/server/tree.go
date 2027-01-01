@@ -67,7 +67,7 @@ func loadMounts(root, table string) (map[string]bool, error) {
 			continue
 		}
 		switch fsType {
-		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "bcachefs":
+		case "ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "vfat", "exfat", "f2fs", "ntfs", "ntfs3", "jfs", "bcachefs":
 			if fields[3] == "/" || fsType == "btrfs" {
 				out[p] = false
 				continue
