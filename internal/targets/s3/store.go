@@ -11,6 +11,7 @@ import (
 	"github.com/xlsft/safe/config"
 	repo "github.com/xlsft/safe/internal/repository"
 	"github.com/xlsft/safe/internal/secret"
+	"github.com/xlsft/safe/internal/transport"
 	"github.com/xlsft/safe/internal/transport/s3client"
 	"strings"
 )
@@ -48,10 +49,8 @@ func (c *Store) Get(ctx context.Context, k string, limit int64) ([]byte, error) 
 	defer v.Body.Close()
 	if n := aws.ToInt64(v.ContentLength); n > limit {
 		return nil, repo.ErrCorrupt
-	} else if e = c.Charge(ctx, int(n)); e != nil {
-		return nil, e
 	}
-	return secret.Read(v.Body, limit)
+	return secret.Read(transport.Throttled{Ctx: ctx, R: v.Body, Wait: c.Wait}, limit)
 }
 func (c *Store) Create(ctx context.Context, k string, b []byte) error {
 	if e := c.Charge(ctx, len(b)); e != nil {
