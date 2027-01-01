@@ -88,3 +88,24 @@ func TestSetupParts(t *testing.T) {
 		must(t, a.Reload(t.Context(), next))
 	}
 }
+
+func TestSetupRelativeExclude(t *testing.T) {
+	a := setupReloadApp(t)
+	for _, server := range []config.Server{
+		{Root: "/", Exclude: []string{"tmp"}},
+		{Root: "/", Include: []string{"etc"}},
+		{Root: "tree"},
+		{Root: "/", Exclude: []string{"/"}},
+	} {
+		next := a.Config()
+		server.Local = true
+		*next.Sources["web"].Server = server
+		rejectSetupEdit(t, a, next, "sources.web.server")
+	}
+	next := a.Config()
+	server := next.Sources["web"].Server
+	server.Root = "/host"
+	server.Include = []string{"/"}
+	server.Exclude = []string{"/tmp"}
+	must(t, a.Reload(t.Context(), next))
+}

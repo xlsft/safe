@@ -31,6 +31,10 @@ func validTimeout(s string) bool {
 	return err == nil && d > 0
 }
 
+func validServerPath(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p && !strings.ContainsAny(p, "*?[]\x00")
+}
+
 func (c *Config) Validate() error {
 	routes := map[string]bool{}
 	if n := c.Node; n != nil {
@@ -192,12 +196,15 @@ func (c *Config) Validate() error {
 				return f("server.user", "login already specified in host")
 			}
 			for _, p := range append(append([]string{v.Root}, v.Include...), v.Exclude...) {
-				if filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") {
+				if !validServerPath(p) {
 					return f("server", "invalid path "+p)
 				}
 			}
+			if slices.Contains(v.Exclude, "/") {
+				return f("server.exclude", "cannot exclude the entire tree")
+			}
 			for _, p := range v.Mounts {
-				if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsAny(p, "*?[]\x00") || !Selected(p, v.Include, v.Exclude, true) {
+				if !validServerPath(p) || !Selected(p, v.Include, v.Exclude, true) {
 					return f("server.mounts", "expected a selected absolute path")
 				}
 			}
