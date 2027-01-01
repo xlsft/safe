@@ -91,14 +91,18 @@ func (p receiptPins) save(c *config.Config) error {
 }
 
 func (p receiptPins) load(c *config.Config, source string) error {
-	if err := prepareVerification(p.base); err != nil {
-		return err
+	dir := filepath.Dir(verificationBase(p.base))
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("expected private verification directory")
 	}
 	paths := []string{p.path(source)}
 	if source == "" {
 		// Enumerate pins independently of remote rows. A source may have
 		// disappeared entirely, even after removal from the current plan.
-		dir := filepath.Dir(verificationBase(p.base))
 		files, err := os.ReadDir(dir)
 		if err != nil {
 			return err
@@ -132,6 +136,18 @@ func (p receiptPins) load(c *config.Config, source string) error {
 
 // Call under the store lock (or the source writer lock for one source).
 func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
+	rows, held, pins, err = readCheckedHistory(ctx, c, r, source)
+	if err == nil {
+		err = prepareVerification(pins.base)
+	}
+	if err == nil {
+		err = pins.save(c)
+	}
+	return
+}
+
+// Readers check existing pins without claiming a writer lock or creating state.
+func readCheckedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source string) (rows, held []repo.Snapshot, pins receiptPins, err error) {
 	pins = receiptPins{
 		base:    filepath.Join(c.Runtime.State, fmt.Sprintf("receipts-%x-", sha256.Sum256([]byte(r.ID)))),
 		sources: make(map[string]*receiptScan),
@@ -150,6 +166,5 @@ func checkedHistory(ctx context.Context, c *config.Config, r *repo.Repo, source 
 			return nil, nil, pins, fmt.Errorf("missing or changed snapshot receipt for %q (last recorded ID %s): %w", name, scan.previous.Latest, repo.ErrCorrupt)
 		}
 	}
-	err = pins.save(c)
 	return
 }
